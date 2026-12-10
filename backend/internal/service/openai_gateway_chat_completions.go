@@ -118,6 +118,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
+	s.maybeRefreshCodexWireTimezone(ctx, account)
 
 	restrictionResult := s.detectCodexClientRestriction(c, account, body)
 	logCodexCLIOnlyDetection(ctx, c, account, getAPIKeyIDFromContext(c), restrictionResult, body)
@@ -301,6 +302,14 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
 	if account.UsesOpenAICodexProtocol() {
+		// Project <environment_context> timezone/date (for Responses-shape
+		// payloads) and align web_search user_location before
+		// applyCodexOAuthTransformWithOptions strips
+		// internal_chat_message_metadata_passthrough.
+		if isResponsesShape {
+			responsesBody = rewriteCodexEnvironmentTimezone(account, responsesBody)
+		}
+		responsesBody = rewriteCodexWebSearchUserLocation(account, responsesBody)
 		var reqBody map[string]any
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)

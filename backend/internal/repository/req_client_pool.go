@@ -3,12 +3,14 @@ package repository
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 
 	"github.com/imroc/req/v3"
 )
@@ -19,6 +21,7 @@ type reqClientOptions struct {
 	Timeout     time.Duration // 请求超时时间
 	Impersonate bool          // 是否模拟浏览器指纹（当前为 Firefox，Chrome 伪装会被 chatgpt.com 的 Cloudflare 质询）
 	ForceHTTP2  bool          // 是否强制使用 HTTP/2
+	CodexTLS    bool          // 是否使用 Codex rustls TLS 指纹（不注入浏览器 UA/sec-fetch 头）
 }
 
 // sharedReqClients 存储按配置参数缓存的 req 客户端实例
@@ -57,11 +60,44 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		// 在同一出口 IP 下稳定通过，故改用 Firefox 指纹。
 		client = client.ImpersonateFirefox()
 	}
-	trimmed, _, err := proxyurl.Parse(opts.ProxyURL)
+	trimmed, parsed, err := proxyurl.Parse(opts.ProxyURL)
 	if err != nil {
 		return nil, err
 	}
-	if trimmed != "" {
+	if opts.CodexTLS {
+		scheme := ""
+		if parsed != nil {
+			scheme = strings.ToLower(parsed.Scheme)
+		}
+		switch scheme {
+		case "", "http", "socks5", "socks5h":
+			dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(tlsfingerprint.CodexRustlsProfile(), parsed)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			client.GetTransport().DialTLSContext = dialTLS
+			if parsed != nil {
+				// HTTPS requests tunnel through DialTLSContext (CONNECT/SOCKS5 + utls).
+				// Preserve proxy routing for non-HTTPS requests so plain HTTP never dials direct.
+				proxyCopy := *parsed
+				client.SetProxy(func(r *http.Request) (*url.URL, error) {
+					if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+						return nil, nil
+					}
+					return &proxyCopy, nil
+				})
+			} else {
+				// Clear default http.ProxyFromEnvironment so HTTPS_PROXY env vars never
+				// bypass DialTLSContext and leak Go stdlib crypto/tls.
+				client.SetProxy(nil)
+			}
+		default:
+			// Keep normal proxy fallback for https proxy scheme (TLS-to-proxy).
+			if trimmed != "" {
+				client.SetProxyURL(trimmed)
+			}
+		}
+	} else if trimmed != "" {
 		client.SetProxyURL(trimmed)
 	}
 	client = instrumentReqClient(client)
@@ -85,21 +121,37 @@ func instrumentReqClient(client *req.Client) *req.Client {
 }
 
 func buildReqClientKey(opts reqClientOptions) string {
-	return fmt.Sprintf("%s|%s|%t|%t",
+	base := fmt.Sprintf("%s|%s|%t|%t",
 		strings.TrimSpace(opts.ProxyURL),
 		opts.Timeout.String(),
 		opts.Impersonate,
 		opts.ForceHTTP2,
 	)
+	if opts.CodexTLS {
+		return base + "|codex_tls"
+	}
+	return base
 }
 
 // CreatePrivacyReqClient creates an HTTP client for OpenAI privacy settings API
 // This is exported for use by OpenAIPrivacyService
-// Uses Chrome TLS fingerprint impersonation to bypass Cloudflare checks
+// Uses browser TLS fingerprint impersonation to bypass Cloudflare checks on ChatGPT web endpoints
 func CreatePrivacyReqClient(proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL:    proxyURL,
 		Timeout:     30 * time.Second,
 		Impersonate: true, // Enable browser TLS fingerprint impersonation (Firefox, see getSharedReqClient)
+	})
+}
+
+// CreateCodexBackendReqClient creates a shared non-browser HTTP/2 client for
+// ChatGPT Codex backend endpoints (e.g. /backend-api/wham/*) using the Codex
+// rustls TLS fingerprint without browser UA or sec-fetch/sec-ch-ua headers.
+func CreateCodexBackendReqClient(proxyURL string) (*req.Client, error) {
+	return getSharedReqClient(reqClientOptions{
+		ProxyURL:   proxyURL,
+		Timeout:    30 * time.Second,
+		ForceHTTP2: true,
+		CodexTLS:   true,
 	})
 }

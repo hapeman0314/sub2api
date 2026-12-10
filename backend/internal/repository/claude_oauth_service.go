@@ -12,6 +12,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 
@@ -262,18 +263,47 @@ func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, pro
 }
 
 func createReqClient(proxyURL string) (*req.Client, error) {
-	// 禁用 CookieJar，确保每次授权都是干净的会话
+	// 禁用 CookieJar，确保每次授权都是干净的会话。
+	// 使用非浏览器 req.Client + Node.js 24.x uTLS 指纹，避免 ImpersonateChrome()
+	// 注入过期的 Chrome/120 TLS 与 sec-ch-ua 请求头与 User-Agent: axios/1.13.6 冲突。
 	client := req.C().
 		SetTimeout(60 * time.Second).
-		ImpersonateChrome().
 		SetCookieJar(nil) // 禁用 CookieJar
 
-	trimmed, _, err := proxyurl.Parse(proxyURL)
+	trimmed, parsedProxy, err := proxyurl.Parse(proxyURL)
 	if err != nil {
 		return nil, err
 	}
-	if trimmed != "" {
-		client.SetProxyURL(trimmed)
+	scheme := ""
+	if parsedProxy != nil {
+		scheme = strings.ToLower(parsedProxy.Scheme)
+	}
+	switch scheme {
+	case "", "http", "socks5", "socks5h":
+		dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(tlsfingerprint.NodeJSDefaultProfile(), parsedProxy)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		client.GetTransport().DialTLSContext = dialTLS
+		if parsedProxy != nil {
+			// HTTPS requests tunnel through DialTLSContext (CONNECT/SOCKS5 + utls).
+			// Preserve proxy routing for non-HTTPS requests so plain HTTP never dials direct.
+			proxyCopy := *parsedProxy
+			client.SetProxy(func(r *http.Request) (*url.URL, error) {
+				if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+					return nil, nil
+				}
+				return &proxyCopy, nil
+			})
+		} else {
+			// Clear default http.ProxyFromEnvironment so HTTPS_PROXY in env does not
+			// cause req/v3 to skip DialTLSContext and fall back to stdlib crypto/tls.
+			client.SetProxy(nil)
+		}
+	default:
+		if trimmed != "" {
+			client.SetProxyURL(trimmed)
+		}
 	}
 
 	return instrumentReqClient(client), nil

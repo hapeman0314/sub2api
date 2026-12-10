@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -391,4 +395,85 @@ func (s *ClaudeOAuthServiceSuite) TestRefreshToken() {
 
 func TestClaudeOAuthServiceSuite(t *testing.T) {
 	suite.Run(t, new(ClaudeOAuthServiceSuite))
+}
+
+func TestClaudeOAuthCreateReqClient_NoSecChUAAndUsesUTLS(t *testing.T) {
+	client, err := createReqClient("")
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	require.Equal(t, 60*time.Second, client.GetClient().Timeout)
+	require.Nil(t, client.GetClient().Jar, "CookieJar should be disabled")
+	require.NotNil(t, client.GetTransport().DialTLSContext, "direct client should attach Node.js uTLS DialTLSContext")
+	require.NotContains(t, client.Headers.Get("User-Agent"), "Chrome/")
+	for key := range client.Headers {
+		lower := strings.ToLower(key)
+		require.False(t, strings.HasPrefix(lower, "sec-ch-ua"), "unexpected browser header %q", key)
+		require.False(t, strings.HasPrefix(lower, "sec-fetch-"), "unexpected browser header %q", key)
+	}
+
+	var capturedHeaders http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(oauth.TokenResponse{
+			AccessToken:  "access-token",
+			TokenType:    "bearer",
+			ExpiresIn:    3600,
+			RefreshToken: "refresh-token",
+		})
+	}))
+	defer srv.Close()
+
+	svc, ok := NewClaudeOAuthClient().(*claudeOAuthService)
+	require.True(t, ok)
+	svc.tokenURL = srv.URL + "/v1/oauth/token"
+
+	collector := servertiming.New(time.Now())
+	ctx := servertiming.WithCollector(context.Background(), collector)
+
+	tokenResp, err := svc.RefreshToken(ctx, "rt-1", "")
+	require.NoError(t, err)
+	require.Equal(t, "access-token", tokenResp.AccessToken)
+	require.Equal(t, "axios/1.13.6", capturedHeaders.Get("User-Agent"))
+	for key := range capturedHeaders {
+		lower := strings.ToLower(key)
+		require.False(t, strings.HasPrefix(lower, "sec-ch-ua"), "token request must not send %q", key)
+		require.False(t, strings.HasPrefix(lower, "sec-fetch-"), "token request must not send %q", key)
+	}
+	require.Contains(t, collector.HeaderValue(time.Now(), "bypass"), "dep_http;dur=")
+
+	for _, proxyURL := range []string{"http://127.0.0.1:8080", "socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"} {
+		proxied, err := createReqClient(proxyURL)
+		require.NoError(t, err, proxyURL)
+		require.NotNil(t, proxied.GetTransport().DialTLSContext, "proxy %s should configure uTLS DialTLSContext", proxyURL)
+		require.NotNil(t, proxied.GetTransport().Proxy, "proxy %s should configure conditional Proxy func", proxyURL)
+
+		httpsReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "claude.ai"}}
+		resolvedHTTPS, err := proxied.GetTransport().Proxy(httpsReq)
+		require.NoError(t, err)
+		require.Nil(t, resolvedHTTPS, "https must return nil proxy so req/v3 invokes DialTLSContext")
+
+		httpReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "example.com"}}
+		resolvedHTTP, err := proxied.GetTransport().Proxy(httpReq)
+		require.NoError(t, err)
+		require.NotNil(t, resolvedHTTP, "non-https must still route through proxy")
+	}
+
+	httpsProxy, err := createReqClient("https://127.0.0.1:8443")
+	require.NoError(t, err)
+	require.Nil(t, httpsProxy.GetTransport().DialTLSContext, "https proxy should use req native HTTPS proxy support")
+
+	_, err = createReqClient("://invalid-proxy")
+	require.Error(t, err)
+}
+
+func TestClaudeOAuthCreateReqClient_DirectIgnoresEnvHTTPSProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+	t.Setenv("https_proxy", "http://127.0.0.1:9999")
+
+	client, err := createReqClient("")
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	require.Nil(t, client.GetTransport().Proxy, "direct client must clear default ProxyFromEnvironment so HTTPS_PROXY cannot bypass uTLS")
+	require.NotNil(t, client.GetTransport().DialTLSContext)
 }

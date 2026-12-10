@@ -38,6 +38,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
+	s.maybeRefreshCodexWireTimezone(ctx, account)
 	startTime := time.Now()
 	// 固定渠道映射后的请求级 canonical body；账号 normalize/strip 不得改写跨 failover hint。
 	canonicalImageIntentBody := body
@@ -309,6 +310,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			reqStream,
 			startTime,
 		)
+	}
+
+	if account.UsesOpenAICodexProtocol() {
+		// Project <environment_context> timezone/date and align web_search
+		// user_location before applyCodexOAuthTransformWithOptions strips
+		// internal_chat_message_metadata_passthrough.
+		nextBody := rewriteCodexEnvironmentTimezone(account, body)
+		nextBody = rewriteCodexWebSearchUserLocation(account, nextBody)
+		if !bytes.Equal(nextBody, body) {
+			body = nextBody
+			requestView = newOpenAIRequestView(body)
+		}
 	}
 
 	bodyModified := false

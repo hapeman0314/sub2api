@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -79,10 +80,14 @@ func newDefaultOpenAIWSClientDialer() openAIWSClientDialer {
 }
 
 type coderOpenAIWSClientDialer struct {
-	proxyMu      sync.Mutex
-	proxyClients map[string]*openAIWSProxyClientEntry
-	proxyHits    atomic.Int64
-	proxyMisses  atomic.Int64
+	proxyMu         sync.Mutex
+	proxyClients    map[string]*openAIWSProxyClientEntry
+	directTLSOnce   sync.Once
+	directTLSClient *http.Client
+	directTLSErr    error
+	tlsProfile      *tlsfingerprint.Profile // nil defaults to tlsfingerprint.CodexWSRustlsProfile()
+	proxyHits       atomic.Int64
+	proxyMisses     atomic.Int64
 }
 
 // openAIWSHandshakeError keeps a bounded, non-logged HTTP error body so the
@@ -138,6 +143,12 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			return nil, 0, nil, err
 		}
 		opts.HTTPClient = proxyClient
+	} else if isSecureOpenAIWSURL(targetURL) {
+		directClient, err := d.directTLSHTTPClient()
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		opts.HTTPClient = directClient
 	}
 
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
@@ -189,12 +200,32 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	}
 	d.cleanupProxyClientsLocked(now)
 	transport := &http.Transport{
-		Proxy:               http.ProxyURL(parsedProxyURL),
 		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
 		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
 		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
 		TLSHandshakeTimeout: 10 * time.Second,
-		ForceAttemptHTTP2:   true,
+		ForceAttemptHTTP2:   false,
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsedProxyURL.Scheme))
+	switch scheme {
+	case "http", "socks5", "socks5h":
+		dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(d.codexWSProfile(), parsedProxyURL)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		transport.DialTLSContext = dialTLS
+		// net/http.Transport only invokes DialTLSContext when Proxy returns (nil, nil)
+		// for https:// requests (coder/websocket dials wss:// as https://).
+		// Keep proxy routing for non-HTTPS (ws://) so plain WebSockets never bypass the proxy.
+		proxyCopy := *parsedProxyURL
+		transport.Proxy = func(r *http.Request) (*url.URL, error) {
+			if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+				return nil, nil
+			}
+			return &proxyCopy, nil
+		}
+	default:
+		transport.Proxy = http.ProxyURL(parsedProxyURL)
 	}
 	client := &http.Client{Transport: transport}
 	d.proxyClients[normalizedProxy] = &openAIWSProxyClientEntry{
@@ -204,6 +235,44 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	d.ensureProxyClientCapacityLocked()
 	d.proxyMisses.Add(1)
 	return client, nil
+}
+
+func (d *coderOpenAIWSClientDialer) codexWSProfile() *tlsfingerprint.Profile {
+	if d != nil && d.tlsProfile != nil {
+		return d.tlsProfile
+	}
+	return tlsfingerprint.CodexWSRustlsProfile()
+}
+
+func (d *coderOpenAIWSClientDialer) directTLSHTTPClient() (*http.Client, error) {
+	if d == nil {
+		return nil, errors.New("openai ws dialer is nil")
+	}
+	d.directTLSOnce.Do(func() {
+		dialTLS, err := tlsfingerprint.NewDialTLSContext(d.codexWSProfile(), nil)
+		if err != nil {
+			d.directTLSErr = err
+			return
+		}
+		transport := &http.Transport{
+			DialTLSContext:      dialTLS,
+			MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
+			MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
+			IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
+			TLSHandshakeTimeout: 10 * time.Second,
+			ForceAttemptHTTP2:   false,
+		}
+		d.directTLSClient = &http.Client{Transport: transport}
+	})
+	return d.directTLSClient, d.directTLSErr
+}
+
+func isSecureOpenAIWSURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Scheme, "wss") || strings.EqualFold(parsed.Scheme, "https")
 }
 
 func (d *coderOpenAIWSClientDialer) cleanupProxyClientsLocked(nowUnixNano int64) {

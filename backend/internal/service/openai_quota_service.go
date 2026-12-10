@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/imroc/req/v3"
 )
 
@@ -25,18 +26,12 @@ var ErrSparkShadowResetNotSupported = infraerrors.New(http.StatusConflict, "SPAR
 
 // Endpoints used by the OpenAI/ChatGPT/Codex quota query and reset feature.
 const (
-	chatGPTUsageURL             = "https://chatgpt.com/backend-api/wham/usage"
-	chatGPTRateLimitCreditsURL  = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
-	chatGPTRateLimitResetURL    = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
-	openaiQuotaUpstreamTimeout  = 20 * time.Second
-	openaiQuotaCodexBeta        = "codex-1"
-	openaiQuotaCodexOriginator  = "Codex Desktop"
-	openaiQuotaCodexLanguageTag = "zh-CN"
-	openaiQuotaSecFetchSite     = "none"
-	openaiQuotaSecFetchMode     = "no-cors"
-	openaiQuotaSecFetchDest     = "empty"
-	openaiQuotaResetCreditsKey  = "codex_reset_credit_snapshot"
-	openaiQuotaCreditsKey       = "codex_credits_snapshot"
+	chatGPTUsageURL            = "https://chatgpt.com/backend-api/wham/usage"
+	chatGPTRateLimitCreditsURL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+	chatGPTRateLimitResetURL   = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
+	openaiQuotaUpstreamTimeout = 20 * time.Second
+	openaiQuotaResetCreditsKey = "codex_reset_credit_snapshot"
+	openaiQuotaCreditsKey      = "codex_credits_snapshot"
 )
 
 // OpenAIRateLimitWindow describes a single rate-limit window returned by
@@ -129,14 +124,20 @@ type OpenAIQuotaResetResult struct {
 	WindowsReset int                     `json:"windows_reset"`
 }
 
+// CodexBackendClientFactory creates a non-browser HTTP/2 client with the Codex
+// rustls TLS fingerprint for ChatGPT Codex backend endpoints (e.g. /wham/usage).
+type CodexBackendClientFactory func(proxyURL string) (*req.Client, error)
+
 // OpenAIQuotaService queries and consumes ChatGPT/Codex rate-limit reset credits
-// for OpenAI OAuth accounts. It reuses the privacy client factory so all calls
-// flow through the impersonated HTTP client (Cloudflare-friendly TLS fingerprint).
+// for OpenAI OAuth accounts. In production it uses codexClientFactory (non-browser
+// HTTP/2 + Codex rustls TLS fingerprint), falling back to privacyClientFactory
+// when codexClientFactory is unset.
 type OpenAIQuotaService struct {
 	accountRepo          AccountRepository
 	proxyRepo            ProxyRepository
 	tokenProvider        *OpenAITokenProvider
 	privacyClientFactory PrivacyClientFactory
+	codexClientFactory   CodexBackendClientFactory
 	referralClient       OpenAIReferralClient
 	agentIdentityTaskMu  sync.Mutex
 	agentIdentityWS      agentIdentityWSConnectionInvalidator
@@ -161,6 +162,26 @@ func NewOpenAIQuotaService(
 	}
 }
 
+// SetCodexClientFactory sets the dedicated non-browser Codex backend client
+// factory for /backend-api/wham/* requests. When nil, the service falls back to
+// privacyClientFactory for backward compatibility with existing unit tests.
+func (s *OpenAIQuotaService) SetCodexClientFactory(factory CodexBackendClientFactory) {
+	if s == nil {
+		return
+	}
+	s.codexClientFactory = factory
+}
+
+func (s *OpenAIQuotaService) newCodexClient(proxyURL string) (*req.Client, error) {
+	if s.codexClientFactory != nil {
+		return s.codexClientFactory(proxyURL)
+	}
+	if s.privacyClientFactory != nil {
+		return s.privacyClientFactory(proxyURL)
+	}
+	return nil, fmt.Errorf("codex client factory is not configured")
+}
+
 // QueryUsage fetches the latest rate-limit/usage snapshot for the given OpenAI
 // OAuth account. Returns infraerrors so the handler layer can map them to
 // stable error codes / HTTP statuses.
@@ -170,9 +191,9 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 		return nil, err
 	}
 
-	client, err := s.privacyClientFactory(proxyURL)
+	client, err := s.newCodexClient(proxyURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client")
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
@@ -397,9 +418,9 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		return nil, err
 	}
 
-	client, err := s.privacyClientFactory(proxyURL)
+	client, err := s.newCodexClient(proxyURL)
 	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client")
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
@@ -462,7 +483,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 // token via the shared TokenProvider, and resolves the chatgpt-account-id and
 // proxy URL. Centralized so QueryUsage / ResetCredit share validation.
 func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID int64) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
-	if s == nil || s.accountRepo == nil || s.privacyClientFactory == nil {
+	if s == nil || s.accountRepo == nil || (s.codexClientFactory == nil && s.privacyClientFactory == nil) {
 		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
 	}
 
@@ -520,20 +541,30 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 	}
 	fedRAMP = account.IsChatGPTAccountFedRAMP()
 
-	// account.Proxy is eager-loaded by accountRepo.GetByID (see
-	// repository.accountsToService), so we can read the proxy URL directly
-	// instead of round-tripping the DB again. Fall back to proxyRepo only
-	// when Proxy isn't pre-populated (defensive — e.g. callers that built
-	// the Account by hand).
+	// Fail-closed proxy resolution: when an account is bound to a proxy, never
+	// fall back to a direct connection if lookup fails or the proxy URL is empty/invalid.
 	if account.ProxyID != nil {
+		var rawProxyURL string
 		switch {
 		case account.Proxy != nil:
-			proxyURL = account.Proxy.URL()
+			rawProxyURL = account.Proxy.URL()
 		case s.proxyRepo != nil:
-			if proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID); perr == nil && proxy != nil {
-				proxyURL = proxy.URL()
+			proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID)
+			if perr != nil || proxy == nil {
+				slog.Warn("openai_quota_proxy_lookup_failed", "account_id", account.ID, "proxy_id", *account.ProxyID, "error", perr)
+				return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "account proxy is unavailable")
 			}
+			rawProxyURL = proxy.URL()
+		default:
+			slog.Warn("openai_quota_proxy_repo_missing", "account_id", account.ID, "proxy_id", *account.ProxyID)
+			return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "account proxy is unavailable")
 		}
+		trimmedProxyURL, _, parseErr := proxyurl.Parse(rawProxyURL)
+		if parseErr != nil || trimmedProxyURL == "" {
+			slog.Warn("openai_quota_proxy_invalid", "account_id", account.ID, "proxy_id", *account.ProxyID)
+			return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "account proxy configuration is invalid")
+		}
+		proxyURL = trimmedProxyURL
 	}
 
 	return accessToken, chatGPTAccountID, proxyURL, fedRAMP, nil
@@ -615,6 +646,7 @@ func (s *OpenAIQuotaService) buildCodexQuotaHeaders(ctx context.Context, account
 			return nil, "", fmt.Errorf("agent identity shadow credentials are unavailable")
 		}
 	}
+	headers["user-agent"] = resolveCodexOutboundIdentity(account.GetOpenAIUserAgent()).userAgent
 	if !account.IsOpenAIAgentIdentity() {
 		return headers, "", nil
 	}
@@ -644,20 +676,14 @@ func (s *OpenAIQuotaService) redactQuotaErrorBody(ctx context.Context, accountID
 	return string(redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, account, []byte(body)))
 }
 
-// buildCodexCommonHeaders sets the request headers expected by the chatgpt.com
-// backend so calls succeed past Cloudflare/WASM checks.
+// buildCodexCommonHeaders sets the non-browser Codex CLI headers expected by
+// ChatGPT Codex backend endpoints (/backend-api/wham/*).
 func buildCodexCommonHeaders(accessToken, chatGPTAccountID string, fedRAMP bool) map[string]string {
 	headers := map[string]string{
 		"authorization":      "Bearer " + accessToken,
 		"chatgpt-account-id": chatGPTAccountID,
-		"openai-beta":        openaiQuotaCodexBeta,
-		"oai-language":       openaiQuotaCodexLanguageTag,
-		"originator":         openaiQuotaCodexOriginator,
 		"accept":             "application/json",
-		"sec-fetch-site":     openaiQuotaSecFetchSite,
-		"sec-fetch-mode":     openaiQuotaSecFetchMode,
-		"sec-fetch-dest":     openaiQuotaSecFetchDest,
-		"priority":           "u=4, i",
+		"user-agent":         CodexCanonicalUserAgent(),
 	}
 	if fedRAMP {
 		headers["x-openai-fedramp"] = "true"

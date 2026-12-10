@@ -13,7 +13,8 @@ import (
 
 const (
 	codexReservedPythonToolName = "python"
-	codexPythonToolAlias        = "python__sub2api"
+	codexPythonToolAlias        = "python_tool"
+	codexLegacyPythonToolAlias  = "python__sub2api"
 	codexToolNameReverseKey     = "openai_codex_tool_name_reverse"
 	codexToolNameSessionKey     = "openai_codex_tool_name_session_reverse"
 )
@@ -361,13 +362,24 @@ func restoreCodexToolNameFields(value any, reverse map[string]string) bool {
 		return false
 	}
 	changed := false
+	lookupOriginal := func(name string) (string, bool) {
+		if original, exists := reverse[name]; exists {
+			return original, true
+		}
+		if name == codexLegacyPythonToolAlias {
+			if original, exists := reverse[codexPythonToolAlias]; exists {
+				return original, true
+			}
+		}
+		return "", false
+	}
 	restoreItem := func(raw any) {
 		item, ok := raw.(map[string]any)
 		if !ok || !strings.EqualFold(strings.TrimSpace(firstNonEmptyString(item["type"])), "function_call") {
 			return
 		}
 		name, _ := item["name"].(string)
-		if original, exists := reverse[name]; exists {
+		if original, exists := lookupOriginal(name); exists {
 			item["name"] = original
 			changed = true
 		}
@@ -390,7 +402,7 @@ func restoreCodexToolNameFields(value any, reverse map[string]string) bool {
 			return
 		}
 		name, _ := function["name"].(string)
-		if original, exists := reverse[name]; exists {
+		if original, exists := lookupOriginal(name); exists {
 			function["name"] = original
 			changed = true
 		}
@@ -416,7 +428,7 @@ func restoreCodexToolNameFields(value any, reverse map[string]string) bool {
 				continue
 			}
 			name, _ := block["name"].(string)
-			if original, exists := reverse[name]; exists {
+			if original, exists := lookupOriginal(name); exists {
 				block["name"] = original
 				changed = true
 			}
@@ -433,7 +445,7 @@ func restoreCodexToolNameFields(value any, reverse map[string]string) bool {
 			toolType := strings.ToLower(strings.TrimSpace(firstNonEmptyString(tool["type"])))
 			if toolType == "function" {
 				name, _ := tool["name"].(string)
-				if original, exists := reverse[name]; exists {
+				if original, exists := lookupOriginal(name); exists {
 					tool["name"] = original
 					changed = true
 				}
@@ -474,7 +486,7 @@ func restoreCodexToolNameFields(value any, reverse map[string]string) bool {
 	restoreMessageContent(root["content"])
 	if block, ok := root["content_block"].(map[string]any); ok && strings.EqualFold(strings.TrimSpace(firstNonEmptyString(block["type"])), "tool_use") {
 		name, _ := block["name"].(string)
-		if original, exists := reverse[name]; exists {
+		if original, exists := lookupOriginal(name); exists {
 			block["name"] = original
 			changed = true
 		}

@@ -135,6 +135,9 @@ func (s *TLSFingerprintProfileService) Delete(ctx context.Context, id int64) err
 // GetProfileByID 根据 ID 从本地缓存获取 Profile（用于 DoWithTLS 热路径）
 // 返回 nil 表示未找到，调用方应 fallback 到内置默认 Profile
 func (s *TLSFingerprintProfileService) GetProfileByID(id int64) *tlsfingerprint.Profile {
+	if s == nil {
+		return nil
+	}
 	s.localMu.RLock()
 	p, ok := s.localCache[id]
 	s.localMu.RUnlock()
@@ -147,6 +150,9 @@ func (s *TLSFingerprintProfileService) GetProfileByID(id int64) *tlsfingerprint.
 
 // getRandomProfile 从本地缓存中随机选择一个 Profile
 func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profile {
+	if s == nil {
+		return nil
+	}
 	s.localMu.RLock()
 	defer s.localMu.RUnlock()
 
@@ -191,7 +197,44 @@ func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsf
 		}
 	}
 	// TLS 启用但无绑定 profile → 空 Profile → dialer 使用内置默认值
-	return &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}
+	return tlsfingerprint.NodeJSDefaultProfile()
+}
+
+// ResolveOpenAITLSProfile 解析 OpenAI 上游请求使用的运行时 TLS Profile。
+//
+// 逻辑：
+//  1. 非 OpenAI Codex OAuth/SetupToken 账号（例如 API Key、其他平台账号）→ 回退到 ResolveTLSProfile
+//  2. OpenAI Codex 账号且 extra["enable_tls_fingerprint"] 显式为 false → 返回 nil（显式关闭）
+//  3. OpenAI Codex 账号且绑定了 profile_id > 0（或 -1 随机）并在本地缓存命中 → 返回绑定模板
+//  4. 其余情况默认返回内置 Codex rustls 指纹（即使 s == nil 也安全生效）
+func (s *TLSFingerprintProfileService) ResolveOpenAITLSProfile(account *Account) *tlsfingerprint.Profile {
+	if account == nil {
+		return nil
+	}
+	if !account.UsesOpenAICodexProtocol() || (account.Platform != "" && account.Platform != PlatformOpenAI) {
+		return s.ResolveTLSProfile(account)
+	}
+	if account.Extra != nil {
+		if v, ok := account.Extra["enable_tls_fingerprint"]; ok {
+			if enabled, ok := v.(bool); ok && !enabled {
+				return nil
+			}
+		}
+	}
+	if s != nil {
+		id := account.GetTLSFingerprintProfileID()
+		if id > 0 {
+			if p := s.GetProfileByID(id); p != nil {
+				return p
+			}
+		}
+		if id == -1 {
+			if p := s.getRandomProfile(); p != nil {
+				return p
+			}
+		}
+	}
+	return tlsfingerprint.CodexRustlsProfile()
 }
 
 // --- 缓存管理 ---

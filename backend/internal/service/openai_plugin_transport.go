@@ -20,6 +20,11 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if err := applyCodexRequestCompression(request, account); err != nil {
 		return nil, err
 	}
+	if account != nil && s.tlsFPProfileService != nil {
+		if profile := s.tlsFPProfileService.ResolveOpenAITLSProfile(account); profile != nil {
+			return s.httpUpstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, profile)
+		}
+	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 }
 

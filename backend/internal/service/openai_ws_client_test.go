@@ -1,11 +1,24 @@
 package service
 
 import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -113,4 +126,267 @@ func TestCoderOpenAIWSClientDialer_ProxyTransportTLSHandshakeTimeout(t *testing.
 
 func TestCoderOpenAIWSClientConn_DoesNotSupportIdlePingWithoutReader(t *testing.T) {
 	require.False(t, (&coderOpenAIWSClientConn{}).SupportsIdlePingWithoutReader())
+}
+
+func TestCoderOpenAIWSClientDialer_WSSUsesRustlsUTLSClientHello(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		captured *tls.ClientHelloInfo
+	)
+
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leafCert := certSrv.Certificate()
+	certSrv.Close()
+
+	serverTLS := &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsConn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = wsConn.CloseNow() }()
+
+		msgType, payload, err := wsConn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = wsConn.Write(r.Context(), msgType, payload)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			copied := *chi
+			copied.CipherSuites = append([]uint16(nil), chi.CipherSuites...)
+			copied.SupportedProtos = append([]string(nil), chi.SupportedProtos...)
+			captured = &copied
+			mu.Unlock()
+			return serverTLS, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(leafCert)
+
+	profile := tlsfingerprint.CodexWSRustlsProfile()
+	profile.RootCAs = certPool
+
+	dialer := &coderOpenAIWSClientDialer{
+		proxyClients: make(map[string]*openAIWSProxyClientEntry),
+		tlsProfile:   profile,
+	}
+
+	wssURL := "wss://" + strings.TrimPrefix(srv.URL, "https://")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, status, _, err := dialer.Dial(ctx, wssURL, http.Header{"User-Agent": {"codex_cli_rs/0.146.0"}}, "")
+	require.NoError(t, err)
+	require.Zero(t, status)
+	defer func() { _ = conn.Close() }()
+
+	require.NoError(t, conn.WriteJSON(ctx, map[string]string{"type": "ping"}))
+	got, err := conn.ReadMessage(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"ping"}`, string(got))
+
+	mu.Lock()
+	hello := captured
+	mu.Unlock()
+	require.NotNil(t, hello, "server should have observed TLS ClientHello")
+	require.Equal(t, []string{"http/1.1"}, hello.SupportedProtos, "WS handshake must advertise http/1.1 ALPN only")
+	require.Equal(t, tlsfingerprint.CodexWSRustlsProfile().CipherSuites, hello.CipherSuites, "WS handshake must use rustls cipher suites")
+}
+
+func TestCoderOpenAIWSClientDialer_PlainWSUntouched(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsConn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = wsConn.CloseNow() }()
+		msgType, payload, err := wsConn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = wsConn.Write(r.Context(), msgType, payload)
+	}))
+	defer srv.Close()
+
+	dialer := newDefaultOpenAIWSClientDialer()
+	wsURL := "ws://" + strings.TrimPrefix(srv.URL, "http://")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, _, _, err := dialer.Dial(ctx, wsURL, nil, "")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	require.NoError(t, conn.WriteJSON(ctx, map[string]string{"hello": "ws"}))
+	got, err := conn.ReadMessage(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"hello":"ws"}`, string(got))
+}
+
+func TestCoderOpenAIWSClientDialer_ProxyTransportsConfigureUTLS(t *testing.T) {
+	impl, ok := newDefaultOpenAIWSClientDialer().(*coderOpenAIWSClientDialer)
+	require.True(t, ok)
+
+	for _, proxyURL := range []string{
+		"http://127.0.0.1:38081",
+		"socks5://127.0.0.1:38082",
+		"socks5h://127.0.0.1:38083",
+	} {
+		client, err := impl.proxyHTTPClient(proxyURL)
+		require.NoError(t, err, proxyURL)
+		tr, ok := client.Transport.(*http.Transport)
+		require.True(t, ok, proxyURL)
+		require.NotNil(t, tr.DialTLSContext, "proxy %s should configure uTLS DialTLSContext", proxyURL)
+		require.False(t, tr.ForceAttemptHTTP2, "WS transport must stay HTTP/1.1")
+		require.NotNil(t, tr.Proxy)
+
+		httpsReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "chatgpt.com"}}
+		resolvedHTTPS, err := tr.Proxy(httpsReq)
+		require.NoError(t, err)
+		require.Nil(t, resolvedHTTPS, "https/wss must return nil proxy so net/http.Transport calls DialTLSContext")
+
+		httpReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "example.com"}}
+		resolvedHTTP, err := tr.Proxy(httpReq)
+		require.NoError(t, err)
+		require.NotNil(t, resolvedHTTP, "plain http/ws must still route through proxy")
+		require.Equal(t, proxyURL, resolvedHTTP.String())
+	}
+
+	// HTTPS proxy falls back to net/http Proxy without plaintext CONNECT DialTLSContext.
+	httpsProxyClient, err := impl.proxyHTTPClient("https://127.0.0.1:38443")
+	require.NoError(t, err)
+	httpsTr, ok := httpsProxyClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, httpsTr.Proxy)
+	require.Nil(t, httpsTr.DialTLSContext)
+}
+
+func TestCoderOpenAIWSClientDialer_ProxiedWSSUsesRustlsUTLSThroughHTTPConnectProxy(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		captured     *tls.ClientHelloInfo
+		connectCalls atomic.Int32
+	)
+
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leafCert := certSrv.Certificate()
+	certSrv.Close()
+
+	serverTLS := &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsConn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = wsConn.CloseNow() }()
+
+		msgType, payload, err := wsConn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = wsConn.Write(r.Context(), msgType, payload)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			copied := *chi
+			copied.CipherSuites = append([]uint16(nil), chi.CipherSuites...)
+			copied.SupportedProtos = append([]string(nil), chi.SupportedProtos...)
+			captured = &copied
+			mu.Unlock()
+			return serverTLS, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Start a minimal local HTTP CONNECT proxy.
+	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = proxyListener.Close() }()
+
+	go func() {
+		for {
+			clientConn, acceptErr := proxyListener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				req, readErr := http.ReadRequest(br)
+				if readErr != nil || req.Method != http.MethodConnect {
+					return
+				}
+				connectCalls.Add(1)
+				upstreamConn, dialErr := net.DialTimeout("tcp", req.Host, 3*time.Second)
+				if dialErr != nil {
+					_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = upstreamConn.Close() }()
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(upstreamConn, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(c, upstreamConn); done <- struct{}{} }()
+				<-done
+			}(clientConn)
+		}
+	}()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(leafCert)
+
+	profile := tlsfingerprint.CodexWSRustlsProfile()
+	profile.RootCAs = certPool
+
+	dialer := &coderOpenAIWSClientDialer{
+		proxyClients: make(map[string]*openAIWSProxyClientEntry),
+		tlsProfile:   profile,
+	}
+
+	wssURL := "wss://" + strings.TrimPrefix(srv.URL, "https://")
+	proxyURL := "http://" + proxyListener.Addr().String()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, status, _, err := dialer.Dial(ctx, wssURL, http.Header{"User-Agent": {"codex_cli_rs/0.146.0"}}, proxyURL)
+	require.NoError(t, err)
+	require.Zero(t, status)
+	defer func() { _ = conn.Close() }()
+
+	require.NoError(t, conn.WriteJSON(ctx, map[string]string{"via": "proxy"}))
+	got, err := conn.ReadMessage(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"via":"proxy"}`, string(got))
+
+	require.Equal(t, int32(1), connectCalls.Load(), "proxied wss:// must tunnel through the HTTP CONNECT proxy")
+	mu.Lock()
+	hello := captured
+	mu.Unlock()
+	require.NotNil(t, hello, "server should have observed TLS ClientHello")
+	require.Equal(t, []string{"http/1.1"}, hello.SupportedProtos, "proxied WS handshake must advertise http/1.1 ALPN only")
+	require.Equal(t, tlsfingerprint.CodexWSRustlsProfile().CipherSuites, hello.CipherSuites, "proxied WS handshake must use rustls cipher suites instead of stdlib crypto/tls")
 }

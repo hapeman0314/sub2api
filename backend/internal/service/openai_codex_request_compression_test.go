@@ -204,3 +204,44 @@ func TestDoOpenAIUpstreamKeepsCodexBodyWhenAccountSwitchOff(t *testing.T) {
 	require.Empty(t, upstream.header.Get("Content-Encoding"))
 	require.Equal(t, body, upstream.body)
 }
+
+func TestApplyCodexRequestCompressionNormalizesLibzstdStreamHeaderAcrossSizes(t *testing.T) {
+	wantPrefix := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58}
+	chunk := `{"type":"message","role":"user","content":[{"type":"input_text","text":"0123456789abcdef-codex-zstd-payload"}]},`
+
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{name: "tiny", body: []byte(`{"model":"gpt-5.4"}`)},
+		{name: "small", body: []byte(`{"model":"gpt-5.4","input":[{"text":"hello world"}]}`)},
+		{name: "medium", body: []byte(`{"model":"gpt-5.4","input":[` + strings.Repeat(chunk, 250) + `{}]}`)},
+		{name: "large_over_2mb_window", body: []byte(`{"model":"gpt-5.4","input":[` + strings.Repeat(chunk, 24000) + `{}]}`)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newCodexUpstreamTestRequest(t, chatgptCodexURL, tc.body)
+			require.NoError(t, applyCodexRequestCompression(req, codexCompressionEnabledAccount()))
+			require.Equal(t, "zstd", req.Header.Get("Content-Encoding"))
+
+			wire := readRequestBody(t, req.Body)
+			require.GreaterOrEqual(t, len(wire), len(wantPrefix))
+			require.Equal(t, wantPrefix, wire[:len(wantPrefix)], "must emit libzstd streaming default 6-byte header")
+			require.Equal(t, tc.body, decodeZstd(t, wire))
+		})
+	}
+}
+
+func TestNormalizeCodexZstdFrameHeaderErrors(t *testing.T) {
+	_, err := normalizeCodexZstdFrameHeader([]byte{0x00, 0x01, 0x02, 0x03, 0x00})
+	require.Error(t, err)
+
+	// Content checksum flag set (bit 2) must be rejected.
+	_, err = normalizeCodexZstdFrameHeader([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58})
+	require.Error(t, err)
+
+	// Truncated header (FCS flag = 2 expects 4-byte FCS + window descriptor).
+	_, err = normalizeCodexZstdFrameHeader([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x80, 0x58, 0x01})
+	require.Error(t, err)
+}

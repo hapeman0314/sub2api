@@ -35,6 +35,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
+	s.maybeRefreshCodexWireTimezone(ctx, account)
 	modelResult := gjson.GetBytes(body, "model")
 	requestedModel := strings.TrimSpace(modelResult.String())
 	if modelResult.Type != gjson.String || requestedModel == "" {
@@ -50,6 +51,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 		return nil, fmt.Errorf("sanitize alpha search request body: %w", err)
 	}
 	body = sanitizedBody
+	if account.UsesOpenAICodexProtocol() {
+		body = rewriteCodexAlphaSearchUserLocation(account, body)
+	}
 
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {

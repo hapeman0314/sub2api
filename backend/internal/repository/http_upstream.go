@@ -6,7 +6,10 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -262,11 +265,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	if req != nil && req.URL != nil {
 		targetHost = req.URL.Host
 	}
-	proxyInfo := "direct"
-	if proxyURL != "" {
-		proxyInfo = proxyURL
-	}
-	slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "target", targetHost, "proxy", proxyInfo, "profile", profile.Name)
+	slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "target", targetHost, "proxy", redactProxyURLForLog(proxyURL), "profile", profile.Name)
 
 	if err := s.validateRequestHost(req); err != nil {
 		return nil, err
@@ -283,11 +282,13 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
 	if err != nil {
+		s.recordOpenAIHTTP2Failure(upstreamProfile, entry.protocolMode, entry.proxyKey, err)
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
 		slog.Debug("tls_fingerprint_request_failed", "account_id", accountID, "error", err)
 		return nil, err
 	}
+	s.recordOpenAIHTTP2Success(upstreamProfile, entry.protocolMode, entry.proxyKey)
 
 	resp.Body = wrapTrackedBody(resp.Body, func() {
 		atomic.AddInt64(&entry.inFlight, -1)
@@ -573,9 +574,19 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	}
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, upstreamProfile)
-	// TLS 指纹客户端使用独立的缓存键，加 "tls:" 前缀
-	cacheKey := "tls:" + buildCacheKey(isolation, proxyKey, accountID, upstreamProtocolModeDefault)
-	poolKey := buildPoolKey(settings, upstreamProtocolModeDefault) + ":tls"
+	protocolMode := upstreamProtocolModeDefault
+	effectiveProfile := profile
+	if upstreamProfile == service.HTTPUpstreamProfileOpenAI && s.cfg != nil {
+		protocolMode = s.resolveProtocolMode(upstreamProfile, proxyKey, parsedProxy)
+		if protocolMode == upstreamProtocolModeOpenAIH1 || protocolMode == upstreamProtocolModeOpenAIH1Fallback {
+			effectiveProfile = cloneTLSProfileForHTTP1(profile)
+		}
+	}
+	// TLS 指纹客户端使用独立的缓存键，包含协议模式与 profile 规范哈希以防不同指纹配置碰撞
+	profileKey := buildTLSProfileCacheKey(effectiveProfile)
+	cacheKey := "tls:" + buildCacheKey(isolation, proxyKey, accountID, protocolMode) + "|tls_profile:" + profileKey
+	poolKey := buildPoolKey(settings, protocolMode) + ":tls:" + profileKey
+	redactedProxy := redactProxyURLForLog(proxyKey)
 
 	now := time.Now()
 	nowUnix := now.UnixNano()
@@ -588,7 +599,7 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 			atomic.AddInt64(&entry.inFlight, 1)
 		}
 		s.mu.RUnlock()
-		slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "cache_key", cacheKey)
+		slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "proxy", redactedProxy, "tls_profile", profileKey)
 		return entry, nil
 	}
 	s.mu.RUnlock()
@@ -602,12 +613,13 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 				atomic.AddInt64(&entry.inFlight, 1)
 			}
 			s.mu.Unlock()
-			slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "cache_key", cacheKey)
+			slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "proxy", redactedProxy, "tls_profile", profileKey)
 			return entry, nil
 		}
 		slog.Debug("tls_fingerprint_evicting_stale_client",
 			"account_id", accountID,
-			"cache_key", cacheKey,
+			"proxy", redactedProxy,
+			"tls_profile", profileKey,
 			"proxy_changed", entry.proxyKey != proxyKey,
 			"pool_changed", entry.poolKey != poolKey)
 		s.removeClientLocked(cacheKey, entry)
@@ -625,8 +637,8 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	}
 
 	// 创建带 TLS 指纹的 Transport
-	slog.Debug("tls_fingerprint_creating_new_client", "account_id", accountID, "cache_key", cacheKey, "proxy", proxyKey)
-	transport, err := buildUpstreamTransportWithTLSFingerprint(settings, parsedProxy, profile)
+	slog.Debug("tls_fingerprint_creating_new_client", "account_id", accountID, "proxy", redactedProxy, "tls_profile", profileKey, "protocol_mode", protocolMode)
+	transport, err := buildUpstreamTransportWithTLSFingerprint(settings, parsedProxy, effectiveProfile)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("build TLS fingerprint transport: %w", err)
@@ -638,9 +650,10 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	}
 
 	entry := &upstreamClientEntry{
-		client:   client,
-		proxyKey: proxyKey,
-		poolKey:  poolKey,
+		client:       client,
+		proxyKey:     proxyKey,
+		poolKey:      poolKey,
+		protocolMode: protocolMode,
 	}
 	atomic.StoreInt64(&entry.lastUsed, nowUnix)
 	if markInFlight {
@@ -1447,24 +1460,267 @@ func enableHTTP2KeepAlive(transport *http.Transport, protocolMode string) (*http
 	return h2, nil
 }
 
-// buildUpstreamTransportWithTLSFingerprint 构建带 TLS 指纹伪装的 Transport
-// 使用 utls 库模拟 Claude CLI 的 TLS 指纹
-//
-// 参数:
-//   - settings: 连接池配置
-//   - proxyURL: 代理 URL（nil 表示直连）
-//   - profile: TLS 指纹配置
-//
-// 返回:
-//   - *http.Transport: 配置好的 Transport 实例
-//   - error: 配置错误
-//
-// 代理类型处理:
-//   - nil/空: 直连，使用 TLSFingerprintDialer
-//   - http/https: HTTP 代理，使用 HTTPProxyDialer（CONNECT 隧道 + utls 握手）
-//   - socks5: SOCKS5 代理，使用 SOCKS5ProxyDialer（SOCKS5 隧道 + utls 握手）
-func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http.Transport, error) {
+const tlsFingerprintH1FallbackTTL = 5 * time.Minute
+
+var errTLSFingerprintALPNNotH2 = errors.New("tls fingerprint server did not negotiate h2")
+
+func redactProxyURLForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == directProxyKey {
+		return directProxyKey
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "<invalid-proxy>"
+	}
+	return parsed.Redacted()
+}
+
+func buildTLSProfileCacheKey(profile *tlsfingerprint.Profile) string {
+	if profile == nil {
+		return "default|alpn:http/1.1"
+	}
+	name := strings.TrimSpace(profile.Name)
+	if name == "" {
+		name = "default"
+	}
+	alpn := "http/1.1"
+	if len(profile.ALPNProtocols) > 0 {
+		alpn = strings.Join(profile.ALPNProtocols, ",")
+	}
+	h := sha256.New()
+	var lenBuf [4]byte
+	writeUint16Slice := func(vals []uint16) {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(vals)))
+		_, _ = h.Write(lenBuf[:])
+		var vBuf [2]byte
+		for _, v := range vals {
+			binary.BigEndian.PutUint16(vBuf[:], v)
+			_, _ = h.Write(vBuf[:])
+		}
+	}
+	writeStringSlice := func(vals []string) {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(vals)))
+		_, _ = h.Write(lenBuf[:])
+		for _, s := range vals {
+			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write([]byte(s))
+		}
+	}
+	if profile.EnableGREASE {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	writeUint16Slice(profile.CipherSuites)
+	writeUint16Slice(profile.Curves)
+	writeUint16Slice(profile.PointFormats)
+	writeUint16Slice(profile.SignatureAlgorithms)
+	writeStringSlice(profile.ALPNProtocols)
+	writeUint16Slice(profile.SupportedVersions)
+	writeUint16Slice(profile.KeyShareGroups)
+	writeUint16Slice(profile.PSKModes)
+	writeUint16Slice(profile.Extensions)
+	sum := h.Sum(nil)
+	return name + "|alpn:" + alpn + "|spec:" + hex.EncodeToString(sum[:8])
+}
+
+func profileSupportsH2(profile *tlsfingerprint.Profile) bool {
+	if profile == nil {
+		return false
+	}
+	for _, proto := range profile.ALPNProtocols {
+		if proto == "h2" {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneTLSProfileForHTTP1(profile *tlsfingerprint.Profile) *tlsfingerprint.Profile {
+	if profile == nil {
+		return nil
+	}
+	clone := *profile
+	clone.ALPNProtocols = []string{"http/1.1"}
+	return &clone
+}
+
+// deferredCloseReadCloser delays closing req.Body during an H2 dial attempt so
+// that an ALPN non-h2 fallback can still pass the untouched original body to
+// the HTTP/1.1 transport without losing unread bytes or closing the reader.
+type deferredCloseReadCloser struct {
+	rc          io.ReadCloser
+	readAny     atomic.Bool
+	mu          sync.Mutex
+	closeWanted bool
+	released    bool
+	closed      bool
+}
+
+func (d *deferredCloseReadCloser) Read(p []byte) (int, error) {
+	d.readAny.Store(true)
+	return d.rc.Read(p)
+}
+
+func (d *deferredCloseReadCloser) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	if !d.released {
+		d.closeWanted = true
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	d.mu.Unlock()
+	return d.rc.Close()
+}
+
+func (d *deferredCloseReadCloser) wasRead() bool {
+	return d.readAny.Load()
+}
+
+func (d *deferredCloseReadCloser) release(closeIfNeverRead bool) {
+	d.mu.Lock()
+	d.released = true
+	shouldClose := !d.closed && (d.closeWanted || (closeIfNeverRead && !d.readAny.Load()))
+	if shouldClose {
+		d.closed = true
+	}
+	d.mu.Unlock()
+	if shouldClose {
+		_ = d.rc.Close()
+	}
+}
+
+// tlsFingerprintH2RoundTripper runs HTTP/2 over a uTLS DialTLSContext for
+// profiles that advertise "h2" in ALPN, with transparent HTTP/1.1 fallback
+// when an upstream TLS server negotiates a non-h2 protocol.
+type tlsFingerprintH2RoundTripper struct {
+	h2                    *http2.Transport
+	h1                    *http.Transport
+	responseHeaderTimeout time.Duration
+	h1FallbackHosts       sync.Map // key: lowercase host -> time.Time expiry
+}
+
+func (t *tlsFingerprintH2RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+		return t.h1.RoundTrip(req)
+	}
+	host := strings.ToLower(strings.TrimSpace(req.URL.Host))
+	if t.isHostH1Fallback(host) {
+		return t.h1.RoundTrip(req)
+	}
+
+	h2Ctx := req.Context()
+	var (
+		cancelHeader    context.CancelCauseFunc
+		headerTimer     *time.Timer
+		headersReceived atomic.Bool
+	)
+	if t.responseHeaderTimeout > 0 {
+		h2Ctx, cancelHeader = context.WithCancelCause(h2Ctx)
+		headerTimer = time.AfterFunc(t.responseHeaderTimeout, func() {
+			if !headersReceived.Load() {
+				cancelHeader(context.DeadlineExceeded)
+			}
+		})
+	}
+
+	h2Req := req.Clone(h2Ctx)
+	var holder *deferredCloseReadCloser
+	if req.Body != nil && req.Body != http.NoBody {
+		holder = &deferredCloseReadCloser{rc: req.Body}
+		h2Req.Body = holder
+	}
+
+	resp, err := t.h2.RoundTrip(h2Req)
+	if err == nil {
+		headersReceived.Store(true)
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
+		if holder != nil {
+			holder.release(false)
+		}
+		if cancelHeader != nil {
+			if resp.Body != nil {
+				resp.Body = wrapTrackedBody(resp.Body, func() {
+					cancelHeader(nil)
+				})
+			} else {
+				cancelHeader(nil)
+			}
+		}
+		return resp, nil
+	}
+
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
+	headerTimedOut := cancelHeader != nil && errors.Is(context.Cause(h2Ctx), context.DeadlineExceeded) && req.Context().Err() == nil
+	if cancelHeader != nil {
+		cancelHeader(nil)
+	}
+
+	if errors.Is(err, errTLSFingerprintALPNNotH2) && (holder == nil || !holder.wasRead()) {
+		t.markHostH1Fallback(host)
+		slog.Debug("tls_fingerprint_h2_alpn_fallback_h1", "host", host, "error", err)
+		return t.h1.RoundTrip(req)
+	}
+
+	if holder != nil {
+		holder.release(true)
+	}
+	if headerTimedOut {
+		return nil, fmt.Errorf("timeout awaiting response headers: %w", context.DeadlineExceeded)
+	}
+	return nil, err
+}
+
+func (t *tlsFingerprintH2RoundTripper) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if t.h2 != nil {
+		t.h2.CloseIdleConnections()
+	}
+	if t.h1 != nil {
+		t.h1.CloseIdleConnections()
+	}
+}
+
+func (t *tlsFingerprintH2RoundTripper) isHostH1Fallback(host string) bool {
+	if host == "" {
+		return false
+	}
+	raw, ok := t.h1FallbackHosts.Load(host)
+	if !ok {
+		return false
+	}
+	until, ok := raw.(time.Time)
+	if !ok || !time.Now().Before(until) {
+		t.h1FallbackHosts.Delete(host)
+		return false
+	}
+	return true
+}
+
+func (t *tlsFingerprintH2RoundTripper) markHostH1Fallback(host string) {
+	if host == "" {
+		return
+	}
+	t.h1FallbackHosts.Store(host, time.Now().Add(tlsFingerprintH1FallbackTTL))
+}
+
+func buildHTTP1TLSFingerprintTransport(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http.Transport, error) {
 	transport := &http.Transport{
+		DialContext:           newUpstreamDialer().DialContext,
+		TLSHandshakeTimeout:   defaultUpstreamTLSHandshakeTimeout,
 		MaxIdleConns:          settings.maxIdleConns,
 		MaxIdleConnsPerHost:   settings.maxIdleConnsPerHost,
 		MaxConnsPerHost:       settings.maxConnsPerHost,
@@ -1474,39 +1730,112 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 		ForceAttemptHTTP2: false,
 	}
 
-	// 根据代理类型选择合适的 TLS 指纹 Dialer
 	if proxyURL == nil {
-		// 直连：使用 TLSFingerprintDialer
 		slog.Debug("tls_fingerprint_transport_direct")
-		dialer := tlsfingerprint.NewDialer(profile, nil)
-		transport.DialTLSContext = dialer.DialTLSContext
-	} else {
-		scheme := strings.ToLower(proxyURL.Scheme)
-		switch scheme {
-		case "socks5", "socks5h":
-			// SOCKS5 代理：使用 SOCKS5ProxyDialer
-			slog.Debug("tls_fingerprint_transport_socks5", "proxy", proxyURL.Host)
-			socks5Dialer := tlsfingerprint.NewSOCKS5ProxyDialer(profile, proxyURL)
-			transport.DialTLSContext = socks5Dialer.DialTLSContext
-		case "https":
-			// The fingerprint dialer emits a plaintext CONNECT preface and cannot
-			// establish TLS to an HTTPS proxy. Keep proxy routing via net/http.
-			return buildUpstreamTransport(settings, proxyURL, upstreamProtocolModeDefault)
-		case "http":
-			// HTTP/HTTPS 代理：使用 HTTPProxyDialer（CONNECT 隧道）
-			slog.Debug("tls_fingerprint_transport_http_connect", "proxy", proxyURL.Host)
-			httpDialer := tlsfingerprint.NewHTTPProxyDialer(profile, proxyURL)
-			transport.DialTLSContext = httpDialer.DialTLSContext
-		default:
-			// 未知代理类型，回退到普通代理配置（无 TLS 指纹）
-			slog.Debug("tls_fingerprint_transport_unknown_scheme_fallback", "scheme", scheme)
-			if err := proxyutil.ConfigureTransportProxy(transport, proxyURL); err != nil {
-				return nil, err
+		dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, nil)
+		if err != nil {
+			return nil, err
+		}
+		transport.DialTLSContext = dialTLS
+		return transport, nil
+	}
+
+	scheme := strings.ToLower(proxyURL.Scheme)
+	switch scheme {
+	case "socks5", "socks5h":
+		slog.Debug("tls_fingerprint_transport_socks5", "proxy", proxyURL.Host)
+		dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		transport.DialTLSContext = dialTLS
+		// Preserve proxy routing for non-HTTPS requests (e.g. https->http redirects)
+		// while returning (nil, nil) for https so net/http.Transport invokes DialTLSContext.
+		proxyCopy := *proxyURL
+		transport.Proxy = func(r *http.Request) (*url.URL, error) {
+			if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+				return nil, nil
 			}
+			return &proxyCopy, nil
+		}
+	case "https":
+		// The fingerprint dialer emits a plaintext CONNECT preface and cannot
+		// establish TLS to an HTTPS proxy. Keep proxy routing via net/http.
+		return buildUpstreamTransport(settings, proxyURL, upstreamProtocolModeDefault)
+	case "http":
+		slog.Debug("tls_fingerprint_transport_http_connect", "proxy", proxyURL.Host)
+		dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		transport.DialTLSContext = dialTLS
+		// Preserve proxy routing for non-HTTPS requests (e.g. https->http redirects)
+		// while returning (nil, nil) for https so net/http.Transport invokes DialTLSContext.
+		proxyCopy := *proxyURL
+		transport.Proxy = func(r *http.Request) (*url.URL, error) {
+			if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+				return nil, nil
+			}
+			return &proxyCopy, nil
+		}
+	default:
+		// 未知代理类型，回退到普通代理配置（无 TLS 指纹）
+		slog.Debug("tls_fingerprint_transport_unknown_scheme_fallback", "scheme", scheme)
+		if err := proxyutil.ConfigureTransportProxy(transport, proxyURL); err != nil {
+			return nil, err
 		}
 	}
 
 	return transport, nil
+}
+
+// buildUpstreamTransportWithTLSFingerprint 构建带 TLS 指纹伪装的 Transport。
+// 当 profile.ALPNProtocols 包含 "h2" 且代理支持 uTLS 隧道（直连/http/socks5/socks5h）时，
+// 返回支持 HTTP/2（uTLS + ALPN 校验）与 HTTP/1.1 自动回退的 RoundTripper；
+// 否则返回 HTTP/1.1 *http.Transport，保持原有行为不变。
+func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (http.RoundTripper, error) {
+	if proxyURL != nil {
+		scheme := strings.ToLower(proxyURL.Scheme)
+		if scheme != "http" && scheme != "socks5" && scheme != "socks5h" {
+			return buildHTTP1TLSFingerprintTransport(settings, proxyURL, profile)
+		}
+	}
+
+	if !profileSupportsH2(profile) {
+		return buildHTTP1TLSFingerprintTransport(settings, proxyURL, profile)
+	}
+
+	h2DialTLS, err := tlsfingerprint.NewDialTLSContext(profile, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	h1Transport, err := buildHTTP1TLSFingerprintTransport(settings, proxyURL, cloneTLSProfileForHTTP1(profile))
+	if err != nil {
+		return nil, err
+	}
+
+	h2Transport := &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			conn, dialErr := h2DialTLS(ctx, network, addr)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			if alpn := tlsfingerprint.NegotiatedProtocol(conn); alpn != "h2" {
+				_ = conn.Close()
+				return nil, fmt.Errorf("%w: negotiated %q", errTLSFingerprintALPNNotH2, alpn)
+			}
+			return conn, nil
+		},
+		IdleConnTimeout: settings.idleConnTimeout,
+		ReadIdleTimeout: openAIHTTP2ReadIdleTimeout,
+		PingTimeout:     openAIHTTP2PingTimeout,
+	}
+
+	return &tlsFingerprintH2RoundTripper{
+		h2:                    h2Transport,
+		h1:                    h1Transport,
+		responseHeaderTimeout: settings.responseHeaderTimeout,
+	}, nil
 }
 
 // trackedBody 带跟踪功能的响应体包装器

@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func newTurnStateTestContext(t *testing.T, apiKeyID int64, sessionID string) (*gin.Context, *httptest.ResponseRecorder) {
@@ -28,22 +29,43 @@ func newTurnStateTestContext(t *testing.T, apiKeyID int64, sessionID string) (*g
 	return c, rec
 }
 
-func TestOpenAICodexTurnStateSeed(t *testing.T) {
+func TestOpenAICodexTurnStateKeyAndOwner(t *testing.T) {
+	key1 := openAICodexTurnStateKey("blob-A")
+	key2 := openAICodexTurnStateKey("blob-B")
+	require.Len(t, key1, 24)
+	require.NotEqual(t, key1, key2)
+	require.Equal(t, key1, openAICodexTurnStateKey("blob-A"))
+
 	c, _ := newTurnStateTestContext(t, 7, "sess-1")
-	require.Equal(t, "7\x00sess-1", openAICodexTurnStateSeed(c))
+	oauthA := &Account{
+		ID:       10,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"chatgpt_account_id": "acct-1",
+			"chatgpt_user_id":    "user-1",
+		},
+	}
+	require.Equal(t, "chatgpt:acct-1:user:user-1", openAICodexTurnStateOwner(c, oauthA))
 
-	// 连字符形式优先（Codex CLI 标准头）
-	c.Request.Header.Set("session-id", "sess-hyphen")
-	require.Equal(t, "7\x00sess-hyphen", openAICodexTurnStateSeed(c))
+	// Shadow row staged with parent credential source shares the exact same owner.
+	parentID := int64(10)
+	shadow := &Account{
+		ID:              11,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		ParentAccountID: &parentID,
+	}
+	c.Set(codexAccountIdentitySourceContextKey, oauthA)
+	require.Equal(t, "chatgpt:acct-1:user:user-1", openAICodexTurnStateOwner(c, shadow))
 
-	// 无会话标识 → 不跟踪
-	cNoSession, _ := newTurnStateTestContext(t, 7, "")
-	require.Empty(t, openAICodexTurnStateSeed(cNoSession))
-
-	require.Empty(t, openAICodexTurnStateSeed(nil))
+	// Fallback to local row ID when account has no credential namespace (e.g. API key).
+	cPlain, _ := newTurnStateTestContext(t, 7, "sess-2")
+	apiKeyAcc := &Account{ID: 55, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	require.Equal(t, "id:55", openAICodexTurnStateOwner(cPlain, apiKeyAcc))
 }
 
-func TestRelayOpenAICodexTurnState_SetsHeaderAndRecordsProvenance(t *testing.T) {
+func TestRelayOpenAICodexTurnState_SetsHeaderAndRecordsBlobOrigin(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	account := &Account{ID: 42}
 	c, _ := newTurnStateTestContext(t, 7, "sess-relay")
@@ -54,11 +76,11 @@ func TestRelayOpenAICodexTurnState_SetsHeaderAndRecordsProvenance(t *testing.T) 
 
 	require.Equal(t, "blob-A", c.Writer.Header().Get("X-Codex-Turn-State"))
 
-	raw, ok := svc.openaiCodexTurnStateOrigins.Load("7\x00sess-relay")
+	raw, ok := svc.openaiCodexTurnStateOrigins.Load(openAICodexTurnStateKey("blob-A"))
 	require.True(t, ok)
 	origin, ok := raw.(openAICodexTurnStateOrigin)
 	require.True(t, ok)
-	require.Equal(t, int64(42), origin.accountID)
+	require.Equal(t, "id:42", origin.owner)
 	require.True(t, origin.expiresAt.After(time.Now()))
 }
 
@@ -71,7 +93,7 @@ func TestRelayOpenAICodexTurnState_ClearsStaleValueWhenUpstreamAbsent(t *testing
 	svc.relayOpenAICodexTurnState(c, &Account{ID: 43}, http.Header{})
 
 	require.Empty(t, c.Writer.Header().Get("X-Codex-Turn-State"))
-	_, ok := svc.openaiCodexTurnStateOrigins.Load("7\x00sess-stale")
+	_, ok := svc.openaiCodexTurnStateOrigins.Load(openAICodexTurnStateKey("blob-old"))
 	require.False(t, ok)
 }
 
@@ -86,16 +108,16 @@ func TestStageOpenAICodexTurnState_StagedHeaders(t *testing.T) {
 	stageOpenAICodexTurnState(&staged, upstream)
 	require.NotNil(t, staged)
 	require.Equal(t, "blob-B", staged.Get("X-Codex-Turn-State"))
-	_, noted := svc.openaiCodexTurnStateOrigins.Load("9\x00sess-staged")
+	_, noted := svc.openaiCodexTurnStateOrigins.Load(openAICodexTurnStateKey("blob-B"))
 	require.False(t, noted, "暂存阶段不得记录溯源：该 attempt 仍可能 failover 丢弃")
 
 	// 真正提交时才记录
 	svc.noteStagedOpenAICodexTurnStateCommitted(c, &Account{ID: 44}, staged)
-	raw, ok := svc.openaiCodexTurnStateOrigins.Load("9\x00sess-staged")
+	raw, ok := svc.openaiCodexTurnStateOrigins.Load(openAICodexTurnStateKey("blob-B"))
 	require.True(t, ok)
 	origin, ok := raw.(openAICodexTurnStateOrigin)
 	require.True(t, ok)
-	require.Equal(t, int64(44), origin.accountID)
+	require.Equal(t, "id:44", origin.owner)
 
 	// 上游无值 → 清除已暂存的值；nil 集合保持 nil
 	stageOpenAICodexTurnState(&staged, http.Header{})
@@ -126,11 +148,11 @@ func TestStagedTurnState_AbandonedAttemptDoesNotPoisonProvenance(t *testing.T) {
 	svc.guardOpenAICodexTurnStateEcho(c, &Account{ID: 52}, h)
 	require.Equal(t, "blob-A", h.Get("x-codex-turn-state"))
 
-	raw, ok := svc.openaiCodexTurnStateOrigins.Load("11\x00sess-abandoned")
+	raw, ok := svc.openaiCodexTurnStateOrigins.Load(openAICodexTurnStateKey("blob-A"))
 	require.True(t, ok)
 	origin, ok := raw.(openAICodexTurnStateOrigin)
 	require.True(t, ok)
-	require.Equal(t, int64(52), origin.accountID)
+	require.Equal(t, "id:52", origin.owner)
 }
 
 func TestNoteStagedOpenAICodexTurnStateCommitted_NoopWithoutState(t *testing.T) {
@@ -140,8 +162,12 @@ func TestNoteStagedOpenAICodexTurnStateCommitted_NoopWithoutState(t *testing.T) 
 	svc.noteStagedOpenAICodexTurnStateCommitted(c, &Account{ID: 60}, nil)
 	svc.noteStagedOpenAICodexTurnStateCommitted(c, &Account{ID: 60}, http.Header{"X-Request-Id": []string{"rid"}})
 
-	_, ok := svc.openaiCodexTurnStateOrigins.Load("12\x00sess-nostate")
-	require.False(t, ok)
+	count := 0
+	svc.openaiCodexTurnStateOrigins.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	require.Zero(t, count)
 }
 
 func TestGuardOpenAICodexTurnStateEcho(t *testing.T) {
@@ -165,17 +191,68 @@ func TestGuardOpenAICodexTurnStateEcho(t *testing.T) {
 		require.Equal(t, "blob-A", h.Get("x-codex-turn-state"))
 	})
 
-	t.Run("foreign_account_strips_echo", func(t *testing.T) {
+	t.Run("foreign_account_strips_echo_even_without_session_header", func(t *testing.T) {
 		svc := &OpenAIGatewayService{}
-		c, _ := newTurnStateTestContext(t, 7, "sess-g2")
+		c, _ := newTurnStateTestContext(t, 7, "")
 		upstream := http.Header{}
 		upstream.Set("x-codex-turn-state", "blob-A")
 		svc.relayOpenAICodexTurnState(c, &Account{ID: 42}, upstream)
 
-		// failover 换到账号 43：blob 由 42 铸造，必须剥离
+		// failover 换到账号 43：blob 由 42 铸造，必须剥离（按 blob 值溯源，不依赖 session 头）
 		h := newOutbound("blob-A")
 		svc.guardOpenAICodexTurnStateEcho(c, &Account{ID: 43}, h)
 		require.Empty(t, h.Get("x-codex-turn-state"))
+	})
+
+	t.Run("oncelock_first_write_wins_across_failover", func(t *testing.T) {
+		svc := &OpenAIGatewayService{}
+		c, _ := newTurnStateTestContext(t, 7, "sess-oncelock")
+		acctA := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "cg-A"}}
+		acctB := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "cg-B"}}
+
+		// Turn 1 minted blob-A on A; failover response minted blob-B on B (which codex-rs OnceLock ignores).
+		svc.noteOpenAICodexTurnStateOrigin(c, acctA, "blob-A")
+		svc.noteOpenAICodexTurnStateOrigin(c, acctB, "blob-B")
+
+		// Client replays blob-A to B -> stripped!
+		hToB := newOutbound("blob-A")
+		svc.guardOpenAICodexTurnStateEcho(c, acctB, hToB)
+		require.Empty(t, hToB.Get("x-codex-turn-state"))
+
+		// Client replays blob-A back to A -> still preserved (not overwritten by blob-B)!
+		hToA := newOutbound("blob-A")
+		svc.guardOpenAICodexTurnStateEcho(c, acctA, hToA)
+		require.Equal(t, "blob-A", hToA.Get("x-codex-turn-state"))
+	})
+
+	t.Run("parent_and_spark_shadow_share_credential_namespace", func(t *testing.T) {
+		svc := &OpenAIGatewayService{}
+		parent := &Account{
+			ID:       100,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"chatgpt_account_id": "acct-shared",
+				"chatgpt_user_id":    "user-shared",
+			},
+		}
+		parentID := parent.ID
+		shadow := &Account{
+			ID:              101,
+			Platform:        PlatformOpenAI,
+			Type:            AccountTypeOAuth,
+			ParentAccountID: &parentID,
+		}
+
+		cParent, _ := newTurnStateTestContext(t, 7, "sess-shadow")
+		cParent.Set(codexAccountIdentitySourceContextKey, parent)
+		svc.noteOpenAICodexTurnStateOrigin(cParent, parent, "blob-shared")
+
+		cShadow, _ := newTurnStateTestContext(t, 7, "sess-shadow")
+		cShadow.Set(codexAccountIdentitySourceContextKey, parent)
+		h := newOutbound("blob-shared")
+		svc.guardOpenAICodexTurnStateEcho(cShadow, shadow, h)
+		require.Equal(t, "blob-shared", h.Get("x-codex-turn-state"))
 	})
 
 	t.Run("no_provenance_passthrough", func(t *testing.T) {
@@ -189,23 +266,16 @@ func TestGuardOpenAICodexTurnStateEcho(t *testing.T) {
 	t.Run("expired_provenance_passthrough_and_pruned", func(t *testing.T) {
 		svc := &OpenAIGatewayService{}
 		c, _ := newTurnStateTestContext(t, 7, "sess-g4")
-		svc.openaiCodexTurnStateOrigins.Store("7\x00sess-g4", openAICodexTurnStateOrigin{
-			accountID: 42,
+		key := openAICodexTurnStateKey("blob-A")
+		svc.openaiCodexTurnStateOrigins.Store(key, openAICodexTurnStateOrigin{
+			owner:     "id:42",
 			expiresAt: time.Now().Add(-time.Minute),
 		})
 		h := newOutbound("blob-A")
 		svc.guardOpenAICodexTurnStateEcho(c, &Account{ID: 43}, h)
 		require.Equal(t, "blob-A", h.Get("x-codex-turn-state"))
-		_, ok := svc.openaiCodexTurnStateOrigins.Load("7\x00sess-g4")
+		_, ok := svc.openaiCodexTurnStateOrigins.Load(key)
 		require.False(t, ok)
-	})
-
-	t.Run("no_session_seed_noop", func(t *testing.T) {
-		svc := &OpenAIGatewayService{}
-		c, _ := newTurnStateTestContext(t, 7, "")
-		h := newOutbound("blob-A")
-		svc.guardOpenAICodexTurnStateEcho(c, &Account{ID: 43}, h)
-		require.Equal(t, "blob-A", h.Get("x-codex-turn-state"))
 	})
 
 	t.Run("no_echo_noop", func(t *testing.T) {
@@ -217,14 +287,42 @@ func TestGuardOpenAICodexTurnStateEcho(t *testing.T) {
 	})
 }
 
+func TestOpenAICodexTurnState_WSEventAndFrameGuard(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	c, _ := newTurnStateTestContext(t, 7, "sess-ws")
+	acctA := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "ws-acct-A"}}
+	acctB := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "ws-acct-B"}}
+
+	// Ignore non-metadata events.
+	svc.noteOpenAICodexTurnStateFromWSEvent(c, acctA, []byte(`{"type":"response.output_text.delta","delta":"x-codex-turn-state"}`))
+	require.Equal(t, "ws-blob-A", svc.guardOpenAICodexTurnStateValue(c, acctB, "ws-blob-A"))
+
+	// Record from response.metadata with mixed-case header key.
+	metadataFrame := []byte(`{"type":"response.metadata","headers":{"X-Codex-Turn-State":"ws-blob-A","x-request-id":"req_1"}}`)
+	svc.noteOpenAICodexTurnStateFromWSEvent(c, acctA, metadataFrame)
+
+	// Guard value form strips on foreign account, preserves on minting account.
+	require.Empty(t, svc.guardOpenAICodexTurnStateValue(c, acctB, "ws-blob-A"))
+	require.Equal(t, "ws-blob-A", svc.guardOpenAICodexTurnStateValue(c, acctA, "ws-blob-A"))
+
+	// Guard WS frame client_metadata strips foreign blob without touching sibling metadata.
+	wsFrame := []byte(`{"type":"response.create","model":"gpt-5.4","client_metadata":{"x-codex-turn-state":"ws-blob-A","x-codex-window-id":"win-1"}}`)
+	guardedB := svc.guardOpenAICodexWSFrameTurnState(c, acctB, wsFrame)
+	require.False(t, gjson.GetBytes(guardedB, "client_metadata.x-codex-turn-state").Exists())
+	require.Equal(t, "win-1", gjson.GetBytes(guardedB, "client_metadata.x-codex-window-id").String())
+
+	guardedA := svc.guardOpenAICodexWSFrameTurnState(c, acctA, wsFrame)
+	require.Equal(t, "ws-blob-A", gjson.GetBytes(guardedA, "client_metadata.x-codex-turn-state").String())
+}
+
 func TestSweepOpenAICodexTurnStateOrigins_PrunesExpiredEntries(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	svc.openaiCodexTurnStateOrigins.Store("expired", openAICodexTurnStateOrigin{
-		accountID: 1,
+		owner:     "id:1",
 		expiresAt: time.Now().Add(-time.Minute),
 	})
 	svc.openaiCodexTurnStateOrigins.Store("alive", openAICodexTurnStateOrigin{
-		accountID: 2,
+		owner:     "id:2",
 		expiresAt: time.Now().Add(time.Hour),
 	})
 

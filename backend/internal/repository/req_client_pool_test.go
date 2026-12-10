@@ -2,8 +2,10 @@ package repository
 
 import (
 	"context"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 )
@@ -148,4 +151,208 @@ func TestGetSharedReqClient_ImpersonateUsesFirefoxFingerprint(t *testing.T) {
 	// chatgpt.com 的 Cloudflare 会质询 req 内置的 Chrome/120 伪装，必须保持 Firefox 指纹。
 	require.Contains(t, client.Headers.Get("User-Agent"), "Firefox/")
 	require.NotContains(t, client.Headers.Get("User-Agent"), "Chrome/")
+}
+
+func TestCreateCodexBackendReqClient_NonBrowserHTTP2WithCodexTLS(t *testing.T) {
+	sharedReqClients = sync.Map{}
+	client, err := CreateCodexBackendReqClient("")
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	require.Equal(t, 30*time.Second, client.GetClient().Timeout)
+	require.Contains(t, forceHTTPVersion(t, client), "2")
+	require.NotNil(t, client.GetTransport().DialTLSContext)
+
+	// Must not carry browser impersonation headers.
+	require.NotContains(t, client.Headers.Get("User-Agent"), "Firefox/")
+	require.NotContains(t, client.Headers.Get("User-Agent"), "Chrome/")
+	for key := range client.Headers {
+		lower := strings.ToLower(key)
+		require.False(t, strings.HasPrefix(lower, "sec-fetch-"), "unexpected browser header %s", key)
+		require.False(t, strings.HasPrefix(lower, "sec-ch-ua"), "unexpected client hint header %s", key)
+	}
+
+	// Reuses cached Codex client, and stays separate from CreatePrivacyReqClient.
+	again, err := CreateCodexBackendReqClient("")
+	require.NoError(t, err)
+	require.Same(t, client, again)
+
+	privacyClient, err := CreatePrivacyReqClient("")
+	require.NoError(t, err)
+	require.NotSame(t, client, privacyClient)
+	require.Contains(t, privacyClient.Headers.Get("User-Agent"), "Firefox/")
+}
+
+func TestCreateCodexBackendReqClient_ProxySchemes(t *testing.T) {
+	httpsReq, err := http.NewRequest(http.MethodGet, "https://chatgpt.com/backend-api/wham/usage", nil)
+	require.NoError(t, err)
+	httpReq, err := http.NewRequest(http.MethodGet, "http://example.com/health", nil)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name              string
+		proxyURL          string
+		wantDialTLS       bool
+		wantHTTPSProxyURL string
+		wantHTTPProxyURL  string
+	}{
+		{
+			name:              "http proxy uses DialTLSContext for https",
+			proxyURL:          "http://proxy.local:8080",
+			wantDialTLS:       true,
+			wantHTTPSProxyURL: "",
+			wantHTTPProxyURL:  "http://proxy.local:8080",
+		},
+		{
+			name:              "socks5 proxy upgrades to socks5h and uses DialTLSContext for https",
+			proxyURL:          "socks5://proxy.local:1080",
+			wantDialTLS:       true,
+			wantHTTPSProxyURL: "",
+			wantHTTPProxyURL:  "socks5h://proxy.local:1080",
+		},
+		{
+			name:              "https proxy keeps standard proxy fallback",
+			proxyURL:          "https://proxy.local:8443",
+			wantDialTLS:       false,
+			wantHTTPSProxyURL: "https://proxy.local:8443",
+			wantHTTPProxyURL:  "https://proxy.local:8443",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedReqClients = sync.Map{}
+			client, err := CreateCodexBackendReqClient(tc.proxyURL)
+			require.NoError(t, err)
+			if tc.wantDialTLS {
+				require.NotNil(t, client.GetTransport().DialTLSContext)
+			} else {
+				require.Nil(t, client.GetTransport().DialTLSContext)
+			}
+			proxyFn := client.GetTransport().Proxy
+			require.NotNil(t, proxyFn)
+
+			gotHTTPS, err := proxyFn(httpsReq)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantHTTPSProxyURL, proxyURLString(gotHTTPS))
+
+			gotHTTP, err := proxyFn(httpReq)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantHTTPProxyURL, proxyURLString(gotHTTP))
+		})
+	}
+
+	t.Run("invalid proxy URL fails fast", func(t *testing.T) {
+		sharedReqClients = sync.Map{}
+		_, err := CreateCodexBackendReqClient("://bad-proxy")
+		require.Error(t, err)
+	})
+}
+
+func proxyURLString(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return u.String()
+}
+
+func TestCreateCodexBackendReqClient_ServerTimingAndNoBrowserWireHeaders(t *testing.T) {
+	sharedReqClients = sync.Map{}
+	t.Cleanup(func() { sharedReqClients = sync.Map{} })
+
+	var captured http.Header
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = r.Header.Clone()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	client, err := CreateCodexBackendReqClient("")
+	require.NoError(t, err)
+
+	profile := tlsfingerprint.CodexRustlsProfile()
+	profile.RootCAs = roots
+	dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, nil)
+	require.NoError(t, err)
+	client.GetTransport().DialTLSContext = dialTLS
+
+	collector := servertiming.New(time.Now())
+	ctx := servertiming.WithCollector(context.Background(), collector)
+	resp, err := client.R().
+		SetContext(ctx).
+		SetHeader("User-Agent", "codex_cli_rs/0.118.0 (Mac OS 15.3.0; arm64) Apple_Terminal/455").
+		Get(server.URL)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+
+	require.Contains(t, collector.HeaderValue(time.Now(), "bypass"), "dep_http;dur=")
+	require.Equal(t, "codex_cli_rs/0.118.0 (Mac OS 15.3.0; arm64) Apple_Terminal/455", captured.Get("User-Agent"))
+	for key := range captured {
+		lower := strings.ToLower(key)
+		require.False(t, strings.HasPrefix(lower, "sec-fetch-"), "unexpected sec-fetch header: %s", key)
+		require.False(t, strings.HasPrefix(lower, "sec-ch-ua"), "unexpected sec-ch-ua header: %s", key)
+	}
+}
+
+func TestCreateCodexBackendReqClient_HTTPSNegotiatesHTTP2EndToEnd(t *testing.T) {
+	sharedReqClients = sync.Map{}
+	t.Cleanup(func() { sharedReqClients = sync.Map{} })
+
+	var (
+		gotProto   string
+		gotALPN    string
+		gotHeaders http.Header
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotProto = r.Proto
+		if r.TLS != nil {
+			gotALPN = r.TLS.NegotiatedProtocol
+		}
+		gotHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	client, err := CreateCodexBackendReqClient("")
+	require.NoError(t, err)
+
+	profile := tlsfingerprint.CodexRustlsProfile()
+	profile.RootCAs = roots
+	dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, nil)
+	require.NoError(t, err)
+	client.GetTransport().DialTLSContext = dialTLS
+
+	resp, err := client.R().
+		SetHeader("User-Agent", "codex_cli_rs/0.118.0 (Mac OS 15.3.0; arm64) Apple_Terminal/455").
+		Get(srv.URL)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, `{"ok":true}`, resp.String())
+	require.Equal(t, "HTTP/2.0", gotProto)
+	require.Equal(t, "h2", gotALPN)
+	for key := range gotHeaders {
+		lower := strings.ToLower(key)
+		require.False(t, strings.HasPrefix(lower, "sec-fetch-"), "unexpected sec-fetch header: %s", key)
+		require.False(t, strings.HasPrefix(lower, "sec-ch-ua"), "unexpected sec-ch-ua header: %s", key)
+	}
+}
+
+func TestCreateCodexBackendReqClient_DirectIgnoresEnvProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	sharedReqClients = sync.Map{}
+	t.Cleanup(func() { sharedReqClients = sync.Map{} })
+
+	client, err := CreateCodexBackendReqClient("")
+	require.NoError(t, err)
+	require.NotNil(t, client.GetTransport().DialTLSContext)
+	require.Nil(t, client.GetTransport().Proxy, "direct Codex client must clear http.ProxyFromEnvironment so env proxies never bypass uTLS")
 }

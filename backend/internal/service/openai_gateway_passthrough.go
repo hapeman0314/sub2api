@@ -153,6 +153,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	if account != nil && account.UsesOpenAICodexProtocol() {
+		s.maybeRefreshCodexWireTimezone(ctx, account)
+		// Project <environment_context> timezone/date and align web_search
+		// user_location before normalizeOpenAIPassthroughOAuthBody strips
+		// internal_chat_message_metadata_passthrough.
+		body = rewriteCodexEnvironmentTimezone(account, body)
+		body = rewriteCodexWebSearchUserLocation(account, body)
 		if isOpenAICodexModel(reqModel) && !gjson.GetBytes(body, "instructions").Exists() {
 			nextBody, setErr := sjson.SetBytes(body, "instructions", defaultCodexSynthInstructions(reqModel))
 			if setErr != nil {
@@ -440,8 +446,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		// x-codex-turn-state 溯源：下游回传由 writeOpenAIPassthroughResponseHeaders
 		// 在各 handler 的写头点强制放行，铸造账号在此统一记录，供出站守卫剥离
 		// failover 换号后的跨账号回带（openai_codex_turn_state.go）。
-		if extractOpenAICodexTurnState(resp.Header) != "" {
-			s.noteOpenAICodexTurnStateProvenance(c, account)
+		if turnState := extractOpenAICodexTurnState(resp.Header); turnState != "" {
+			s.noteOpenAICodexTurnStateOrigin(c, account, turnState)
 		}
 
 		if reqStream {
