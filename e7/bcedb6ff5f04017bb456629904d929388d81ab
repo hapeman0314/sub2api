@@ -1,0 +1,96 @@
+backend/cmd/server/VERSION
+  h_fd85d35ad73d3a 1
+backend/cmd/server/wire.go
+  h_fd85d35ad73d3a 53-55,73-76
+backend/cmd/server/wire_gen.go
+  h_fd85d35ad73d3a 163,209-210,388-391
+backend/internal/pkg/tlsfingerprint/codex_profile_test.go
+  h_fd85d35ad73d3a 1-299
+backend/internal/pkg/tlsfingerprint/dialer.go
+  h_fd85d35ad73d3a 8-9,11,17-18,24-29,38-44,129-177,180-283,289-292,331-335,343-348,377-380,388-394,434-435,468-472,479-481,493
+backend/internal/repository/claude_oauth_service.go
+  h_fd85d35ad73d3a 15,266-268,273,277-306
+backend/internal/repository/claude_oauth_service_test.go
+  h_fd85d35ad73d3a 8-9,12,15,399-479
+backend/internal/repository/http_upstream.go
+  h_fd85d35ad73d3a 9,11-12,268,285,291,577-589,602,616,621-622,640-641,653-656,1463-1720,1722-1723,1735-1757,1759-1785,1792-1840
+backend/internal/repository/http_upstream_test.go
+  h_fd85d35ad73d3a 102,104-105
+backend/internal/repository/http_upstream_tls_h2_test.go
+  h_fd85d35ad73d3a 1-358
+backend/internal/repository/req_client_pool.go
+  h_fd85d35ad73d3a 6,13,24,63,67-100,124,130-133,138,146-157
+backend/internal/repository/req_client_pool_test.go
+  h_fd85d35ad73d3a 5,8,17,155-358
+backend/internal/service/openai_alpha_search.go
+  h_fd85d35ad73d3a 38,54-56
+backend/internal/service/openai_codex_request_compression.go
+  h_fd85d35ad73d3a 5,16-22,24-87,137,141-147
+backend/internal/service/openai_codex_request_compression_test.go
+  h_fd85d35ad73d3a 207-247
+backend/internal/service/openai_codex_tool_names.go
+  h_fd85d35ad73d3a 16-17,365-375,382,405,431,448,489
+backend/internal/service/openai_codex_tool_names_test.go
+  h_fd85d35ad73d3a 69,105,108,111,117-118,139,157,162,167,212,214,216,221,226,228,231,243,251-264
+backend/internal/service/openai_codex_turn_state.go
+  h_fd85d35ad73d3a 4-5,12-13,16-21,24-36,38,42-53,56-59,62,65-67,79,82-83,102,104,107,117-123,126-127,130-131,137-140,143-144,147,150-151,154-177,180-181,184-194,197,202-229
+backend/internal/service/openai_codex_turn_state_test.go
+  h_fd85d35ad73d3a 14,32-37,39-60,62-65,68,79,83,96,111,116,120,151,155,165-170,194,196,201,207-257,269-271,277,290-317,321,325
+backend/internal/service/openai_codex_wire_timezone.go
+  h_fd85d35ad73d3a 1-345
+backend/internal/service/openai_codex_wire_timezone_resolver.go
+  h_fd85d35ad73d3a 1-327
+backend/internal/service/openai_codex_wire_timezone_resolver_test.go
+  h_fd85d35ad73d3a 1-324
+backend/internal/service/openai_codex_wire_timezone_test.go
+  h_fd85d35ad73d3a 1-346
+backend/internal/service/openai_codex_wire_user_location.go
+  h_fd85d35ad73d3a 1-181
+backend/internal/service/openai_codex_wire_user_location_test.go
+  h_fd85d35ad73d3a 1-156
+backend/internal/service/openai_gateway_chat_completions.go
+  h_fd85d35ad73d3a 121,305-312
+backend/internal/service/openai_gateway_forward.go
+  h_fd85d35ad73d3a 41,315-326
+backend/internal/service/openai_gateway_messages_tool_search_test.go
+  h_fd85d35ad73d3a 128-129
+backend/internal/service/openai_gateway_passthrough.go
+  h_fd85d35ad73d3a 156-161,449-450
+backend/internal/service/openai_gateway_service.go
+  h_fd85d35ad73d3a 470,603-611
+backend/internal/service/openai_plugin_transport.go
+  h_fd85d35ad73d3a 23-27
+backend/internal/service/openai_plugin_transport_test.go
+  h_fd85d35ad73d3a 1-119
+backend/internal/service/openai_quota_service.go
+  h_fd85d35ad73d3a 16,29-34,127-130,132-134,140,165-184,194,196,421,423,486,544-545,547,550,552-555,557-565,567,649,679-680,686
+backend/internal/service/openai_quota_service_test.go
+  h_fd85d35ad73d3a 1-259
+backend/internal/service/openai_quota_spark_window_test.go
+  h_fd85d35ad73d3a 555,566,582-589
+backend/internal/service/openai_ws_client.go
+  h_fd85d35ad73d3a 15,83-90,146-151,207-228,240-277
+backend/internal/service/openai_ws_client_test.go
+  h_fd85d35ad73d3a 4-7,9-10,12-16,20-21,130-392
+backend/internal/service/openai_ws_forwarder_ingress.go
+  h_fd85d35ad73d3a 93,286-292,370,534-538,573,597,914,1111
+backend/internal/service/openai_ws_v2_passthrough_adapter.go
+  h_fd85d35ad73d3a 704,762-768,792,862,1031-1037,1064,1297
+backend/internal/service/tls_fingerprint_profile_service.go
+  h_fd85d35ad73d3a 138-140,153-155,200-237
+backend/internal/service/tls_fingerprint_profile_service_test.go
+  h_fd85d35ad73d3a 1-134
+backend/internal/service/wire.go
+  h_fd85d35ad73d3a 189-244,246-248,254,259,949
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e7bcedb6ff5f04017bb456629904d929388d81ab",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
