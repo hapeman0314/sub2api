@@ -1,0 +1,320 @@
+backend/cmd/server/VERSION
+  h_fd85d35ad73d3a 1
+backend/cmd/server/wire_gen.go
+  h_fd85d35ad73d3a 296-297,302
+backend/internal/config/config.go
+  h_fd85d35ad73d3a 1060-1064,1077-1078,2567,3537-3542
+backend/internal/config/openai_capacity_shed_retry_after_policy_test.go
+  h_fd85d35ad73d3a 1-36
+backend/internal/handler/admin/dubias_probe_handler.go
+  h_fd85d35ad73d3a 1-68
+backend/internal/handler/admin/dubias_probe_handler_test.go
+  h_fd85d35ad73d3a 1-122
+backend/internal/handler/admin/openai_oauth_handler.go
+  h_fd85d35ad73d3a 224-228,230,419-423,425
+backend/internal/handler/gateway_handler_chat_completions.go
+  h_fd85d35ad73d3a 108
+backend/internal/handler/gateway_handler_responses.go
+  h_fd85d35ad73d3a 115
+backend/internal/handler/handler.go
+  h_fd85d35ad73d3a 46
+backend/internal/handler/openai_capacity_shed_retry_after_test.go
+  h_fd85d35ad73d3a 7,11,13-14,16-18,22-23,73-80,82,84-90,110-284
+backend/internal/handler/openai_chat_completions.go
+  h_fd85d35ad73d3a 180,440
+backend/internal/handler/openai_gateway_handler.go
+  h_fd85d35ad73d3a 86-87,129-131,739,1124,1520,1771,3276,3349,4678,4683-4692
+backend/internal/handler/openai_images.go
+  h_fd85d35ad73d3a 160-162,334
+backend/internal/handler/openai_responses_failover_cancel_test.go
+  h_fd85d35ad73d3a 54-58,82-85
+backend/internal/handler/wire.go
+  h_fd85d35ad73d3a 50,97,301
+backend/internal/pkg/codexrelease/artifact.go
+  h_fd85d35ad73d3a 1-337
+backend/internal/pkg/codexrelease/check.go
+  h_fd85d35ad73d3a 1-200
+backend/internal/pkg/codexrelease/codexrelease_test.go
+  h_fd85d35ad73d3a 1-788
+backend/internal/pkg/codexrelease/lzma2.go
+  h_fd85d35ad73d3a 1-681
+backend/internal/pkg/codexrelease/osversion.go
+  h_fd85d35ad73d3a 1-133
+backend/internal/pkg/codexrelease/rangereader.go
+  h_fd85d35ad73d3a 1-145
+backend/internal/pkg/codexrelease/scan.go
+  h_fd85d35ad73d3a 1-173
+backend/internal/pkg/codexrelease/xz.go
+  h_fd85d35ad73d3a 1-147
+backend/internal/pkg/dubias/LICENSE.dubias
+  h_fd85d35ad73d3a 1-21
+backend/internal/pkg/dubias/analysis.go
+  h_fd85d35ad73d3a 1-147
+backend/internal/pkg/dubias/challenge.go
+  h_fd85d35ad73d3a 1-83
+backend/internal/pkg/dubias/codec.go
+  h_fd85d35ad73d3a 1-233
+backend/internal/pkg/dubias/data.go
+  h_fd85d35ad73d3a 1-337
+backend/internal/pkg/dubias/dubias.go
+  h_fd85d35ad73d3a 1-184
+backend/internal/pkg/dubias/dubias_test.go
+  h_fd85d35ad73d3a 1-490
+backend/internal/pkg/dubias/features.go
+  h_fd85d35ad73d3a 1-413
+backend/internal/pkg/dubias/ranker.go
+  h_fd85d35ad73d3a 1-293
+backend/internal/pkg/dubias/templates.json
+  h_fd85d35ad73d3a 1-378
+backend/internal/pkg/dubias/tokenizer.go
+  h_fd85d35ad73d3a 1-1051
+backend/internal/pkg/dubias/tokenizer_bank.json
+  h_fd85d35ad73d3a 1-6426
+backend/internal/pkg/httpclient/fail_closed_proxy_test.go
+  h_fd85d35ad73d3a 1-137
+backend/internal/pkg/httpclient/pool.go
+  h_fd85d35ad73d3a 94-104,172,184-191,216-233
+backend/internal/server/routes/admin.go
+  h_fd85d35ad73d3a 401-403
+backend/internal/service/account_proxy_guard.go
+  h_fd85d35ad73d3a 1-124
+backend/internal/service/account_proxy_guard_test.go
+  h_fd85d35ad73d3a 1-188
+backend/internal/service/account_test_service.go
+  h_fd85d35ad73d3a 651,720,809,987-989,996,1171,2198,2308,2328,2391-2394,2485,3115,3250
+backend/internal/service/account_test_service_cn_adaptive.go
+  h_fd85d35ad73d3a 222
+backend/internal/service/account_test_service_openai_test.go
+  h_fd85d35ad73d3a 386-387,391,471,474
+backend/internal/service/account_test_service_typesafe.go
+  h_fd85d35ad73d3a 69
+backend/internal/service/account_usage_service.go
+  h_fd85d35ad73d3a 986,989,992,1831
+backend/internal/service/admin_account.go
+  h_fd85d35ad73d3a 473-475,778-780,1882,1914,1955,1986
+backend/internal/service/antigravity_bare_429_scope_test.go
+  h_fd85d35ad73d3a 1-127
+backend/internal/service/antigravity_gateway_claude.go
+  h_fd85d35ad73d3a 88
+backend/internal/service/antigravity_gateway_compat.go
+  h_fd85d35ad73d3a 415
+backend/internal/service/antigravity_gateway_gemini.go
+  h_fd85d35ad73d3a 123
+backend/internal/service/antigravity_gateway_retry.go
+  h_fd85d35ad73d3a 963-967,1337-1338,1341,1359-1370,1372-1373,1378-1383
+backend/internal/service/antigravity_gateway_service.go
+  h_fd85d35ad73d3a 444
+backend/internal/service/antigravity_gateway_upstream.go
+  h_fd85d35ad73d3a 75
+backend/internal/service/antigravity_oauth_service.go
+  h_fd85d35ad73d3a 51,108,214,283,436
+backend/internal/service/antigravity_quota_fetcher.go
+  h_fd85d35ad73d3a 274,277
+backend/internal/service/cn_provider_balance_service.go
+  h_fd85d35ad73d3a 303-305,307
+backend/internal/service/cn_provider_quota_service.go
+  h_fd85d35ad73d3a 349-351,353
+backend/internal/service/dubias_probe_service.go
+  h_fd85d35ad73d3a 1-1005
+backend/internal/service/dubias_probe_service_test.go
+  h_fd85d35ad73d3a 1-532
+backend/internal/service/gateway_anthropic_passthrough.go
+  h_fd85d35ad73d3a 70
+backend/internal/service/gateway_bedrock.go
+  h_fd85d35ad73d3a 95
+backend/internal/service/gateway_count_tokens.go
+  h_fd85d35ad73d3a 184,186,312,515-518
+backend/internal/service/gateway_forward.go
+  h_fd85d35ad73d3a 384,386,395
+backend/internal/service/gateway_forward_as_chat_completions.go
+  h_fd85d35ad73d3a 130
+backend/internal/service/gateway_forward_as_responses.go
+  h_fd85d35ad73d3a 134
+backend/internal/service/gateway_service.go
+  h_fd85d35ad73d3a 1488
+backend/internal/service/gateway_systemone.go
+  h_fd85d35ad73d3a 61
+backend/internal/service/gateway_upstream_request.go
+  h_fd85d35ad73d3a 90-93,1032-1034,1036-1040,1045
+backend/internal/service/gateway_websearch_emulation.go
+  h_fd85d35ad73d3a 229
+backend/internal/service/gemini_cached_content.go
+  h_fd85d35ad73d3a 1093
+backend/internal/service/gemini_chat_completions_compat_service.go
+  h_fd85d35ad73d3a 122
+backend/internal/service/gemini_messages_compat_service.go
+  h_fd85d35ad73d3a 571,1141,1895
+backend/internal/service/gemini_models_endpoints.go
+  h_fd85d35ad73d3a 410
+backend/internal/service/gemini_oauth_service.go
+  h_fd85d35ad73d3a 118,410,455,457,742
+backend/internal/service/gemini_token_provider.go
+  h_fd85d35ad73d3a 120-121
+backend/internal/service/grok_audio.go
+  h_fd85d35ad73d3a 91,178,280
+backend/internal/service/grok_media.go
+  h_fd85d35ad73d3a 736,837
+backend/internal/service/grok_observed_models.go
+  h_fd85d35ad73d3a 158-159
+backend/internal/service/grok_quota_service.go
+  h_fd85d35ad73d3a 530-532,534
+backend/internal/service/model_protocol_catalog.go
+  h_fd85d35ad73d3a 194
+backend/internal/service/model_rate_limit.go
+  h_fd85d35ad73d3a 175-182,186
+backend/internal/service/oauth_service.go
+  h_fd85d35ad73d3a 101,154,184,305
+backend/internal/service/openai_account_runtime_block_fastpath.go
+  h_fd85d35ad73d3a 148-157,192-196,215,259-267
+backend/internal/service/openai_account_runtime_block_fastpath_test.go
+  h_fd85d35ad73d3a 133-138
+backend/internal/service/openai_agent_identity.go
+  h_fd85d35ad73d3a 184
+backend/internal/service/openai_alpha_search.go
+  h_fd85d35ad73d3a 63,307,415-420,451
+backend/internal/service/openai_apikey_responses_probe.go
+  h_fd85d35ad73d3a 222
+backend/internal/service/openai_capacity_shed_model_rule_test.go
+  h_fd85d35ad73d3a 16,19,121-210
+backend/internal/service/openai_capacity_shed_retry_after_policy_test.go
+  h_fd85d35ad73d3a 1-58
+backend/internal/service/openai_codex_identity.go
+  h_fd85d35ad73d3a 134,141-151,178-186,253-263
+backend/internal/service/openai_codex_models_service.go
+  h_fd85d35ad73d3a 1887,1889-1891,1905
+backend/internal/service/openai_codex_text_allowance.go
+  h_fd85d35ad73d3a 1-168
+backend/internal/service/openai_codex_text_allowance_test.go
+  h_fd85d35ad73d3a 1-204
+backend/internal/service/openai_codex_transform.go
+  h_fd85d35ad73d3a 524,618,867,1324-1391,1397-1400,1410,1414-1416,1421-1430,1465-1475,1607-1608,1613-1619
+backend/internal/service/openai_codex_transform_test.go
+  h_fd85d35ad73d3a 1830-1999
+backend/internal/service/openai_codex_turn_metadata.go
+  h_fd85d35ad73d3a 4,6-9,13-182,184-192,215-253,255
+backend/internal/service/openai_codex_turn_metadata_test.go
+  h_fd85d35ad73d3a 89-182
+backend/internal/service/openai_codex_version_sync_service.go
+  h_fd85d35ad73d3a 5-7,9-10,13,15-17,36-46,49-53,55-56,65-86,95,101-107,116-119,135-158,166-168,172-206,239-265,289,293-549
+backend/internal/service/openai_compat_chat_identity.go
+  h_fd85d35ad73d3a 1-570
+backend/internal/service/openai_compat_chat_identity_test.go
+  h_fd85d35ad73d3a 1-379
+backend/internal/service/openai_embeddings.go
+  h_fd85d35ad73d3a 94
+backend/internal/service/openai_gateway_cc_pipeline.go
+  h_fd85d35ad73d3a 280
+backend/internal/service/openai_gateway_chat_completions.go
+  h_fd85d35ad73d3a 213-214,306-310,342,346-361,423,429-441,446,464
+backend/internal/service/openai_gateway_chat_completions_anthropic_native.go
+  h_fd85d35ad73d3a 115
+backend/internal/service/openai_gateway_count_tokens.go
+  h_fd85d35ad73d3a 82,323,470-475,482-488
+backend/internal/service/openai_gateway_forward.go
+  h_fd85d35ad73d3a 448-449,1081,1130,1311,1314-1316,1377-1381,1453,1543-1545,1652,1671
+backend/internal/service/openai_gateway_grok.go
+  h_fd85d35ad73d3a 105,1403
+backend/internal/service/openai_gateway_grok_chat_bridge.go
+  h_fd85d35ad73d3a 606
+backend/internal/service/openai_gateway_messages.go
+  h_fd85d35ad73d3a 434
+backend/internal/service/openai_gateway_messages_anthropic_native.go
+  h_fd85d35ad73d3a 99
+backend/internal/service/openai_gateway_passthrough.go
+  h_fd85d35ad73d3a 350,451,478,699
+backend/internal/service/openai_gateway_responses_anthropic_native.go
+  h_fd85d35ad73d3a 114
+backend/internal/service/openai_gateway_scheduling.go
+  h_fd85d35ad73d3a 621-624
+backend/internal/service/openai_gateway_upstream_errors.go
+  h_fd85d35ad73d3a 429-434
+backend/internal/service/openai_gateway_usage.go
+  h_fd85d35ad73d3a 1116-1118,1308-1311
+backend/internal/service/openai_imagegen_allowance.go
+  h_fd85d35ad73d3a 1-204
+backend/internal/service/openai_imagegen_allowance_test.go
+  h_fd85d35ad73d3a 1-263
+backend/internal/service/openai_images.go
+  h_fd85d35ad73d3a 816
+backend/internal/service/openai_images_b64_backfill.go
+  h_fd85d35ad73d3a 122
+backend/internal/service/openai_images_responses.go
+  h_fd85d35ad73d3a 1884-1886,1907
+backend/internal/service/openai_model_downgrade_guard.go
+  h_fd85d35ad73d3a 1-695
+backend/internal/service/openai_model_downgrade_guard_test.go
+  h_fd85d35ad73d3a 1-320
+backend/internal/service/openai_oauth_passthrough_test.go
+  h_fd85d35ad73d3a 271-279,1588-1590,1592
+backend/internal/service/openai_oauth_service.go
+  h_fd85d35ad73d3a 69,72,148,151,344-345
+backend/internal/service/openai_outbound_user_agent_test.go
+  h_fd85d35ad73d3a 1-158
+backend/internal/service/openai_quota_service.go
+  h_fd85d35ad73d3a 549,553,649
+backend/internal/service/openai_quota_service_test.go
+  h_fd85d35ad73d3a 183-187
+backend/internal/service/openai_single_account_guard.go
+  h_fd85d35ad73d3a 1-97
+backend/internal/service/openai_single_account_guard_test.go
+  h_fd85d35ad73d3a 1-207
+backend/internal/service/openai_ws_forwarder.go
+  h_fd85d35ad73d3a 48-53
+backend/internal/service/openai_ws_forwarder_ingress.go
+  h_fd85d35ad73d3a 978,1202-1231,1238-1240,1248-1255,1426-1427,1580-1581,1679-1681,1693-1713,1715,1719,1721,1727-1770,2000-2003,2188,2202-2203
+backend/internal/service/openai_ws_forwarder_ingress_session_test.go
+  h_fd85d35ad73d3a 3608,3631-3632,3639,3758
+backend/internal/service/openai_ws_forwarder_payload.go
+  h_fd85d35ad73d3a 180
+backend/internal/service/openai_ws_forwarder_v2.go
+  h_fd85d35ad73d3a 215
+backend/internal/service/openai_ws_http_bridge.go
+  h_fd85d35ad73d3a 599
+backend/internal/service/openai_ws_pool.go
+  h_fd85d35ad73d3a 87-89,1161-1163,2172-2174,2385
+backend/internal/service/openai_ws_pool_test.go
+  h_fd85d35ad73d3a 2645-2761
+backend/internal/service/openai_ws_prelude.go
+  h_fd85d35ad73d3a 1-111
+backend/internal/service/openai_ws_prelude_test.go
+  h_fd85d35ad73d3a 1-249
+backend/internal/service/openai_ws_v2/passthrough_relay.go
+  h_fd85d35ad73d3a 7,561-566
+backend/internal/service/openai_ws_v2_passthrough_adapter.go
+  h_fd85d35ad73d3a 5,21,347-355,699-719,913,1006-1012,1037-1038,1124,1154,1167,1244-1248,1252,1330-1334,1347,1351,1362-1374,1392,1400,1447-1451,1604-1646
+backend/internal/service/openai_ws_v2_passthrough_lifecycle_test.go
+  h_fd85d35ad73d3a 641-644,852-855,874-912,936-939
+backend/internal/service/ratelimit_service.go
+  h_fd85d35ad73d3a 1400-1403
+backend/internal/service/scheduled_test_runner_service.go
+  h_fd85d35ad73d3a 135,150-151,156
+backend/internal/service/seedance.go
+  h_fd85d35ad73d3a 118
+backend/internal/service/setting_codex_client_profile.go
+  h_fd85d35ad73d3a 1-793
+backend/internal/service/setting_codex_client_profile_test.go
+  h_fd85d35ad73d3a 1-746
+backend/internal/service/setting_service.go
+  h_fd85d35ad73d3a 120-139
+backend/internal/service/token_refresh_service.go
+  h_fd85d35ad73d3a 1471-1472,1514-1515
+backend/internal/service/upstream_models.go
+  h_fd85d35ad73d3a 1255-1258,1315,1322,1425
+backend/internal/service/vertex_service_account.go
+  h_fd85d35ad73d3a 213
+backend/internal/service/vertex_service_account_test.go
+  h_fd85d35ad73d3a 158-159
+backend/internal/service/wire.go
+  h_fd85d35ad73d3a 1061
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a89d870b6ca50fea8705097e8eeca743c29717ba",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
