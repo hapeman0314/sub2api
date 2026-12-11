@@ -522,10 +522,739 @@ func TestDubiasProbeService_URLAllowlistAndTokenizerOutputCaps(t *testing.T) {
 	chatBody := buildDubiasProbePayload(&dubiasProbeTarget{protocol: dubias.APIChatCompletions, upstreamModel: "gpt-5.4"}, "hi", true)
 	require.Equal(t, dubiasTokenizerMaxOutputTokens, chatBody["max_tokens"])
 
-	respAPIKeyBody := buildDubiasProbePayload(&dubiasProbeTarget{protocol: dubias.APIResponses, upstreamModel: "gpt-5.4", isCodexOAuth: false}, "hi", true)
+	respAPIKeyBody := buildDubiasProbePayload(&dubiasProbeTarget{protocol: dubias.APIResponses, upstreamModel: "gpt-5.4", transport: dubiasTransportStandard}, "hi", true)
 	require.Equal(t, dubiasTokenizerMaxOutputTokens, respAPIKeyBody["max_output_tokens"])
 
-	respOAuthBody := buildDubiasProbePayload(&dubiasProbeTarget{protocol: dubias.APIResponses, upstreamModel: "gpt-5.4", isCodexOAuth: true}, "hi", true)
+	respOAuthBody := buildDubiasProbePayload(&dubiasProbeTarget{protocol: dubias.APIResponses, upstreamModel: "gpt-5.4", transport: dubiasTransportCodexOAuth}, "hi", true)
 	_, hasMaxOut := respOAuthBody["max_output_tokens"]
 	require.False(t, hasMaxOut, "codex oauth responses endpoint rejects max_output_tokens")
+}
+
+func TestDubiasProbeService_GeminiAPIKeyAndOAuthCodeAssist(t *testing.T) {
+	bank, err := dubias.DefaultTokenizerBank()
+	require.NoError(t, err)
+	expectedClasses, _, _, ok := dubias.ExpectedTokenizerClasses(bank, "gemini-3.5-flash")
+	require.True(t, ok)
+	require.NotEmpty(t, expectedClasses)
+	var targetClass dubias.TokenizerClass
+	for _, cls := range bank.Classes {
+		if cls.ID == expectedClasses[0] {
+			targetClass = cls
+			break
+		}
+	}
+	tokLookup := map[string]int{bank.WrapProbe(""): 12}
+	for j, pr := range bank.Probes {
+		tokLookup[bank.WrapProbe(pr.Text)] = 12 + targetClass.Counts[j]
+	}
+
+	numbersText := dubiasTestModelLikeNumbers(true, 332)
+
+	t.Run("gemini apikey with thinking part skip and tokenizer probe", func(t *testing.T) {
+		account := &Account{
+			ID:       501,
+			Name:     "gemini-apikey-1",
+			Platform: PlatformGemini,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":  "AIza-secret-gemini-key",
+				"base_url": "https://generativelanguage.googleapis.com",
+			},
+		}
+		var seenURL, seenKey string
+		var mu sync.Mutex
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				rawBody, readErr := io.ReadAll(req.Body)
+				require.NoError(t, readErr)
+				mu.Lock()
+				seenURL = req.URL.String()
+				seenKey = req.Header.Get("x-goog-api-key")
+				mu.Unlock()
+
+				prompt := gjson.GetBytes(rawBody, "contents.0.parts.0.text").String()
+				if tokCount, isTok := tokLookup[prompt]; isTok {
+					require.Equal(t, int64(dubiasTokenizerMaxOutputTokens), gjson.GetBytes(rawBody, "generationConfig.maxOutputTokens").Int())
+					sse := `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"modelVersion":"gemini-3.5-flash-001","responseId":"gem_tok","usageMetadata":{"promptTokenCount":` + strconv.Itoa(tokCount) + `}}` + "\n\n"
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(sse)),
+					}, nil
+				}
+				// Include a thought part containing numbers 1, 2, 3 that MUST be skipped.
+				sse := `data: {"candidates":[{"content":{"parts":[{"text":"thinking 1 2 3 4 5","thought":true}]}}],"modelVersion":"gemini-3.5-flash-001","responseId":"gem_1"}` + "\n\n" +
+					`data: {"candidates":[{"content":{"parts":[{"text":` + strconv.Quote(numbersText) + `}]}}],"usageMetadata":{"promptTokenCount":88}}` + "\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			},
+		}
+
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, runErr := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{
+			Count:          3,
+			Parallel:       3,
+			TokenizerProbe: true,
+		})
+		require.NoError(t, runErr)
+		require.Equal(t, "gemini", res.Protocol)
+		require.Equal(t, "gemini-3.5-flash", res.RequestedModel)
+		require.Equal(t, "gemini-3.5-flash-001", res.ObservedModel)
+		require.Equal(t, "scored", res.Decision)
+		require.Equal(t, 3, res.ValidChallenges)
+		require.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:streamGenerateContent?alt=sse", seenURL)
+		require.Equal(t, "AIza-secret-gemini-key", seenKey)
+		require.NotNil(t, res.Tokenizer)
+		require.Empty(t, res.Tokenizer.Error)
+		require.NotNil(t, res.Tokenizer.Verdict)
+		require.Equal(t, "exact", res.Tokenizer.Verdict.Kind)
+		require.NotNil(t, res.Tokenizer.Verdict.Claim)
+		require.Equal(t, "consistent", res.Tokenizer.Verdict.Claim.Status)
+	})
+
+	t.Run("gemini oauth code assist wraps request and parses response envelope", func(t *testing.T) {
+		account := &Account{
+			ID:       502,
+			Name:     "gemini-oauth-codeassist",
+			Platform: PlatformGemini,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token": "ya29.secret-oauth-token",
+				"project_id":   "proj-12345",
+			},
+		}
+		var seenURL, seenAuth, seenProject, seenModel string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				rawBody, _ := io.ReadAll(req.Body)
+				seenURL = req.URL.String()
+				seenAuth = req.Header.Get("Authorization")
+				seenProject = gjson.GetBytes(rawBody, "project").String()
+				seenModel = gjson.GetBytes(rawBody, "model").String()
+				require.NotEmpty(t, gjson.GetBytes(rawBody, "request.contents.0.parts.0.text").String())
+				sse := `data: {"response":{"candidates":[{"content":{"parts":[{"text":` + strconv.Quote(numbersText) + `}]}}],"modelVersion":"gemini-3.5-flash","usageMetadata":{"promptTokenCount":55}}}` + "\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, runErr := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, runErr)
+		require.Equal(t, "gemini", res.Protocol)
+		require.Equal(t, 1, res.ValidChallenges)
+		require.Contains(t, seenURL, "/v1internal:streamGenerateContent?alt=sse")
+		require.Equal(t, "Bearer ya29.secret-oauth-token", seenAuth)
+		require.Equal(t, "proj-12345", seenProject)
+		require.Equal(t, "gemini-3.5-flash", seenModel)
+	})
+
+	t.Run("gemini vertex service account with api key", func(t *testing.T) {
+		account := &Account{
+			ID:       503,
+			Name:     "gemini-vertex-key",
+			Platform: PlatformGemini,
+			Type:     AccountTypeServiceAccount,
+			Credentials: map[string]any{
+				"auth_mode": "apikey",
+				"api_key":   "AQ.secret-vertex-key",
+			},
+		}
+		var seenURL, seenKey string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenURL = req.URL.String()
+				seenKey = req.Header.Get("x-goog-api-key")
+				sse := `data: {"candidates":[{"content":{"parts":[{"text":` + strconv.Quote(numbersText) + `}]}}],"usageMetadata":{"promptTokenCount":40}}` + "\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, runErr := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Model: "gemini-2.5-flash", Count: 1})
+		require.NoError(t, runErr)
+		require.Equal(t, "gemini", res.Protocol)
+		require.Equal(t, 1, res.ValidChallenges)
+		require.Contains(t, seenURL, "aiplatform.googleapis.com")
+		require.Equal(t, "AQ.secret-vertex-key", seenKey)
+	})
+}
+
+func TestDubiasProbeService_GrokOAuthAndAPIKey(t *testing.T) {
+	numbersText := dubiasTestModelLikeNumbers(false, 332)
+
+	t.Run("grok oauth uses cli-chat-proxy responses with CLI headers", func(t *testing.T) {
+		account := &Account{
+			ID:       601,
+			Name:     "grok-oauth-1",
+			Platform: PlatformGrok,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token": "xai-oauth-secret-tok",
+			},
+		}
+		var seenURL, seenAuth, seenClientID string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenURL = req.URL.String()
+				seenAuth = req.Header.Get("Authorization")
+				seenClientID = req.Header.Get("x-grok-client-identifier")
+				sse := "event: response.output_text.delta\n" +
+					`data: {"type":"response.output_text.delta","delta":` + strconv.Quote(numbersText) + `}` + "\n\n" +
+					"event: response.completed\n" +
+					`data: {"type":"response.completed","response":{"id":"resp_grok","model":"grok-4.5","usage":{"input_tokens":50}}}` + "\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "responses", res.Protocol)
+		require.Equal(t, grokDefaultResponsesModel, res.RequestedModel)
+		require.Equal(t, 1, res.ValidChallenges)
+		require.Equal(t, "https://cli-chat-proxy.grok.com/v1/responses", seenURL)
+		require.Equal(t, "Bearer xai-oauth-secret-tok", seenAuth)
+		require.NotEmpty(t, seenClientID)
+	})
+
+	t.Run("grok apikey supports chat_completions without CLI headers", func(t *testing.T) {
+		account := &Account{
+			ID:       602,
+			Name:     "grok-key-1",
+			Platform: PlatformGrok,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key": "xai-key-secret",
+			},
+		}
+		var seenURL, seenAuth, seenClientID string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenURL = req.URL.String()
+				seenAuth = req.Header.Get("Authorization")
+				seenClientID = req.Header.Get("x-grok-client-identifier")
+				sse := `data: {"id":"chatcmpl_1","model":"grok-4.5","choices":[{"delta":{"content":` + strconv.Quote(numbersText) + `}}]}` + "\n\n" +
+					`data: {"id":"chatcmpl_1","model":"grok-4.5","choices":[],"usage":{"prompt_tokens":42}}` + "\n\n" +
+					"data: [DONE]\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Protocol: "chat_completions", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "chat_completions", res.Protocol)
+		require.Equal(t, 1, res.ValidChallenges)
+		require.Equal(t, "https://api.x.ai/v1/chat/completions", seenURL)
+		require.Equal(t, "Bearer xai-key-secret", seenAuth)
+		require.Empty(t, seenClientID)
+	})
+}
+
+func TestDubiasProbeService_BedrockVertexAndAntigravity(t *testing.T) {
+	numbersText := dubiasTestModelLikeNumbers(true, 332)
+
+	t.Run("anthropic bedrock sigv4 invokes non-streaming JSON without anthropic-beta", func(t *testing.T) {
+		account := &Account{
+			ID:       701,
+			Name:     "bedrock-sigv4",
+			Platform: PlatformAnthropic,
+			Type:     AccountTypeBedrock,
+			Credentials: map[string]any{
+				"aws_access_key_id":     "AKIA_TEST_KEY",
+				"aws_secret_access_key": "secret-aws-key-value",
+				"aws_region":            "us-east-1",
+			},
+		}
+		var seenURL, seenAuth, seenBeta string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				rawBody, _ := io.ReadAll(req.Body)
+				seenURL = req.URL.String()
+				seenAuth = req.Header.Get("Authorization")
+				seenBeta = req.Header.Get("anthropic-beta")
+				require.Equal(t, "bedrock-2023-05-31", gjson.GetBytes(rawBody, "anthropic_version").String())
+				require.False(t, gjson.GetBytes(rawBody, "model").Exists())
+				respJSON := `{"id":"msg_br","model":"claude-sonnet-4-6","content":[{"type":"text","text":` + strconv.Quote(numbersText) + `}],"usage":{"input_tokens":60,"output_tokens":340}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(respJSON)),
+				}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Model: "claude-sonnet-4-6", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "messages", res.Protocol)
+		require.Equal(t, 1, res.ValidChallenges)
+		require.Contains(t, seenURL, "bedrock-runtime.us-east-1.amazonaws.com/model/")
+		require.Contains(t, seenURL, "/invoke")
+		require.Contains(t, seenAuth, "AWS4-HMAC-SHA256")
+		require.Empty(t, seenBeta)
+	})
+
+	t.Run("anthropic vertex service account", func(t *testing.T) {
+		account := &Account{
+			ID:       702,
+			Name:     "vertex-claude",
+			Platform: PlatformAnthropic,
+			Type:     AccountTypeServiceAccount,
+			Credentials: map[string]any{
+				"project_id":   "my-gcp-project",
+				"location":     "us-east5",
+				"access_token": "ya29.vertex-claude-token",
+			},
+		}
+		var seenURL, seenAuth string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				rawBody, _ := io.ReadAll(req.Body)
+				seenURL = req.URL.String()
+				seenAuth = req.Header.Get("Authorization")
+				require.Equal(t, "vertex-2023-10-16", gjson.GetBytes(rawBody, "anthropic_version").String())
+				require.False(t, gjson.GetBytes(rawBody, "model").Exists())
+				sse := `data: {"type":"message_start","message":{"id":"msg_vtx","model":"claude-sonnet-4-6","usage":{"input_tokens":33}}}` + "\n\n" +
+					`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":` + strconv.Quote(numbersText) + `}}` + "\n\n" +
+					`data: {"type":"message_stop"}` + "\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Model: "claude-sonnet-4-6", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "messages", res.Protocol)
+		require.Equal(t, 1, res.ValidChallenges)
+		require.Contains(t, seenURL, "us-east5-aiplatform.googleapis.com")
+		require.Contains(t, seenURL, ":streamRawPredict")
+		require.Equal(t, "Bearer ya29.vertex-claude-token", seenAuth)
+	})
+
+	t.Run("antigravity apikey routes gemini-* to gemini and claude-* to messages", func(t *testing.T) {
+		account := &Account{
+			ID:       703,
+			Name:     "ag-apikey",
+			Platform: PlatformAntigravity,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":  "sk-ag-secret",
+				"base_url": "https://relay.example.com",
+			},
+		}
+		var seenURLs []string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenURLs = append(seenURLs, req.URL.String())
+				if strings.Contains(req.URL.Path, "streamGenerateContent") {
+					sse := `data: {"candidates":[{"content":{"parts":[{"text":` + strconv.Quote(numbersText) + `}]}}],"usageMetadata":{"promptTokenCount":44}}` + "\n\n"
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+				}
+				sse := `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":` + strconv.Quote(numbersText) + `}}` + "\n\n"
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		resGem, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Model: "gemini-2.5-flash", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "gemini", resGem.Protocol)
+		require.Equal(t, 1, resGem.ValidChallenges)
+
+		resClaude, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Model: "claude-sonnet-4-6", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "messages", resClaude.Protocol)
+		require.Equal(t, 1, resClaude.ValidChallenges)
+
+		require.Len(t, seenURLs, 2)
+		require.Equal(t, "https://relay.example.com/antigravity/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", seenURLs[0])
+		require.Equal(t, "https://relay.example.com/antigravity/v1/messages?beta=true", seenURLs[1])
+
+		// Antigravity API-key without base_url must fail closed rather than leaking keys.
+		missingBaseAcc := &Account{
+			ID:          705,
+			Name:        "ag-apikey-no-base",
+			Platform:    PlatformAntigravity,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "sk-ag-relay-key"},
+		}
+		svcMissing := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{missingBaseAcc.ID: missingBaseAcc}}, nil, upstream, nil, nil, nil, &config.Config{})
+		_, missingErr := svcMissing.RunProbe(context.Background(), missingBaseAcc.ID, DubiasProbeRequest{Model: "gemini-2.5-flash", Count: 1})
+		require.ErrorIs(t, missingErr, ErrDubiasProbeInvalidRequest)
+		_, missingClaudeErr := svcMissing.RunProbe(context.Background(), missingBaseAcc.ID, DubiasProbeRequest{Model: "claude-sonnet-4-6", Count: 1})
+		require.ErrorIs(t, missingClaudeErr, ErrDubiasProbeInvalidRequest)
+		require.Len(t, seenURLs, 2, "must not dial upstream when antigravity apikey base_url is empty")
+	})
+
+	t.Run("antigravity oauth via gateway service", func(t *testing.T) {
+		account := &Account{
+			ID:       704,
+			Name:     "ag-oauth",
+			Platform: PlatformAntigravity,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token": "ya29.ag-secret",
+				"project_id":   "ag-proj-1",
+			},
+		}
+		var seenAuth string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenAuth = req.Header.Get("Authorization")
+				sse := `data: {"response":{"candidates":[{"content":{"parts":[{"text":` + strconv.Quote(numbersText) + `}]}}],"modelVersion":"claude-sonnet-4-6","usageMetadata":{"promptTokenCount":66}}}` + "\n\n"
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				}, nil
+			},
+		}
+		agGateway := NewAntigravityGatewayService(nil, nil, nil, nil, nil, upstream, nil, nil)
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.SetAntigravityGatewayService(agGateway)
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Model: "claude-sonnet-4-6", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "gemini", res.Protocol)
+		require.Equal(t, 1, res.ValidChallenges)
+		require.Equal(t, "Bearer ya29.ag-secret", seenAuth)
+	})
+}
+
+func TestDubiasProbeService_MultiProtocolProvidersAndUnsupportedFailClosed(t *testing.T) {
+	numbersText := dubiasTestModelLikeNumbers(true, 332)
+
+	t.Run("deepseek responses uses /responses without /v1 and default deepseek-flash", func(t *testing.T) {
+		account := &Account{
+			ID:       801,
+			Name:     "deepseek-1",
+			Platform: PlatformDeepseek,
+			Type:     AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":      "sk-ds-secret",
+				"api_protocol": APIProtocolResponses,
+			},
+		}
+		var seenURL string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenURL = req.URL.String()
+				sse := `data: {"type":"response.output_text.delta","delta":` + strconv.Quote(numbersText) + `}` + "\n\n"
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		res, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "responses", res.Protocol)
+		require.Equal(t, "deepseek-flash", res.RequestedModel)
+		require.Equal(t, "https://api.deepseek.com/responses", seenURL)
+	})
+
+	t.Run("zhipu rejects responses and ollama_cloud anthropic uses bearer", func(t *testing.T) {
+		zhipuAcc := &Account{
+			ID:          802,
+			Name:        "zhipu-1",
+			Platform:    PlatformZhipu,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "sk-zhipu"},
+		}
+		ollamaAcc := &Account{
+			ID:          803,
+			Name:        "ollama-1",
+			Platform:    PlatformOllamaCloud,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "sk-ollama-tok"},
+			Extra:       map[string]any{OllamaCloudAllowedModelsExtraKey: []any{"qwen3.5:397b"}},
+		}
+		cmdCodeAcc := &Account{
+			ID:          804,
+			Name:        "cmdcode-1",
+			Platform:    PlatformCommandCode,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "sk-cmd"},
+		}
+		var seenURL, seenAuth string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenURL = req.URL.String()
+				seenAuth = req.Header.Get("Authorization")
+				sse := `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":` + strconv.Quote(numbersText) + `}}` + "\n\n"
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{
+			zhipuAcc.ID:   zhipuAcc,
+			ollamaAcc.ID:  ollamaAcc,
+			cmdCodeAcc.ID: cmdCodeAcc,
+		}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		_, err := svc.RunProbe(context.Background(), zhipuAcc.ID, DubiasProbeRequest{Protocol: "responses", Count: 1})
+		require.ErrorIs(t, err, ErrDubiasProbeInvalidRequest)
+
+		resOllama, err := svc.RunProbe(context.Background(), ollamaAcc.ID, DubiasProbeRequest{Protocol: "messages", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "messages", resOllama.Protocol)
+		require.Equal(t, "qwen3.5:397b", resOllama.RequestedModel)
+		require.Equal(t, "https://ollama.com/v1/messages", seenURL)
+		require.Equal(t, "Bearer sk-ollama-tok", seenAuth)
+
+		resCmd, err := svc.RunProbe(context.Background(), cmdCodeAcc.ID, DubiasProbeRequest{Model: "claude-sonnet-4-6", Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "messages", resCmd.Protocol)
+		require.Equal(t, "https://api.commandcode.ai/provider/v1/messages", seenURL)
+	})
+
+	t.Run("unsupported and unknown apikey platforms fail closed with zero upstream calls", func(t *testing.T) {
+		var calls atomic.Int32
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(_ *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				calls.Add(1)
+				return nil, errors.New("must never dial upstream for unsupported platform")
+			},
+		}
+		accounts := map[int64]*Account{
+			901: {ID: 901, Name: "typesafe", Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-ts"}},
+			902: {ID: 902, Name: "composite", Platform: PlatformComposite, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-comp"}},
+			903: {ID: 903, Name: "unknown", Platform: "some_unknown_vendor", Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-unknown"}},
+			904: {ID: 904, Name: "cline-bad-proto", Platform: PlatformCline, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-cline"}},
+		}
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: accounts}, nil, upstream, nil, nil, nil, &config.Config{})
+
+		for _, id := range []int64{901, 902, 903} {
+			_, err := svc.RunProbe(context.Background(), id, DubiasProbeRequest{Count: 1})
+			require.ErrorIs(t, err, ErrDubiasProbeInvalidRequest, "account %d must be rejected fail-closed", id)
+		}
+		_, err := svc.RunProbe(context.Background(), 904, DubiasProbeRequest{Protocol: "responses", Count: 1})
+		require.ErrorIs(t, err, ErrDubiasProbeInvalidRequest)
+		require.Zero(t, calls.Load(), "no upstream request may be sent for rejected accounts")
+	})
+}
+
+func TestDubiasProbeService_CodexTLSProfileClientIdentityAndShadowGuard(t *testing.T) {
+	numbersText := dubiasTestModelLikeNumbers(true, 332)
+	makeResp := func() (*http.Response, error) {
+		sse := "event: response.output_text.delta\n" +
+			`data: {"type":"response.output_text.delta","delta":` + strconv.Quote(numbersText) + `}` + "\n\n" +
+			"event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.4","usage":{"input_tokens":40}}}` + "\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}, nil
+	}
+
+	t.Run("codex oauth uses CodexRustlsProfile by default and nil when enable_tls_fingerprint=false", func(t *testing.T) {
+		defaultAcc := &Account{
+			ID:       911,
+			Name:     "codex-default-tls",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":       "tok-default-tls",
+				"chatgpt_account_id": "acct-1",
+			},
+		}
+		optOutAcc := &Account{
+			ID:       912,
+			Name:     "codex-optout-tls",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":       "tok-optout-tls",
+				"chatgpt_account_id": "acct-2",
+			},
+			Extra: map[string]any{
+				"enable_tls_fingerprint": false,
+			},
+		}
+
+		var seenProfiles []*tlsfingerprint.Profile
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(_ *http.Request, _ string, _ int64, profile *tlsfingerprint.Profile) (*http.Response, error) {
+				seenProfiles = append(seenProfiles, profile)
+				return makeResp()
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{
+			defaultAcc.ID: defaultAcc,
+			optOutAcc.ID:  optOutAcc,
+		}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		_, err := svc.RunProbe(context.Background(), defaultAcc.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, err)
+		_, err = svc.RunProbe(context.Background(), optOutAcc.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, err)
+
+		require.Len(t, seenProfiles, 2)
+		require.NotNil(t, seenProfiles[0], "codex oauth probe must default to built-in CodexRustlsProfile")
+		require.Equal(t, tlsfingerprint.CodexRustlsProfile().Name, seenProfiles[0].Name)
+		require.Nil(t, seenProfiles[1], "enable_tls_fingerprint=false must disable TLS fingerprint profile")
+	})
+
+	t.Run("codex oauth respects codex_client_profile and ForceCodexCLI override", func(t *testing.T) {
+		desktopAcc := &Account{
+			ID:       913,
+			Name:     "codex-desktop-macos",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":       "tok-desktop",
+				"chatgpt_account_id": "acct-desk",
+			},
+			Extra: map[string]any{
+				"codex_client_profile": map[string]any{
+					"client":      "desktop",
+					"platform":    "macos",
+					"versionMode": "latest",
+				},
+			},
+		}
+
+		var seenOriginator, seenUA string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				seenOriginator = req.Header.Get("Originator")
+				seenUA = req.Header.Get("User-Agent")
+				return makeResp()
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		repo := &dubiasStubAccountRepo{accounts: map[int64]*Account{desktopAcc.ID: desktopAcc}}
+
+		// Without ForceCodexCLI: uses desktop/macos client profile identity.
+		svcDesktop := NewDubiasProbeService(repo, nil, upstream, nil, nil, nil, &config.Config{})
+		svcDesktop.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+		_, err := svcDesktop.RunProbe(context.Background(), desktopAcc.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "Codex Desktop", seenOriginator)
+		require.Contains(t, seenUA, "Codex Desktop/")
+
+		// With ForceCodexCLI: overrides desktop profile back to canonical CLI identity.
+		forceCfg := &config.Config{}
+		forceCfg.Gateway.ForceCodexCLI = true
+		svcForceCLI := NewDubiasProbeService(repo, nil, upstream, nil, nil, nil, forceCfg)
+		svcForceCLI.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+		_, err = svcForceCLI.RunProbe(context.Background(), desktopAcc.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "codex_cli_rs", seenOriginator)
+		require.Equal(t, CodexCanonicalUserAgent(), seenUA)
+	})
+
+	t.Run("spark shadow defaults to supported model and rejects unsupported parent-only model", func(t *testing.T) {
+		parentID := int64(920)
+		parent := &Account{
+			ID:       parentID,
+			Name:     "codex-parent",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":       "tok-parent-secret",
+				"chatgpt_account_id": "acct-parent",
+			},
+		}
+		shadow := &Account{
+			ID:              921,
+			Name:            "codex-spark-shadow",
+			Platform:        PlatformOpenAI,
+			Type:            AccountTypeOAuth,
+			ParentAccountID: &parentID,
+			QuotaDimension:  QuotaDimensionSpark,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"gpt-5.3-codex-spark": "gpt-5.3-codex-spark",
+				},
+			},
+		}
+		var seenModel string
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, _ *tlsfingerprint.Profile) (*http.Response, error) {
+				rawBody, _ := io.ReadAll(req.Body)
+				seenModel = gjson.GetBytes(rawBody, "model").String()
+				return makeResp()
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(&dubiasStubAccountRepo{accounts: map[int64]*Account{
+			parent.ID: parent,
+			shadow.ID: shadow,
+		}}, nil, upstream, nil, nil, nil, &config.Config{})
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		// Explicitly requesting parent-only model must be rejected.
+		_, err := svc.RunProbe(context.Background(), shadow.ID, DubiasProbeRequest{Model: "gpt-5.4", Count: 1})
+		require.ErrorIs(t, err, ErrDubiasProbeInvalidRequest)
+
+		// Empty model defaults to the shadow's supported mapped model.
+		res, err := svc.RunProbe(context.Background(), shadow.ID, DubiasProbeRequest{Count: 1})
+		require.NoError(t, err)
+		require.Equal(t, "gpt-5.3-codex-spark", res.RequestedModel)
+		require.Equal(t, "gpt-5.3-codex-spark", seenModel)
+	})
+
+	t.Run("validateProbeBaseURL redacts embedded credentials in error", func(t *testing.T) {
+		cfg := &config.Config{
+			Security: config.SecurityConfig{
+				URLAllowlist: config.URLAllowlistConfig{
+					Enabled:       true,
+					UpstreamHosts: []string{"api.openai.com"},
+				},
+			},
+		}
+		svc := NewDubiasProbeService(nil, nil, nil, nil, nil, nil, cfg)
+		_, err := svc.validateProbeBaseURL("https://admin:topsecretpass@169.254.169.254/v1")
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "topsecretpass")
+	})
 }

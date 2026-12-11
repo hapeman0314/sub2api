@@ -2712,6 +2712,25 @@
         </div>
       </div>
 
+      <!-- Codex 伪装与连接设置（客户端预设 / 出口时区对齐 / TLS 指纹，仅 OpenAI OAuth/SetupToken） -->
+      <div
+        v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <CodexWireSettingsSection
+          v-model:client-profile="codexClientProfileSelection"
+          :custom-client-profile-summary="codexClientProfileCustomSummary"
+          :hide-client-profile="isSparkShadow"
+          v-model:wire-timezone-mode="codexWireTimezoneMode"
+          v-model:wire-timezone-manual="codexWireTimezoneManual"
+          :wire-resolved-info="codexWireResolvedInfo"
+          v-model:tls-fingerprint-enabled="codexTLSFingerprintEnabled"
+          v-model:tls-fingerprint-profile-id="codexTLSFingerprintProfileId"
+          :tls-fingerprint-profiles="tlsFingerprintProfiles"
+          test-id-prefix="edit"
+        />
+      </div>
+
       <!-- OpenAI 订阅档位手动覆盖（Plus/Pro/Free），仅 OAuth 非影子账号 -->
       <div
         v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow"
@@ -3499,6 +3518,20 @@ import Select from '@/components/common/Select.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import UpstreamGroupSyncButton from '@/components/account/UpstreamGroupSyncButton.vue'
+import CodexWireSettingsSection from '@/components/account/CodexWireSettingsSection.vue'
+import {
+  applyCodexClientProfileToExtra,
+  applyCodexTLSFingerprintToExtra,
+  applyCodexWireTimezoneToExtra,
+  extractCodexWireResolvedInfo,
+  hydrateCodexClientProfile,
+  hydrateCodexTLSFingerprint,
+  hydrateCodexWireTimezone,
+  isValidCodexWireTimezoneName,
+  type CodexClientProfilePresetKey,
+  type CodexWireResolvedInfo,
+  type CodexWireTimezoneMode
+} from '@/utils/codexAccountExtra'
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
   OPENAI_IMAGE_SIZE_TIERS,
@@ -4288,6 +4321,14 @@ const codexCLIOnlyAppServerEnabled = ref(false)
 const codexRequestCompressionEnabled = ref(false)
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+const codexClientProfileSelection = ref<CodexClientProfilePresetKey>('default')
+const codexClientProfileCustomRaw = ref<unknown | null>(null)
+const codexClientProfileCustomSummary = ref('')
+const codexWireTimezoneMode = ref<CodexWireTimezoneMode>('auto')
+const codexWireTimezoneManual = ref('')
+const codexWireResolvedInfo = ref<CodexWireResolvedInfo | null>(null)
+const codexTLSFingerprintEnabled = ref(true)
+const codexTLSFingerprintProfileId = ref<number | null>(null)
 type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
@@ -4811,6 +4852,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexCLIOnlyAppServerEnabled.value = false
   codexRequestCompressionEnabled.value = false
   codexFingerprintMode.value = 'off'
+  codexClientProfileSelection.value = 'default'
+  codexClientProfileCustomRaw.value = null
+  codexClientProfileCustomSummary.value = ''
+  codexWireTimezoneMode.value = 'auto'
+  codexWireTimezoneManual.value = ''
+  codexWireResolvedInfo.value = null
+  codexTLSFingerprintEnabled.value = true
+  codexTLSFingerprintProfileId.value = null
   codexImageToolMode.value = 'inherit'
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
@@ -4863,6 +4912,20 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       codexCLIOnlyAppServerEnabled.value =
         extra?.codex_cli_only_allow_app_server === true
       codexRequestCompressionEnabled.value = extra?.codex_request_compression === true
+
+      const hydratedProfile = hydrateCodexClientProfile(extra)
+      codexClientProfileSelection.value = hydratedProfile.selection
+      codexClientProfileCustomRaw.value = hydratedProfile.customRaw
+      codexClientProfileCustomSummary.value = hydratedProfile.customSummary
+
+      const hydratedTimezone = hydrateCodexWireTimezone(extra)
+      codexWireTimezoneMode.value = hydratedTimezone.mode
+      codexWireTimezoneManual.value = hydratedTimezone.manualTimezone
+      codexWireResolvedInfo.value = extractCodexWireResolvedInfo(extra)
+
+      const hydratedTLS = hydrateCodexTLSFingerprint(extra)
+      codexTLSFingerprintEnabled.value = hydratedTLS.enabled
+      codexTLSFingerprintProfileId.value = hydratedTLS.profileId
     }
     if (newAccount.type === 'oauth') {
       const fpMode = extra?.codex_fingerprint_mode as string | undefined
@@ -5820,6 +5883,16 @@ const handleSubmit = async () => {
   }
   if (
     props.account.platform === 'openai' &&
+    (props.account.type === 'oauth' || props.account.type === 'setup-token') &&
+    codexWireTimezoneMode.value === 'manual' &&
+    !isValidCodexWireTimezoneName(codexWireTimezoneManual.value)
+  ) {
+    appStore.showError(t('admin.accounts.openai.codexWireTimezoneInvalid'))
+    return
+  }
+
+  if (
+    props.account.platform === 'openai' &&
     props.account.type === 'oauth' &&
     !isSparkShadow.value &&
     autoResetCreditEnabled.value
@@ -6548,6 +6621,22 @@ const handleSubmit = async () => {
         } else {
           delete newExtra.codex_request_compression
         }
+        applyCodexClientProfileToExtra(
+          newExtra,
+          codexClientProfileSelection.value,
+          codexClientProfileCustomRaw.value,
+          { isShadow: isSparkShadow.value }
+        )
+        applyCodexWireTimezoneToExtra(
+          newExtra,
+          codexWireTimezoneMode.value,
+          codexWireTimezoneManual.value
+        )
+        applyCodexTLSFingerprintToExtra(
+          newExtra,
+          codexTLSFingerprintEnabled.value,
+          codexTLSFingerprintProfileId.value
+        )
       }
 
       // 指纹收敛模式：默认 off（不写入）；device/session/full 是显式 opt-in，

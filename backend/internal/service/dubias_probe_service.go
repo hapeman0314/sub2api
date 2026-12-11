@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/dubias"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
@@ -43,7 +45,7 @@ const (
 // DubiasProbeRequest configures an on-demand Dubias fingerprint probe against an account.
 type DubiasProbeRequest struct {
 	Model          string `json:"model"`
-	Protocol       string `json:"protocol"`        // "", "auto", "responses", "chat_completions", "messages"
+	Protocol       string `json:"protocol"`        // "", "auto", "responses", "chat_completions", "messages", "gemini"
 	Effort         string `json:"effort"`          // optional reasoning effort
 	Count          int    `json:"count"`           // 1..3 (default 3)
 	Parallel       int    `json:"parallel"`        // 1..3 (default 3)
@@ -105,13 +107,17 @@ type DubiasProbeResult struct {
 // tokenizer probes against a configured Sub2API account using that account's own
 // credentials, outbound identity headers, TLS fingerprint profile, and fail-closed proxy.
 type DubiasProbeService struct {
-	accountRepo         AccountRepository
-	proxyRepo           ProxyRepository
-	httpUpstream        HTTPUpstream
-	openAITokenProvider *OpenAITokenProvider
-	claudeTokenProvider *ClaudeTokenProvider
-	tlsFPProfileService *TLSFingerprintProfileService
-	cfg                 *config.Config
+	accountRepo               AccountRepository
+	proxyRepo                 ProxyRepository
+	httpUpstream              HTTPUpstream
+	openAITokenProvider       *OpenAITokenProvider
+	claudeTokenProvider       *ClaudeTokenProvider
+	geminiTokenProvider       *GeminiTokenProvider
+	grokTokenProvider         *GrokTokenProvider
+	antigravityGatewayService *AntigravityGatewayService
+	settingService            *SettingService
+	tlsFPProfileService       *TLSFingerprintProfileService
+	cfg                       *config.Config
 
 	inFlight sync.Map // map[int64]struct{}
 
@@ -138,6 +144,34 @@ func NewDubiasProbeService(
 		claudeTokenProvider: claudeTokenProvider,
 		tlsFPProfileService: tlsFPProfileService,
 		cfg:                 cfg,
+	}
+}
+
+// SetGeminiTokenProvider wires Gemini OAuth / Vertex token refresh for Gemini probes.
+func (s *DubiasProbeService) SetGeminiTokenProvider(p *GeminiTokenProvider) {
+	if s != nil {
+		s.geminiTokenProvider = p
+	}
+}
+
+// SetGrokTokenProvider wires Grok OAuth token refresh for Grok probes.
+func (s *DubiasProbeService) SetGrokTokenProvider(p *GrokTokenProvider) {
+	if s != nil {
+		s.grokTokenProvider = p
+	}
+}
+
+// SetAntigravityGatewayService wires the Antigravity gateway for Antigravity OAuth probes.
+func (s *DubiasProbeService) SetAntigravityGatewayService(g *AntigravityGatewayService) {
+	if s != nil {
+		s.antigravityGatewayService = g
+	}
+}
+
+// SetSettingService wires SettingService for platform base URL resolution (e.g. Grok settings).
+func (s *DubiasProbeService) SetSettingService(svc *SettingService) {
+	if s != nil {
+		s.settingService = svc
 	}
 }
 
@@ -390,17 +424,37 @@ func (s *DubiasProbeService) runTokenizerProbe(ctx context.Context, target *dubi
 	return summary
 }
 
+type dubiasProbeTransportKind int
+
+const (
+	dubiasTransportStandard dubiasProbeTransportKind = iota
+	dubiasTransportCodexOAuth
+	dubiasTransportClaudeOAuth
+	dubiasTransportBedrock
+	dubiasTransportVertexAnthropic
+	dubiasTransportGeminiAPIKey
+	dubiasTransportGeminiOAuthAIStudio
+	dubiasTransportGeminiCodeAssist
+	dubiasTransportGeminiVertex
+	dubiasTransportGrok
+	dubiasTransportAntigravityOAuth
+	dubiasTransportAntigravityUpstream
+	dubiasTransportMultiProtocolAPIKey
+)
+
 type dubiasProbeTarget struct {
 	account           *Account
 	credentialAccount *Account
 	protocol          dubias.API
+	transport         dubiasProbeTransportKind
 	apiURL            string
+	rawBaseURL        string
 	authToken         string
+	projectID         string
+	bedrockSigner     *BedrockSigner
 	requestedModel    string
 	upstreamModel     string
 	effort            string
-	isCodexOAuth      bool
-	isClaudeOAuth     bool
 	proxyURL          string
 	tlsProfile        *tlsfingerprint.Profile
 	secrets           []string
@@ -424,10 +478,10 @@ func (s *DubiasProbeService) resolveProbeTarget(ctx context.Context, account *Ac
 	// Fail-closed proxy resolution: never silently fall back to direct IP when ProxyID != nil.
 	proxyURL := LoadAccountProxyURLFailClosed(ctx, s.proxyRepo, account)
 
-	var tlsProfile *tlsfingerprint.Profile
-	if s.tlsFPProfileService != nil {
-		tlsProfile = s.tlsFPProfileService.ResolveTLSProfile(account)
-	}
+	// Resolve TLS fingerprint profile: OpenAI Codex defaults to built-in Codex rustls
+	// unless explicitly opted out via extra.enable_tls_fingerprint=false; non-OpenAI
+	// accounts delegate to ResolveTLSProfile. Nil-receiver safe.
+	tlsProfile := s.tlsFPProfileService.ResolveOpenAITLSProfile(account)
 
 	target := &dubiasProbeTarget{
 		account:           account,
@@ -442,140 +496,33 @@ func (s *DubiasProbeService) resolveProbeTarget(ctx context.Context, account *Ac
 
 	switch {
 	case account.Platform == PlatformAnthropic:
-		if account.IsBedrock() || account.Type == AccountTypeServiceAccount {
-			return nil, fmt.Errorf("%w: dubias probe does not support %s accounts", ErrDubiasProbeInvalidRequest, account.Type)
-		}
-		if protocol != "" && protocol != dubias.APIMessages {
-			return nil, fmt.Errorf("%w: anthropic accounts require protocol=messages", ErrDubiasProbeInvalidRequest)
-		}
-		target.protocol = dubias.APIMessages
-
-		requested := strings.TrimSpace(req.Model)
-		if requested == "" {
-			requested = claude.DefaultTestModel
-		}
-		target.requestedModel = requested
-		upstream := requested
-		if account.Type == AccountTypeAPIKey {
-			upstream = account.GetMappedModel(requested)
-		}
-		target.upstreamModel = upstream
-
-		if credentialAccount.IsOAuth() {
-			target.isClaudeOAuth = true
-			var token string
-			if s.claudeTokenProvider != nil {
-				token, err = s.claudeTokenProvider.GetAccessToken(ctx, credentialAccount)
-			}
-			if token == "" {
-				token = credentialAccount.GetCredential("access_token")
-			}
-			if token == "" {
-				if err != nil {
-					return nil, fmt.Errorf("obtain claude oauth access token: %w", err)
-				}
-				return nil, fmt.Errorf("%w: no access token available for account", ErrDubiasProbeInvalidRequest)
-			}
-			target.authToken = token
-			target.apiURL = testClaudeAPIURL
-		} else if credentialAccount.Type == AccountTypeAPIKey {
-			apiKey := credentialAccount.GetCredential("api_key")
-			if apiKey == "" {
-				return nil, fmt.Errorf("%w: no api key available for account", ErrDubiasProbeInvalidRequest)
-			}
-			baseURL := credentialAccount.GetBaseURL()
-			if baseURL == "" {
-				baseURL = "https://api.anthropic.com"
-			}
-			validated, valErr := s.validateProbeBaseURL(baseURL)
-			if valErr != nil {
-				return nil, fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
-			}
-			target.authToken = apiKey
-			target.apiURL = buildAnthropicMessagesURL(validated)
-		} else {
-			return nil, fmt.Errorf("%w: unsupported anthropic account type %q", ErrDubiasProbeInvalidRequest, account.Type)
+		if err := s.resolveAnthropicProbeTarget(ctx, account, credentialAccount, req, protocol, target); err != nil {
+			return nil, err
 		}
 
-	case account.UsesOpenAICodexProtocol():
-		if protocol != "" && protocol != dubias.APIResponses {
-			return nil, fmt.Errorf("%w: openai oauth/codex accounts require protocol=responses", ErrDubiasProbeInvalidRequest)
+	case account.Platform == PlatformOpenAI:
+		if err := s.resolveOpenAIProbeTarget(ctx, account, credentialAccount, req, protocol, target); err != nil {
+			return nil, err
 		}
-		if credentialAccount.IsOpenAIAgentIdentity() {
-			return nil, fmt.Errorf("%w: agent identity accounts are not supported for dubias probe", ErrDubiasProbeInvalidRequest)
-		}
-		target.protocol = dubias.APIResponses
-		target.isCodexOAuth = true
 
-		requested := strings.TrimSpace(req.Model)
-		if requested == "" {
-			requested = openai.DefaultTestModel
+	case account.Platform == PlatformGemini:
+		if err := s.resolveGeminiProbeTarget(ctx, account, credentialAccount, req, protocol, target); err != nil {
+			return nil, err
 		}
-		target.requestedModel = requested
-		mapped := account.GetMappedModel(requested)
-		target.upstreamModel = normalizeOpenAIModelForUpstream(credentialAccount, mapped)
 
-		var token string
-		if s.openAITokenProvider != nil {
-			token, err = s.openAITokenProvider.GetAccessToken(ctx, credentialAccount)
+	case account.Platform == PlatformGrok:
+		if err := s.resolveGrokProbeTarget(ctx, account, credentialAccount, req, protocol, target); err != nil {
+			return nil, err
 		}
-		if token == "" {
-			token = credentialAccount.GetOpenAIAccessToken()
-		}
-		if token == "" {
-			if err != nil {
-				return nil, fmt.Errorf("obtain openai oauth access token: %w", err)
-			}
-			return nil, fmt.Errorf("%w: no access token available for account", ErrDubiasProbeInvalidRequest)
-		}
-		target.authToken = token
-		target.apiURL = chatgptCodexURL
 
-	case account.IsOpenAI() || account.Type == AccountTypeAPIKey:
-		if credentialAccount.Type != AccountTypeAPIKey {
-			return nil, fmt.Errorf("%w: unsupported account platform/type %s/%s", ErrDubiasProbeInvalidRequest, account.Platform, account.Type)
+	case account.Platform == PlatformAntigravity:
+		if err := s.resolveAntigravityProbeTarget(ctx, account, credentialAccount, req, protocol, target); err != nil {
+			return nil, err
 		}
-		apiKey := credentialAccount.GetOpenAIProtocolAPIKey()
-		if apiKey == "" {
-			apiKey = credentialAccount.GetCredential("api_key")
-		}
-		if apiKey == "" {
-			return nil, fmt.Errorf("%w: no api key available for account", ErrDubiasProbeInvalidRequest)
-		}
-		baseURL := credentialAccount.GetOpenAIBaseURL()
-		if baseURL == "" {
-			baseURL = credentialAccount.GetBaseURL()
-		}
-		if baseURL == "" {
-			baseURL = "https://api.openai.com"
-		}
-		validated, valErr := s.validateProbeBaseURL(baseURL)
-		if valErr != nil {
-			return nil, fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
-		}
-		if protocol == "" {
-			if openai_compat.ShouldUseResponsesAPI(account.Extra) {
-				protocol = dubias.APIResponses
-			} else {
-				protocol = dubias.APIChatCompletions
-			}
-		}
-		if protocol != dubias.APIResponses && protocol != dubias.APIChatCompletions {
-			return nil, fmt.Errorf("%w: openai api-key accounts require protocol=responses or chat_completions", ErrDubiasProbeInvalidRequest)
-		}
-		target.protocol = protocol
 
-		requested := strings.TrimSpace(req.Model)
-		if requested == "" {
-			requested = openai.DefaultTestModel
-		}
-		target.requestedModel = requested
-		target.upstreamModel = account.GetMappedModel(requested)
-		target.authToken = apiKey
-		if protocol == dubias.APIResponses {
-			target.apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, validated)
-		} else {
-			target.apiURL = buildOpenAIEndpointURL(validated, "/v1/chat/completions")
+	case account.IsMultiProtocolAPIKey():
+		if err := s.resolveMultiProtocolProbeTarget(account, credentialAccount, req, protocol, target); err != nil {
+			return nil, err
 		}
 
 	default:
@@ -588,6 +535,684 @@ func (s *DubiasProbeService) resolveProbeTarget(ctx context.Context, account *Ac
 	return target, nil
 }
 
+func (s *DubiasProbeService) resolveAnthropicProbeTarget(
+	ctx context.Context,
+	account, credentialAccount *Account,
+	req DubiasProbeRequest,
+	protocol dubias.API,
+	target *dubiasProbeTarget,
+) error {
+	if protocol != "" && protocol != dubias.APIMessages {
+		return fmt.Errorf("%w: anthropic accounts require protocol=messages", ErrDubiasProbeInvalidRequest)
+	}
+	target.protocol = dubias.APIMessages
+
+	requested := strings.TrimSpace(req.Model)
+	if requested == "" {
+		requested = claude.DefaultTestModel
+	}
+	target.requestedModel = requested
+
+	switch {
+	case credentialAccount.IsBedrock():
+		region := bedrockRuntimeRegion(credentialAccount)
+		resolvedModelID, ok := ResolveBedrockModelID(account, requested)
+		if !ok {
+			return fmt.Errorf("%w: unsupported bedrock model %q", ErrDubiasProbeInvalidRequest, requested)
+		}
+		target.upstreamModel = resolvedModelID
+		target.apiURL = BuildBedrockURL(region, resolvedModelID, false)
+		target.transport = dubiasTransportBedrock
+		if credentialAccount.IsBedrockAPIKey() {
+			apiKey := strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+			if apiKey == "" {
+				return fmt.Errorf("%w: no api key available for bedrock account", ErrDubiasProbeInvalidRequest)
+			}
+			target.authToken = apiKey
+		} else {
+			signer, err := NewBedrockSignerFromAccount(credentialAccount)
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrDubiasProbeInvalidRequest, err)
+			}
+			target.bedrockSigner = signer
+			for _, key := range []string{"aws_access_key_id", "aws_secret_access_key", "aws_session_token"} {
+				if v := strings.TrimSpace(credentialAccount.GetCredential(key)); v != "" {
+					target.secrets = append(target.secrets, v)
+				}
+			}
+		}
+		return nil
+
+	case credentialAccount.Type == AccountTypeServiceAccount:
+		upstream := requested
+		if mappedModel, matched := account.ResolveMappedModel(requested); matched {
+			upstream = mappedModel
+		} else {
+			upstream = normalizeVertexAnthropicModelID(claude.NormalizeModelID(requested))
+		}
+		fullURL, err := buildVertexAnthropicURL(credentialAccount.VertexProjectID(), credentialAccount.VertexLocation(upstream), upstream, true)
+		if err != nil {
+			return fmt.Errorf("%w: invalid vertex anthropic configuration: %v", ErrDubiasProbeInvalidRequest, err)
+		}
+		var token string
+		if s.claudeTokenProvider != nil {
+			token, err = s.claudeTokenProvider.GetAccessToken(ctx, credentialAccount)
+		}
+		if token == "" {
+			token = strings.TrimSpace(credentialAccount.GetCredential("access_token"))
+		}
+		if token == "" {
+			if err != nil {
+				return fmt.Errorf("obtain vertex claude access token: %w", err)
+			}
+			return fmt.Errorf("%w: no service account access token available", ErrDubiasProbeInvalidRequest)
+		}
+		target.upstreamModel = upstream
+		target.authToken = token
+		target.apiURL = fullURL
+		target.transport = dubiasTransportVertexAnthropic
+		return nil
+
+	case credentialAccount.IsOAuth():
+		target.upstreamModel = requested
+		target.transport = dubiasTransportClaudeOAuth
+		var (
+			token string
+			err   error
+		)
+		if s.claudeTokenProvider != nil {
+			token, err = s.claudeTokenProvider.GetAccessToken(ctx, credentialAccount)
+		}
+		if token == "" {
+			token = credentialAccount.GetCredential("access_token")
+		}
+		if token == "" {
+			if err != nil {
+				return fmt.Errorf("obtain claude oauth access token: %w", err)
+			}
+			return fmt.Errorf("%w: no access token available for account", ErrDubiasProbeInvalidRequest)
+		}
+		target.authToken = token
+		target.apiURL = testClaudeAPIURL
+		return nil
+
+	case credentialAccount.Type == AccountTypeAPIKey:
+		target.upstreamModel = account.GetMappedModel(requested)
+		apiKey := strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+		if apiKey == "" {
+			return fmt.Errorf("%w: no api key available for account", ErrDubiasProbeInvalidRequest)
+		}
+		baseURL := strings.TrimSpace(credentialAccount.GetBaseURL())
+		if baseURL == "" {
+			baseURL = "https://api.anthropic.com"
+		}
+		validated, valErr := s.validateProbeBaseURL(baseURL)
+		if valErr != nil {
+			return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+		}
+		target.authToken = apiKey
+		target.rawBaseURL = baseURL
+		target.apiURL = buildAnthropicMessagesURL(validated)
+		target.transport = dubiasTransportStandard
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported anthropic account type %q", ErrDubiasProbeInvalidRequest, account.Type)
+	}
+}
+
+func (s *DubiasProbeService) resolveOpenAIProbeTarget(
+	ctx context.Context,
+	account, credentialAccount *Account,
+	req DubiasProbeRequest,
+	protocol dubias.API,
+	target *dubiasProbeTarget,
+) error {
+	if account.UsesOpenAICodexProtocol() {
+		if protocol != "" && protocol != dubias.APIResponses {
+			return fmt.Errorf("%w: openai oauth/codex accounts require protocol=responses", ErrDubiasProbeInvalidRequest)
+		}
+		if credentialAccount.IsOpenAIAgentIdentity() {
+			return fmt.Errorf("%w: agent identity accounts are not supported for dubias probe", ErrDubiasProbeInvalidRequest)
+		}
+		target.protocol = dubias.APIResponses
+		target.transport = dubiasTransportCodexOAuth
+
+		requested := strings.TrimSpace(req.Model)
+		if requested == "" {
+			requested = openai.DefaultTestModel
+			if account.IsCredentialShadow() && !account.IsModelSupported(requested) {
+				if fallback := firstExplicitMappedModel(account); fallback != "" {
+					requested = fallback
+				}
+			}
+		}
+		if account.IsCredentialShadow() && !account.IsModelSupported(requested) {
+			return fmt.Errorf("%w: model %q is not supported by shadow account", ErrDubiasProbeInvalidRequest, requested)
+		}
+		target.requestedModel = requested
+		mapped := account.GetMappedModel(requested)
+		target.upstreamModel = normalizeOpenAIModelForUpstream(credentialAccount, mapped)
+
+		var (
+			token string
+			err   error
+		)
+		if s.openAITokenProvider != nil {
+			token, err = s.openAITokenProvider.GetAccessToken(ctx, credentialAccount)
+		}
+		if token == "" {
+			token = credentialAccount.GetOpenAIAccessToken()
+		}
+		if token == "" {
+			if err != nil {
+				return fmt.Errorf("obtain openai oauth access token: %w", err)
+			}
+			return fmt.Errorf("%w: no access token available for account", ErrDubiasProbeInvalidRequest)
+		}
+		target.authToken = token
+		target.apiURL = chatgptCodexURL
+		return nil
+	}
+
+	if credentialAccount.Type != AccountTypeAPIKey {
+		return fmt.Errorf("%w: unsupported openai account type %q", ErrDubiasProbeInvalidRequest, account.Type)
+	}
+	apiKey := strings.TrimSpace(credentialAccount.GetOpenAIProtocolAPIKey())
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+	}
+	if apiKey == "" {
+		return fmt.Errorf("%w: no api key available for account", ErrDubiasProbeInvalidRequest)
+	}
+	baseURL := strings.TrimSpace(credentialAccount.GetOpenAIBaseURL())
+	if baseURL == "" {
+		baseURL = "https://api.openai.com"
+	}
+	validated, valErr := s.validateProbeBaseURL(baseURL)
+	if valErr != nil {
+		return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+	}
+	if protocol == "" {
+		if openai_compat.ShouldUseResponsesAPI(account.Extra) {
+			protocol = dubias.APIResponses
+		} else {
+			protocol = dubias.APIChatCompletions
+		}
+	}
+	if protocol != dubias.APIResponses && protocol != dubias.APIChatCompletions {
+		return fmt.Errorf("%w: openai api-key accounts require protocol=responses or chat_completions", ErrDubiasProbeInvalidRequest)
+	}
+	target.protocol = protocol
+	target.transport = dubiasTransportStandard
+
+	requested := strings.TrimSpace(req.Model)
+	if requested == "" {
+		requested = openai.DefaultTestModel
+	}
+	target.requestedModel = requested
+	target.upstreamModel = account.GetMappedModel(requested)
+	target.authToken = apiKey
+	if protocol == dubias.APIResponses {
+		target.apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, validated)
+	} else {
+		target.apiURL = buildOpenAIEndpointURL(validated, "/v1/chat/completions")
+	}
+	return nil
+}
+
+func (s *DubiasProbeService) resolveGeminiProbeTarget(
+	ctx context.Context,
+	account, credentialAccount *Account,
+	req DubiasProbeRequest,
+	protocol dubias.API,
+	target *dubiasProbeTarget,
+) error {
+	if protocol != "" && protocol != dubias.APIGemini {
+		return fmt.Errorf("%w: gemini accounts require protocol=gemini", ErrDubiasProbeInvalidRequest)
+	}
+	target.protocol = dubias.APIGemini
+
+	requested := strings.TrimSpace(req.Model)
+	if requested == "" {
+		requested = geminiDefaultTestModel(account)
+	}
+	target.requestedModel = requested
+	upstream := requested
+	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
+		upstream = account.GetMappedModel(requested)
+	}
+	target.upstreamModel = upstream
+
+	switch credentialAccount.Type {
+	case AccountTypeAPIKey:
+		apiKey := strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+		if apiKey == "" {
+			return fmt.Errorf("%w: no api key available for gemini account", ErrDubiasProbeInvalidRequest)
+		}
+		baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = geminicli.AIStudioBaseURL
+		}
+		validated, valErr := s.validateProbeBaseURL(baseURL)
+		if valErr != nil {
+			return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+		}
+		fullURL, urlErr := buildGeminiAIStudioModelActionURL(validated, upstream, "streamGenerateContent", true)
+		if urlErr != nil {
+			return fmt.Errorf("%w: invalid gemini model/url: %v", ErrDubiasProbeInvalidRequest, urlErr)
+		}
+		target.authToken = apiKey
+		target.apiURL = fullURL
+		target.transport = dubiasTransportGeminiAPIKey
+		return nil
+
+	case AccountTypeOAuth:
+		var (
+			token string
+			err   error
+		)
+		if s.geminiTokenProvider != nil {
+			token, err = s.geminiTokenProvider.GetAccessToken(ctx, credentialAccount)
+		}
+		if token == "" {
+			token = strings.TrimSpace(credentialAccount.GetCredential("access_token"))
+		}
+		if token == "" {
+			if err != nil {
+				return fmt.Errorf("obtain gemini oauth access token: %w", err)
+			}
+			return fmt.Errorf("%w: no access token available for gemini oauth account", ErrDubiasProbeInvalidRequest)
+		}
+		target.authToken = token
+		projectID := strings.TrimSpace(credentialAccount.GetCredential("project_id"))
+		if projectID == "" {
+			baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
+			if baseURL == "" {
+				baseURL = geminicli.AIStudioBaseURL
+			}
+			validated, valErr := s.validateProbeBaseURL(baseURL)
+			if valErr != nil {
+				return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+			}
+			fullURL, urlErr := buildGeminiAIStudioModelActionURL(validated, upstream, "streamGenerateContent", true)
+			if urlErr != nil {
+				return fmt.Errorf("%w: invalid gemini model/url: %v", ErrDubiasProbeInvalidRequest, urlErr)
+			}
+			target.apiURL = fullURL
+			target.transport = dubiasTransportGeminiOAuthAIStudio
+		} else {
+			validated, valErr := s.validateProbeBaseURL(geminicli.GeminiCliBaseURL)
+			if valErr != nil {
+				return fmt.Errorf("%w: invalid gemini code assist base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+			}
+			target.apiURL = fmt.Sprintf("%s/v1internal:streamGenerateContent?alt=sse", strings.TrimRight(validated, "/"))
+			target.projectID = projectID
+			target.transport = dubiasTransportGeminiCodeAssist
+		}
+		return nil
+
+	case AccountTypeServiceAccount:
+		fullURL, urlErr := buildVertexGeminiAccountURL(credentialAccount, upstream, "streamGenerateContent", true, "")
+		if urlErr != nil {
+			return fmt.Errorf("%w: invalid vertex gemini configuration: %v", ErrDubiasProbeInvalidRequest, urlErr)
+		}
+		if credentialAccount.IsVertexAPIKey() {
+			apiKey := strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+			if apiKey == "" {
+				return fmt.Errorf("%w: vertex api_key not configured", ErrDubiasProbeInvalidRequest)
+			}
+			target.authToken = apiKey
+		} else {
+			var (
+				token string
+				err   error
+			)
+			if s.geminiTokenProvider != nil {
+				token, err = s.geminiTokenProvider.GetAccessToken(ctx, credentialAccount)
+			}
+			if token == "" {
+				token = strings.TrimSpace(credentialAccount.GetCredential("access_token"))
+			}
+			if token == "" {
+				if err != nil {
+					return fmt.Errorf("obtain vertex gemini access token: %w", err)
+				}
+				return fmt.Errorf("%w: no vertex service account access token available", ErrDubiasProbeInvalidRequest)
+			}
+			target.authToken = token
+		}
+		target.apiURL = fullURL
+		target.transport = dubiasTransportGeminiVertex
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported gemini account type %q", ErrDubiasProbeInvalidRequest, account.Type)
+	}
+}
+
+func (s *DubiasProbeService) resolveGrokProbeTarget(
+	ctx context.Context,
+	account, credentialAccount *Account,
+	req DubiasProbeRequest,
+	protocol dubias.API,
+	target *dubiasProbeTarget,
+) error {
+	if protocol == "" {
+		protocol = dubias.APIResponses
+	}
+	if protocol != dubias.APIResponses && protocol != dubias.APIChatCompletions {
+		return fmt.Errorf("%w: grok accounts require protocol=responses or chat_completions", ErrDubiasProbeInvalidRequest)
+	}
+	target.protocol = protocol
+	target.transport = dubiasTransportGrok
+
+	requested := strings.TrimSpace(req.Model)
+	if requested == "" {
+		requested = grokDefaultResponsesModel
+	}
+	target.requestedModel = requested
+	upstream := requested
+	if mapped := strings.TrimSpace(account.GetMappedModel(requested)); mapped != "" {
+		upstream = mapped
+	}
+	target.upstreamModel = upstream
+
+	switch credentialAccount.Type {
+	case AccountTypeOAuth:
+		var (
+			token string
+			err   error
+		)
+		if s.grokTokenProvider != nil {
+			token, err = s.grokTokenProvider.GetAccessTokenForManualTest(ctx, credentialAccount)
+		}
+		if token == "" {
+			token = strings.TrimSpace(credentialAccount.GetCredential("access_token"))
+		}
+		if token == "" {
+			if err != nil {
+				return fmt.Errorf("obtain grok oauth access token: %w", err)
+			}
+			return fmt.Errorf("%w: no access token available for grok oauth account", ErrDubiasProbeInvalidRequest)
+		}
+		target.authToken = token
+
+	case AccountTypeAPIKey:
+		apiKey := strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+		if apiKey == "" {
+			return fmt.Errorf("%w: no api key available for grok account", ErrDubiasProbeInvalidRequest)
+		}
+		target.authToken = apiKey
+
+	default:
+		return fmt.Errorf("%w: unsupported grok account type %q", ErrDubiasProbeInvalidRequest, account.Type)
+	}
+
+	var (
+		apiURL string
+		urlErr error
+	)
+	if protocol == dubias.APIResponses {
+		apiURL, urlErr = buildGrokResponsesURL(credentialAccount, s.cfg, s.settingService)
+	} else {
+		apiURL, urlErr = buildGrokChatCompletionsURL(credentialAccount, s.cfg, s.settingService)
+	}
+	if urlErr != nil {
+		return fmt.Errorf("%w: invalid grok base url: %v", ErrDubiasProbeInvalidRequest, urlErr)
+	}
+	target.apiURL = apiURL
+	return nil
+}
+
+func (s *DubiasProbeService) resolveAntigravityProbeTarget(
+	_ context.Context,
+	account, credentialAccount *Account,
+	req DubiasProbeRequest,
+	protocol dubias.API,
+	target *dubiasProbeTarget,
+) error {
+	requested := strings.TrimSpace(req.Model)
+	if requested == "" {
+		requested = defaultAntigravityTestModel
+	}
+	target.requestedModel = requested
+
+	switch credentialAccount.Type {
+	case AccountTypeOAuth:
+		if protocol != "" && protocol != dubias.APIGemini {
+			return fmt.Errorf("%w: antigravity oauth accounts require protocol=gemini", ErrDubiasProbeInvalidRequest)
+		}
+		if s.antigravityGatewayService == nil {
+			return fmt.Errorf("%w: antigravity gateway service is not configured", ErrDubiasProbeInvalidRequest)
+		}
+		mapped := s.antigravityGatewayService.getMappedModel(account, requested)
+		if mapped == "" {
+			return fmt.Errorf("%w: model %q is not in antigravity whitelist", ErrDubiasProbeInvalidRequest, requested)
+		}
+		target.protocol = dubias.APIGemini
+		target.upstreamModel = mapped
+		target.transport = dubiasTransportAntigravityOAuth
+		if tok := strings.TrimSpace(credentialAccount.GetCredential("access_token")); tok != "" {
+			target.secrets = append(target.secrets, tok)
+		}
+		return nil
+
+	case AccountTypeAPIKey:
+		if protocol == "" {
+			if strings.HasPrefix(strings.ToLower(requested), "gemini-") {
+				protocol = dubias.APIGemini
+			} else {
+				protocol = dubias.APIMessages
+			}
+		}
+		if protocol != dubias.APIGemini && protocol != dubias.APIMessages {
+			return fmt.Errorf("%w: antigravity api-key accounts require protocol=messages or gemini", ErrDubiasProbeInvalidRequest)
+		}
+		apiKey := strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+		if apiKey == "" {
+			return fmt.Errorf("%w: no api key available for antigravity account", ErrDubiasProbeInvalidRequest)
+		}
+		// Antigravity API-key accounts are relay accounts; require an explicit base_url
+		// so relay keys can never fall back and leak to api.anthropic.com or AI Studio.
+		if strings.TrimSpace(credentialAccount.GetCredential("base_url")) == "" {
+			return fmt.Errorf("%w: antigravity api-key account requires base_url", ErrDubiasProbeInvalidRequest)
+		}
+		upstream := account.GetMappedModel(requested)
+		target.protocol = protocol
+		target.upstreamModel = upstream
+		target.authToken = apiKey
+
+		if protocol == dubias.APIGemini {
+			// Use GetGeminiBaseURL so /antigravity relay prefix is appended consistently
+			// with GetBaseURL() on the Messages path.
+			baseURL := strings.TrimSpace(credentialAccount.GetGeminiBaseURL(""))
+			validated, valErr := s.validateProbeBaseURL(baseURL)
+			if valErr != nil {
+				return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+			}
+			fullURL, urlErr := buildGeminiAIStudioModelActionURL(validated, upstream, "streamGenerateContent", true)
+			if urlErr != nil {
+				return fmt.Errorf("%w: invalid gemini model/url: %v", ErrDubiasProbeInvalidRequest, urlErr)
+			}
+			target.apiURL = fullURL
+			target.transport = dubiasTransportGeminiAPIKey
+		} else {
+			baseURL := strings.TrimSpace(credentialAccount.GetBaseURL())
+			validated, valErr := s.validateProbeBaseURL(baseURL)
+			if valErr != nil {
+				return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+			}
+			target.rawBaseURL = baseURL
+			target.apiURL = buildAnthropicMessagesURL(validated)
+			target.transport = dubiasTransportStandard
+		}
+		return nil
+
+	case AccountTypeUpstream:
+		if protocol != "" && protocol != dubias.APIMessages {
+			return fmt.Errorf("%w: antigravity upstream accounts require protocol=messages", ErrDubiasProbeInvalidRequest)
+		}
+		baseURL := strings.TrimSpace(credentialAccount.GetCredential("base_url"))
+		apiKey := strings.TrimSpace(credentialAccount.GetCredential("api_key"))
+		if baseURL == "" || apiKey == "" {
+			return fmt.Errorf("%w: antigravity upstream account requires base_url and api_key", ErrDubiasProbeInvalidRequest)
+		}
+		validated, valErr := s.validateProbeBaseURL(baseURL)
+		if valErr != nil {
+			return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+		}
+		target.protocol = dubias.APIMessages
+		target.upstreamModel = account.GetMappedModel(requested)
+		target.authToken = apiKey
+		target.apiURL = strings.TrimRight(validated, "/") + "/v1/messages"
+		target.transport = dubiasTransportAntigravityUpstream
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported antigravity account type %q", ErrDubiasProbeInvalidRequest, account.Type)
+	}
+}
+
+func dubiasDefaultMultiProtocolModel(account *Account) string {
+	if m := strings.TrimSpace(account.providerDefaultTestModel()); m != "" {
+		return m
+	}
+	if account.IsOllamaCloud() {
+		if models := ollamaCloudOutboundModelNames(account); len(models) > 0 {
+			return models[0]
+		}
+		return "glm-5.3"
+	}
+	switch account.Platform {
+	case PlatformDeepseek:
+		return "deepseek-flash"
+	case PlatformZhipu:
+		return "glm-4.7"
+	case PlatformKimi:
+		if account.IsCodingPlan() {
+			return "kimi-for-coding"
+		}
+		return "kimi-k2"
+	case PlatformMiniMax:
+		return "MiniMax-M2.5"
+	default:
+		return openai.DefaultTestModel
+	}
+}
+
+func (s *DubiasProbeService) resolveMultiProtocolProbeTarget(
+	account, credentialAccount *Account,
+	req DubiasProbeRequest,
+	protocol dubias.API,
+	target *dubiasProbeTarget,
+) error {
+	if credentialAccount.Type != AccountTypeAPIKey {
+		return fmt.Errorf("%w: unsupported account platform/type %s/%s", ErrDubiasProbeInvalidRequest, account.Platform, account.Type)
+	}
+	apiKey := strings.TrimSpace(credentialAccount.GetOpenAIProtocolAPIKey())
+	if apiKey == "" {
+		return fmt.Errorf("%w: no api key available for account", ErrDubiasProbeInvalidRequest)
+	}
+
+	requested := strings.TrimSpace(req.Model)
+	if requested == "" {
+		requested = dubiasDefaultMultiProtocolModel(account)
+	}
+	upstream := account.GetMappedModel(requested)
+	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(upstream) {
+		return fmt.Errorf("%w: model %q is not supported on OpenCode standard gateway", ErrDubiasProbeInvalidRequest, upstream)
+	}
+
+	if protocol == "" {
+		var resolvedProto string
+		if account.routesByModel() {
+			resolvedProto = account.resolveModelRoutedProtocol(upstream)
+		} else {
+			resolvedProto = account.GetAPIProtocol()
+		}
+		switch resolvedProto {
+		case APIProtocolAnthropic:
+			protocol = dubias.APIMessages
+		case APIProtocolResponses:
+			protocol = dubias.APIResponses
+		default:
+			protocol = dubias.APIChatCompletions
+		}
+	}
+
+	switch protocol {
+	case dubias.APIMessages:
+		if !account.providerSupportsProtocol(APIProtocolAnthropic) {
+			return fmt.Errorf("%w: platform %q does not support protocol=messages", ErrDubiasProbeInvalidRequest, account.Platform)
+		}
+		rawBase := ""
+		if credentialAccount.IsAnthropicProtocol() || credentialAccount.IsAdaptiveAPIProtocol() {
+			rawBase = strings.TrimSpace(credentialAccount.GetAnthropicProtocolBaseURL())
+		}
+		if rawBase == "" {
+			rawBase = strings.TrimSpace(credentialAccount.defaultProviderBaseURL(APIProtocolAnthropic))
+		}
+		if rawBase == "" {
+			return fmt.Errorf("%w: no anthropic base url configured for platform %q", ErrDubiasProbeInvalidRequest, account.Platform)
+		}
+		validated, valErr := s.validateProbeBaseURL(rawBase)
+		if valErr != nil {
+			return fmt.Errorf("%w: invalid anthropic base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+		}
+		if hint := cnAnthropicBaseURLMisconfigHint(validated, account.routesByModel() || account.IsOllamaCloud()); hint != "" {
+			return fmt.Errorf("%w: %s", ErrDubiasProbeInvalidRequest, hint)
+		}
+		target.rawBaseURL = rawBase
+		target.apiURL = nativeAnthropicMessagesURL(credentialAccount, validated)
+
+	case dubias.APIResponses:
+		if !account.providerSupportsProtocol(APIProtocolResponses) {
+			return fmt.Errorf("%w: platform %q does not support protocol=responses", ErrDubiasProbeInvalidRequest, account.Platform)
+		}
+		rawBase := ""
+		if credentialAccount.IsAdaptiveAPIProtocol() {
+			rawBase = strings.TrimSpace(credentialAccount.GetCNProtocolBaseURL(APIProtocolResponses))
+		} else if credentialAccount.IsAnthropicProtocol() {
+			rawBase = strings.TrimSpace(credentialAccount.defaultProviderBaseURL(APIProtocolResponses))
+		} else {
+			rawBase = strings.TrimSpace(credentialAccount.GetOpenAIBaseURL())
+		}
+		if rawBase == "" {
+			return fmt.Errorf("%w: no responses base url configured for platform %q", ErrDubiasProbeInvalidRequest, account.Platform)
+		}
+		validated, valErr := s.validateProbeBaseURL(rawBase)
+		if valErr != nil {
+			return fmt.Errorf("%w: invalid responses base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+		}
+		target.apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, validated)
+
+	case dubias.APIChatCompletions:
+		if !account.providerSupportsProtocol(APIProtocolChatCompletions) {
+			return fmt.Errorf("%w: platform %q does not support protocol=chat_completions", ErrDubiasProbeInvalidRequest, account.Platform)
+		}
+		rawBase := strings.TrimSpace(credentialAccount.GetOpenAIFormatBaseURL())
+		if rawBase == "" {
+			return fmt.Errorf("%w: no chat_completions base url configured for platform %q", ErrDubiasProbeInvalidRequest, account.Platform)
+		}
+		validated, valErr := s.validateProbeBaseURL(rawBase)
+		if valErr != nil {
+			return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+		}
+		target.apiURL = buildOpenAIEndpointURL(validated, "/v1/chat/completions")
+
+	default:
+		return fmt.Errorf("%w: platform %q does not support protocol=%s", ErrDubiasProbeInvalidRequest, account.Platform, protocol)
+	}
+
+	target.protocol = protocol
+	target.requestedModel = requested
+	target.upstreamModel = upstream
+	target.authToken = apiKey
+	target.transport = dubiasTransportMultiProtocolAPIKey
+	return nil
+}
+
 func normalizeDubiasProbeProtocol(raw string) (dubias.API, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "auto":
@@ -598,23 +1223,52 @@ func normalizeDubiasProbeProtocol(raw string) (dubias.API, error) {
 		return dubias.APIChatCompletions, nil
 	case "messages", "anthropic":
 		return dubias.APIMessages, nil
+	case "gemini", "generate_content":
+		return dubias.APIGemini, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported protocol %q (expected auto, responses, chat_completions, or messages)", ErrDubiasProbeInvalidRequest, raw)
+		return "", fmt.Errorf("%w: unsupported protocol %q (expected auto, responses, chat_completions, messages, or gemini)", ErrDubiasProbeInvalidRequest, raw)
 	}
 }
 
+func firstExplicitMappedModel(account *Account) string {
+	mapping := account.GetModelMapping()
+	if len(mapping) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(mapping))
+	for k := range mapping {
+		trimmed := strings.TrimSpace(k)
+		if trimmed != "" && !strings.Contains(trimmed, "*") {
+			keys = append(keys, trimmed)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	return keys[0]
+}
+
 func (s *DubiasProbeService) validateProbeBaseURL(raw string) (string, error) {
+	var (
+		validated string
+		err       error
+	)
 	if s.cfg == nil {
-		return urlvalidator.ValidateURLFormat(raw, false)
+		validated, err = urlvalidator.ValidateURLFormat(raw, false)
+	} else if !s.cfg.Security.URLAllowlist.Enabled {
+		validated, err = urlvalidator.ValidateURLFormat(raw, s.cfg.Security.URLAllowlist.AllowInsecureHTTP)
+	} else {
+		validated, err = urlvalidator.ValidateHTTPSURL(raw, urlvalidator.ValidationOptions{
+			AllowedHosts:     s.cfg.Security.URLAllowlist.UpstreamHosts,
+			RequireAllowlist: true,
+			AllowPrivate:     s.cfg.Security.URLAllowlist.AllowPrivateHosts,
+		})
 	}
-	if !s.cfg.Security.URLAllowlist.Enabled {
-		return urlvalidator.ValidateURLFormat(raw, s.cfg.Security.URLAllowlist.AllowInsecureHTTP)
+	if err != nil {
+		return "", errors.New(redactDubiasSecrets(err.Error(), raw))
 	}
-	return urlvalidator.ValidateHTTPSURL(raw, urlvalidator.ValidationOptions{
-		AllowedHosts:     s.cfg.Security.URLAllowlist.UpstreamHosts,
-		RequireAllowlist: true,
-		AllowPrivate:     s.cfg.Security.URLAllowlist.AllowPrivateHosts,
-	})
+	return validated, nil
 }
 
 type dubiasParsedCall struct {
@@ -627,22 +1281,73 @@ type dubiasParsedCall struct {
 }
 
 func (s *DubiasProbeService) executeProbeCall(ctx context.Context, target *dubiasProbeTarget, prompt string, isTokenizerProbe bool) (*dubiasParsedCall, error) {
+	if target.transport == dubiasTransportAntigravityOAuth {
+		started := time.Now()
+		maxOut := 0
+		if isTokenizerProbe {
+			maxOut = dubiasTokenizerMaxOutputTokens
+		}
+		probeResp, err := s.antigravityGatewayService.ProbeDubiasPrompt(ctx, target.account, target.requestedModel, prompt, maxOut, target.proxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("antigravity probe failed: %w", err)
+		}
+		if probeResp.StatusCode < 200 || probeResp.StatusCode >= 300 {
+			msg := strings.TrimSpace(extractUpstreamErrorMessage(probeResp.Body))
+			if msg == "" {
+				msg = strings.TrimSpace(string(probeResp.Body))
+			}
+			if len(msg) > 300 {
+				msg = msg[:300]
+			}
+			return nil, fmt.Errorf("upstream returned HTTP %d: %s", probeResp.StatusCode, msg)
+		}
+		httpResp := &http.Response{
+			StatusCode: probeResp.StatusCode,
+			Header:     probeResp.Header,
+			Body:       io.NopCloser(bytes.NewReader(probeResp.Body)),
+		}
+		parsed, parseErr := parseDubiasUpstreamResponse(httpResp, dubias.APIGemini, started)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if parsed.firstByteMs == nil {
+			ms := probeResp.FirstByteMs
+			parsed.firstByteMs = &ms
+		}
+		return parsed, nil
+	}
+
 	bodyMap := buildDubiasProbePayload(target, prompt, isTokenizerProbe)
 	bodyBytes, err := marshalOpenAIUpstreamJSON(bodyMap)
 	if err != nil {
 		return nil, fmt.Errorf("marshal probe payload: %w", err)
+	}
+	if target.transport == dubiasTransportVertexAnthropic {
+		bodyBytes, err = buildVertexAnthropicRequestBody(bodyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("build vertex anthropic payload: %w", err)
+		}
+	} else if target.transport == dubiasTransportMultiProtocolAPIKey && target.protocol == dubias.APIResponses {
+		bodyBytes, err = normalizeDeepSeekResponsesRequestBody(target.credentialAccount, bodyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("normalize responses payload: %w", err)
+		}
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target.apiURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, fmt.Errorf("create upstream probe request: %w", err)
 	}
-	if err := s.applyProbeHeaders(ctx, httpReq, target); err != nil {
+	if err := s.applyProbeHeaders(ctx, httpReq, target, bodyBytes); err != nil {
 		return nil, err
 	}
 
 	started := time.Now()
-	resp, err := s.httpUpstream.DoWithTLS(httpReq, target.proxyURL, target.account.ID, target.account.Concurrency, target.tlsProfile)
+	tlsProfile := target.tlsProfile
+	if target.transport == dubiasTransportBedrock {
+		tlsProfile = nil
+	}
+	resp, err := s.httpUpstream.DoWithTLS(httpReq, target.proxyURL, target.account.ID, target.account.Concurrency, tlsProfile)
 	if err != nil {
 		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}
@@ -665,10 +1370,49 @@ func (s *DubiasProbeService) executeProbeCall(ctx context.Context, target *dubia
 
 func buildDubiasProbePayload(target *dubiasProbeTarget, prompt string, isTokenizerProbe bool) map[string]any {
 	switch target.protocol {
+	case dubias.APIGemini:
+		inner := map[string]any{
+			"contents": []any{
+				map[string]any{
+					"role": "user",
+					"parts": []any{
+						map[string]any{"text": prompt},
+					},
+				},
+			},
+		}
+		if isTokenizerProbe {
+			inner["generationConfig"] = map[string]any{
+				"maxOutputTokens": dubiasTokenizerMaxOutputTokens,
+			}
+		}
+		if target.transport == dubiasTransportGeminiCodeAssist {
+			return map[string]any{
+				"model":   target.upstreamModel,
+				"project": target.projectID,
+				"request": inner,
+			}
+		}
+		return inner
+
 	case dubias.APIMessages:
 		maxTokens := 2048
 		if isTokenizerProbe {
 			maxTokens = dubiasTokenizerMaxOutputTokens
+		}
+		if target.transport == dubiasTransportBedrock {
+			return map[string]any{
+				"anthropic_version": "bedrock-2023-05-31",
+				"max_tokens":        maxTokens,
+				"messages": []any{
+					map[string]any{
+						"role": "user",
+						"content": []any{
+							map[string]any{"type": "text", "text": prompt},
+						},
+					},
+				},
+			}
 		}
 		body := map[string]any{
 			"model":      target.upstreamModel,
@@ -678,7 +1422,7 @@ func buildDubiasProbePayload(target *dubiasProbeTarget, prompt string, isTokeniz
 				map[string]any{"role": "user", "content": prompt},
 			},
 		}
-		if target.isClaudeOAuth {
+		if target.transport == dubiasTransportClaudeOAuth {
 			body["system"] = []any{
 				map[string]any{"type": "text", "text": claudeCodeSystemPrompt},
 			}
@@ -717,7 +1461,7 @@ func buildDubiasProbePayload(target *dubiasProbeTarget, prompt string, isTokeniz
 				},
 			},
 		}
-		if target.isCodexOAuth {
+		if target.transport == dubiasTransportCodexOAuth {
 			body["instructions"] = defaultCodexSynthInstructions(target.upstreamModel)
 		} else if isTokenizerProbe {
 			body["max_output_tokens"] = dubiasTokenizerMaxOutputTokens
@@ -729,50 +1473,150 @@ func buildDubiasProbePayload(target *dubiasProbeTarget, prompt string, isTokeniz
 	}
 }
 
-func (s *DubiasProbeService) applyProbeHeaders(ctx context.Context, req *http.Request, target *dubiasProbeTarget) error {
+func (s *DubiasProbeService) applyProbeHeaders(ctx context.Context, req *http.Request, target *dubiasProbeTarget, bodyBytes []byte) error {
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
 
-	switch {
-	case target.protocol == dubias.APIMessages:
-		req.Header.Set("anthropic-version", "2023-06-01")
-		for k, v := range claude.DefaultHeaders() {
-			req.Header.Set(k, v)
-		}
-		if target.isClaudeOAuth {
-			req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
-			req.Header.Set("Authorization", "Bearer "+target.authToken)
+	switch target.transport {
+	case dubiasTransportBedrock:
+		req.Header.Set("Accept", "application/json")
+		if target.bedrockSigner != nil {
+			if err := target.bedrockSigner.SignRequest(ctx, req, bodyBytes); err != nil {
+				return fmt.Errorf("sign bedrock probe request: %w", err)
+			}
 		} else {
-			req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
-			setAnthropicAPIKeyAuthHeader(req.Header, target.credentialAccount, target.authToken, target.credentialAccount.GetBaseURL())
+			req.Header.Set("Authorization", "Bearer "+target.authToken)
+		}
+		return nil
+
+	case dubiasTransportVertexAnthropic:
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		return nil
+
+	case dubiasTransportGeminiAPIKey:
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("x-goog-api-key", target.authToken)
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportGeminiOAuthAIStudio:
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportGeminiCodeAssist:
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		req.Header.Set("User-Agent", geminicli.GeminiCLIUserAgent)
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportGeminiVertex:
+		req.Header.Set("Accept", "text/event-stream")
+		if target.credentialAccount.IsVertexAPIKey() {
+			req.Header.Set("x-goog-api-key", target.authToken)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+target.authToken)
 		}
 		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
 
-	case target.isCodexOAuth:
+	case dubiasTransportGrok:
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		if target.credentialAccount.IsGrokOAuth() && isGrokCLIProxyTarget(target.apiURL) {
+			applyGrokCLIHeaders(req.Header)
+		}
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportAntigravityUpstream:
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		req.Header.Set("x-api-key", target.authToken)
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportCodexOAuth:
+		req.Header.Set("Accept", "text/event-stream")
 		*req = *req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		req.Host = "chatgpt.com"
 		req.Header.Set("Authorization", "Bearer "+target.authToken)
 		req.Header.Set("OpenAI-Beta", "responses=experimental")
-		canonical := resolveCodexOutboundIdentity("")
-		req.Header.Set("Originator", canonical.originator)
-		if customUA := strings.TrimSpace(target.credentialAccount.GetOpenAIUserAgent()); customUA != "" {
-			req.Header.Set("User-Agent", customUA)
+		var identity codexOutboundIdentity
+		if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
+			identity = resolveCodexOutboundIdentity("")
 		} else {
-			req.Header.Set("User-Agent", canonical.userAgent)
+			identity = codexClientIdentityFor(target.account, target.credentialAccount)
 		}
+		req.Header.Set("Originator", identity.originator)
+		req.Header.Set("User-Agent", identity.userAgent)
 		if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, target.credentialAccount); err != nil {
 			return fmt.Errorf("resolve chatgpt account headers: %w", err)
 		}
-		enforceCodexIdentityHeadersWithUA(req.Header, target.credentialAccount.GetOpenAIUserAgent())
+		if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
+			enforceCodexIdentityHeaders(req.Header)
+		} else {
+			enforceCodexClientIdentityHeaders(req.Header, target.account, target.credentialAccount)
+		}
 		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportClaudeOAuth:
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("anthropic-version", "2023-06-01")
+		for k, v := range claude.DefaultHeaders() {
+			req.Header.Set(k, v)
+		}
+		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportMultiProtocolAPIKey:
+		req.Header.Set("Accept", "text/event-stream")
+		if target.protocol == dubias.APIMessages {
+			req.Header.Set("anthropic-version", "2023-06-01")
+			for k, v := range claude.DefaultHeaders() {
+				req.Header.Set(k, v)
+			}
+			req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
+			setAnthropicAPIKeyAuthHeader(req.Header, target.credentialAccount, target.authToken, target.rawBaseURL)
+			applyOpenCodeUpstreamUserAgent(target.credentialAccount, target.apiURL, req.Header)
+			target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+			return nil
+		}
+		*req = *req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+		applyOpenAICodexProbeHeaders(req.Header)
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		applyOpenCodeUpstreamUserAgent(target.credentialAccount, target.apiURL, req.Header)
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
 
 	default:
+		req.Header.Set("Accept", "text/event-stream")
+		if target.protocol == dubias.APIMessages {
+			req.Header.Set("anthropic-version", "2023-06-01")
+			for k, v := range claude.DefaultHeaders() {
+				req.Header.Set(k, v)
+			}
+			req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
+			baseForAuth := target.rawBaseURL
+			if baseForAuth == "" {
+				baseForAuth = target.credentialAccount.GetBaseURL()
+			}
+			setAnthropicAPIKeyAuthHeader(req.Header, target.credentialAccount, target.authToken, baseForAuth)
+			target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+			return nil
+		}
 		*req = *req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		applyOpenAICodexProbeHeaders(req.Header)
 		req.Header.Set("Authorization", "Bearer "+target.authToken)
 		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
 	}
-	return nil
 }
 
 func parseDubiasUpstreamResponse(resp *http.Response, protocol dubias.API, started time.Time) (*dubiasParsedCall, error) {
@@ -830,6 +1674,14 @@ func parseDubiasSSEResponse(r io.Reader, protocol dubias.API, started time.Time)
 			streamErr = errors.New(msg)
 			break
 		}
+		if root.Get("response.error").Exists() && root.Get("response.error").Type != gjson.Null {
+			msg := strings.TrimSpace(root.Get("response.error.message").String())
+			if msg == "" {
+				msg = "upstream SSE stream returned a response error"
+			}
+			streamErr = errors.New(msg)
+			break
+		}
 		if root.Get("type").String() == "response.failed" || root.Get("response.status").String() == "failed" {
 			msg := strings.TrimSpace(root.Get("response.error.message").String())
 			if msg == "" {
@@ -863,6 +1715,10 @@ func parseDubiasSSEResponse(r io.Reader, protocol dubias.API, started time.Time)
 				if root.Get("delta.type").String() == "text_delta" {
 					_, _ = textBuf.WriteString(root.Get("delta.text").String())
 				}
+			}
+		case dubias.APIGemini:
+			if chunk := extractGeminiPartsText(root); chunk != "" {
+				_, _ = textBuf.WriteString(chunk)
 			}
 		}
 	}
@@ -904,7 +1760,31 @@ func acceptDubiasJSONPayload(out *dubiasParsedCall, payload []byte, protocol dub
 			return true
 		})
 		out.text = b.String()
+	case dubias.APIGemini:
+		out.text = extractGeminiPartsText(root)
 	}
+}
+
+func extractGeminiPartsText(root gjson.Result) string {
+	parts := root.Get("response.candidates.0.content.parts")
+	if !parts.Exists() || !parts.IsArray() {
+		parts = root.Get("candidates.0.content.parts")
+	}
+	if !parts.Exists() || !parts.IsArray() {
+		return ""
+	}
+	var b strings.Builder
+	parts.ForEach(func(_, part gjson.Result) bool {
+		// Skip thinking/reasoning parts emitted by Gemini 2.5/3 thinking models.
+		if part.Get("thought").Bool() {
+			return true
+		}
+		if t := part.Get("text").String(); t != "" {
+			_, _ = b.WriteString(t)
+		}
+		return true
+	})
+	return b.String()
 }
 
 func extractResponsesFinalText(resp gjson.Result) string {
@@ -925,10 +1805,10 @@ func extractResponsesFinalText(resp gjson.Result) string {
 }
 
 func extractDubiasMetadataAndUsage(out *dubiasParsedCall, root gjson.Result, protocol dubias.API) {
-	if m := strings.TrimSpace(firstNonEmptyGJSON(root, "response.model", "message.model", "model")); m != "" {
+	if m := strings.TrimSpace(firstNonEmptyGJSON(root, "response.modelVersion", "modelVersion", "response.model", "message.model", "model")); m != "" {
 		out.responseModel = m
 	}
-	if id := strings.TrimSpace(firstNonEmptyGJSON(root, "response.id", "message.id", "id")); id != "" {
+	if id := strings.TrimSpace(firstNonEmptyGJSON(root, "response.responseId", "responseId", "response.id", "message.id", "id")); id != "" {
 		out.responseID = id
 	}
 	switch protocol {
@@ -964,6 +1844,14 @@ func extractDubiasMetadataAndUsage(out *dubiasParsedCall, root gjson.Result, pro
 				}
 				out.inputTokens = total
 				out.hasInputTokens = true
+			}
+		}
+	case dubias.APIGemini:
+		for _, path := range []string{"response.usageMetadata.promptTokenCount", "usageMetadata.promptTokenCount"} {
+			if u := root.Get(path); u.Exists() && u.Type == gjson.Number {
+				out.inputTokens = int(u.Int())
+				out.hasInputTokens = true
+				break
 			}
 		}
 	}

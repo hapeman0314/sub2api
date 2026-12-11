@@ -1151,6 +1151,177 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
   return data
 }
 
+export type DubiasProbeProtocol = '' | 'auto' | 'responses' | 'chat_completions' | 'messages' | 'gemini'
+
+export interface DubiasProbeRequest {
+  model?: string
+  protocol?: DubiasProbeProtocol
+  effort?: string
+  count?: number
+  parallel?: number
+  strict?: boolean
+  tokenizer_probe?: boolean
+}
+
+export interface DubiasAnalysisResult {
+  model: string
+  display_name: string
+  family: string
+  family_name: string
+  score: number
+  probability: number | null
+}
+
+export interface DubiasDiagnostic {
+  index: number
+  parsed_numbers: number
+  minimum_numbers: number
+  accepted: boolean
+  raw_out_of_range_count: number
+}
+
+export interface DubiasSequence {
+  autocorrelation: number
+  small_step_share: number
+  model_like: boolean
+}
+
+export interface DubiasCalibration {
+  method: string
+  run: string
+  tau: number
+  sha256: string | null
+}
+
+export interface DubiasModelVersion {
+  base_sha256: string
+}
+
+export interface DubiasEvidence {
+  insufficient: boolean
+  label: string
+  reason: string
+  threshold: number | null
+  method: string
+}
+
+export interface DubiasAnalysis {
+  decision: string
+  prediction: string
+  prediction_name: string
+  family_prediction: string
+  family_prediction_name: string
+  results: DubiasAnalysisResult[]
+  ranking_score: number | null
+  probability: number | null
+  probability_status: string
+  probability_scope: string | null
+  calibration: DubiasCalibration | null
+  used_outputs: number
+  diagnostics: DubiasDiagnostic[]
+  sequence: DubiasSequence | null
+  method: string
+  model_version: DubiasModelVersion
+  evidence: DubiasEvidence
+}
+
+export interface DubiasProbeSampleSummary {
+  challenge_id: string
+  expected_count: number
+  parsed_count: number
+  accepted: boolean
+  response_model?: string
+  response_id?: string
+  first_byte_ms?: number | null
+  error?: string
+}
+
+export interface DubiasTokenizerClassScore {
+  id: string
+  exact: number
+  related: number
+  matched: number
+  compared: number
+  overhead: number
+}
+
+export interface DubiasTokenizerLabScore {
+  lab: string
+  lab_name: string
+  total: number
+}
+
+export interface DubiasTokenizerClaimCheck {
+  expected: string[]
+  vendor: string
+  first_party: boolean
+  probability: number
+  status: string
+}
+
+export interface DubiasTokenizerVerdict {
+  kind: string
+  top: DubiasTokenizerClassScore
+  confidence: number
+  claim?: DubiasTokenizerClaimCheck | null
+}
+
+export interface DubiasTokenizerProbeSummary {
+  verdict?: DubiasTokenizerVerdict | null
+  baseline_drift: boolean
+  answered_probes: number
+  top_labs?: DubiasTokenizerLabScore[]
+  top_classes?: DubiasTokenizerClassScore[]
+  error?: string
+}
+
+export interface DubiasProbeResult {
+  account_id: number
+  account_name: string
+  platform: string
+  account_type: string
+  protocol: string
+  requested_model: string
+  upstream_model: string
+  observed_model?: string
+  data_built_at?: string
+  decision: string
+  prediction?: string
+  prediction_name?: string
+  family_prediction?: string
+  confidence?: number | null
+  ranking_score?: number | null
+  probability_status?: string
+  valid_challenges: number
+  total_challenges: number
+  top_candidates: DubiasAnalysisResult[]
+  samples: DubiasProbeSampleSummary[]
+  analysis?: DubiasAnalysis | null
+  tokenizer?: DubiasTokenizerProbeSummary | null
+  duration_ms: number
+  error?: string
+}
+
+/**
+ * Run an on-demand Dubias fingerprint (and optional tokenizer) probe against an account.
+ * Backend timeout is 5 minutes; client timeout is set to 310s so axios does not time out prematurely.
+ */
+export async function runDubiasProbe(
+  id: number,
+  payload: DubiasProbeRequest = {},
+  signal?: AbortSignal
+): Promise<DubiasProbeResult> {
+  const { data } = await apiClient.post<DubiasProbeResult>(
+    `/admin/accounts/${id}/dubias-probe`,
+    payload,
+    {
+      timeout: 310000,
+      signal
+    }
+  )
+  return data
+}
+
 export const accountsAPI = {
   list,
   listWithEtag,
@@ -1220,7 +1391,8 @@ export const accountsAPI = {
   updateOpenCodeGoUsageSettings,
   getOpenCodeGoUsage,
   setOpenCodeGoUsageAutoRefresh,
-  refreshOpenCodeGoUsage
+  refreshOpenCodeGoUsage,
+  runDubiasProbe
 }
 
 export default accountsAPI

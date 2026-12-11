@@ -32,6 +32,7 @@ const (
 	APIResponses       API = "responses"
 	APIChatCompletions API = "chat_completions"
 	APIMessages        API = "messages"
+	APIGemini          API = "gemini"
 )
 
 // AnalysisResult is one candidate model in the reference bank.

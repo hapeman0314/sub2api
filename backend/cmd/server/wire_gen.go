@@ -293,7 +293,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	auditLogRepository := repository.NewAuditLogRepository(db)
 	auditLogService := service.ProvideAuditLogService(auditLogRepository, settingService)
 	auditLogHandler := admin.NewAuditLogHandler(auditLogService, totpService)
-	dubiasProbeService := service.NewDubiasProbeService(accountRepository, proxyRepository, httpUpstream, openAITokenProvider, claudeTokenProvider, tlsFingerprintProfileService, configConfig)
+	dubiasProbeService := service.ProvideDubiasProbeService(accountRepository, proxyRepository, httpUpstream, openAITokenProvider, claudeTokenProvider, geminiTokenProvider, grokTokenProvider, antigravityGatewayService, settingService, tlsFingerprintProfileService, configConfig)
 	dubiasProbeHandler := admin.NewDubiasProbeHandler(dubiasProbeService)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db)
 	openCodeGoUsageService := service.ProvideOpenCodeGoUsageService(accountRepository, httpUpstream, settingService, leaderLockCache, db)

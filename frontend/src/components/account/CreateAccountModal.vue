@@ -3739,6 +3739,22 @@
         </div>
       </div>
 
+      <!-- Codex 伪装与连接设置（客户端预设 / 出口时区对齐 / TLS 指纹，仅 OpenAI OAuth/SetupToken） -->
+      <div
+        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <CodexWireSettingsSection
+          v-model:client-profile="codexClientProfileSelection"
+          v-model:wire-timezone-mode="codexWireTimezoneMode"
+          v-model:wire-timezone-manual="codexWireTimezoneManual"
+          v-model:tls-fingerprint-enabled="codexTLSFingerprintEnabled"
+          v-model:tls-fingerprint-profile-id="codexTLSFingerprintProfileId"
+          :tls-fingerprint-profiles="tlsFingerprintProfiles"
+          test-id-prefix="create"
+        />
+      </div>
+
       <!-- OpenAI Compact 能力配置 -->
       <div
         v-if="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
@@ -4329,6 +4345,15 @@ import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
+import CodexWireSettingsSection from '@/components/account/CodexWireSettingsSection.vue'
+import {
+  applyCodexClientProfileToExtra,
+  applyCodexTLSFingerprintToExtra,
+  applyCodexWireTimezoneToExtra,
+  isValidCodexWireTimezoneName,
+  type CodexClientProfilePresetKey,
+  type CodexWireTimezoneMode
+} from '@/utils/codexAccountExtra'
 import type {
   Proxy,
   AdminGroup,
@@ -4997,6 +5022,11 @@ const codexFingerprintModeOptions = computed(() => [
   { value: 'session' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintSession') },
   { value: 'full' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintFull') },
 ])
+const codexClientProfileSelection = ref<CodexClientProfilePresetKey>('default')
+const codexWireTimezoneMode = ref<CodexWireTimezoneMode>('auto')
+const codexWireTimezoneManual = ref('')
+const codexTLSFingerprintEnabled = ref(true)
+const codexTLSFingerprintProfileId = ref<number | null>(null)
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
@@ -5498,6 +5528,11 @@ watch(
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
       codexRequestCompressionEnabled.value = false
+      codexClientProfileSelection.value = 'default'
+      codexWireTimezoneMode.value = 'auto'
+      codexWireTimezoneManual.value = ''
+      codexTLSFingerprintEnabled.value = true
+      codexTLSFingerprintProfileId.value = null
     }
     if (newPlatform !== 'anthropic') {
       anthropicPassthroughEnabled.value = false
@@ -5530,6 +5565,11 @@ watch(
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
       codexRequestCompressionEnabled.value = false
+      codexClientProfileSelection.value = 'default'
+      codexWireTimezoneMode.value = 'auto'
+      codexWireTimezoneManual.value = ''
+      codexTLSFingerprintEnabled.value = true
+      codexTLSFingerprintProfileId.value = null
     }
     if (platform !== 'anthropic' || category !== 'apikey') {
       anthropicPassthroughEnabled.value = false
@@ -5971,6 +6011,11 @@ const resetForm = () => {
   codexCLIOnlyAppServerEnabled.value = false
   codexRequestCompressionEnabled.value = false
   codexFingerprintMode.value = 'off'
+  codexClientProfileSelection.value = 'default'
+  codexWireTimezoneMode.value = 'auto'
+  codexWireTimezoneManual.value = ''
+  codexTLSFingerprintEnabled.value = true
+  codexTLSFingerprintProfileId.value = null
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
@@ -6081,6 +6126,20 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     extra.codex_request_compression = true
   } else {
     delete extra.codex_request_compression
+  }
+  if (accountCategory.value === 'oauth-based') {
+    applyCodexClientProfileToExtra(extra, codexClientProfileSelection.value, null)
+    applyCodexWireTimezoneToExtra(extra, codexWireTimezoneMode.value, codexWireTimezoneManual.value)
+    applyCodexTLSFingerprintToExtra(
+      extra,
+      codexTLSFingerprintEnabled.value,
+      codexTLSFingerprintProfileId.value
+    )
+  } else {
+    delete extra.codex_client_profile
+    delete extra.codex_wire_timezone
+    delete extra.enable_tls_fingerprint
+    delete extra.tls_fingerprint_profile_id
   }
   // 收敛是显式 opt-in：off 即默认值，不落键；device/session/full 必须显式写入，
   // 否则管理员的选择会被当成默认而丢失（#5610）。
@@ -6246,6 +6305,15 @@ const handleSubmit = async () => {
   if (isOAuthFlow.value) {
     if (!isGrokSSOInputMethod.value && !form.name.trim()) {
       appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+      return
+    }
+    if (
+      form.platform === 'openai' &&
+      accountCategory.value === 'oauth-based' &&
+      codexWireTimezoneMode.value === 'manual' &&
+      !isValidCodexWireTimezoneName(codexWireTimezoneManual.value)
+    ) {
+      appStore.showError(t('admin.accounts.openai.codexWireTimezoneInvalid'))
       return
     }
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {

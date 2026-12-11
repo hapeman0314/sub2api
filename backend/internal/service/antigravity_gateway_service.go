@@ -489,6 +489,155 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 	return &TestConnectionResult{Text: text, Images: images, MappedModel: mappedModel}, nil
 }
 
+// AntigravityDubiasProbeResponse holds the raw response from an Antigravity v1internal probe call.
+type AntigravityDubiasProbeResponse struct {
+	MappedModel string
+	StatusCode  int
+	Header      http.Header
+	Body        []byte
+	FirstByteMs int64
+}
+
+// ProbeDubiasPrompt executes a single-turn text prompt through the Antigravity
+// v1internal:streamGenerateContent gateway for on-demand Dubias fingerprinting
+// and optional tokenizer probing.
+func (s *AntigravityGatewayService) ProbeDubiasPrompt(
+	ctx context.Context,
+	account *Account,
+	modelID string,
+	prompt string,
+	maxOutputTokens int,
+	proxyURL string,
+) (*AntigravityDubiasProbeResponse, error) {
+	if s == nil || s.httpUpstream == nil {
+		return nil, errors.New("antigravity gateway service not configured")
+	}
+	var (
+		accessToken string
+		err         error
+	)
+	if s.tokenProvider != nil {
+		accessToken, err = s.tokenProvider.GetAccessToken(ctx, account)
+	}
+	if accessToken == "" {
+		accessToken = strings.TrimSpace(account.GetCredential("access_token"))
+	}
+	if accessToken == "" {
+		if err != nil {
+			return nil, fmt.Errorf("obtain antigravity access token: %w", err)
+		}
+		return nil, errors.New("no access token available for antigravity account")
+	}
+
+	projectID, err := resolveAntigravityProjectID(account)
+	if err != nil {
+		return nil, err
+	}
+
+	mappedModel := s.getMappedModel(account, modelID)
+	if mappedModel == "" {
+		return nil, fmt.Errorf("model %s not in whitelist", modelID)
+	}
+
+	var requestBody []byte
+	if shouldUseAntigravityGeminiTestRequest(modelID, mappedModel) {
+		payload := map[string]any{
+			"contents": []map[string]any{
+				{
+					"role": "user",
+					"parts": []map[string]any{
+						{"text": prompt},
+					},
+				},
+			},
+			"systemInstruction": map[string]any{
+				"parts": []map[string]any{
+					{"text": antigravity.GetDefaultIdentityPatch()},
+				},
+			},
+		}
+		if maxOutputTokens > 0 {
+			payload["generationConfig"] = map[string]any{
+				"maxOutputTokens": maxOutputTokens,
+			}
+		}
+		payloadBytes, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("marshal antigravity gemini probe payload: %w", marshalErr)
+		}
+		requestBody, err = s.wrapV1InternalRequest(projectID, mappedModel, payloadBytes)
+	} else {
+		maxTokens := 2048
+		if maxOutputTokens > 0 {
+			maxTokens = maxOutputTokens
+		}
+		content, marshalErr := json.Marshal(prompt)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("marshal antigravity claude prompt: %w", marshalErr)
+		}
+		claudeReq := &antigravity.ClaudeRequest{
+			Model: mappedModel,
+			Messages: []antigravity.ClaudeMessage{
+				{
+					Role:    "user",
+					Content: json.RawMessage(content),
+				},
+			},
+			MaxTokens: maxTokens,
+			Stream:    false,
+		}
+		requestBody, err = antigravity.TransformClaudeToGemini(claudeReq, projectID, mappedModel)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("build antigravity probe request: %w", err)
+	}
+
+	if proxyURL == "" && account.ProxyID != nil {
+		proxyURL = AccountProxyURLFailClosed(account)
+	}
+
+	started := time.Now()
+	prefix := fmt.Sprintf("[antigravity-DubiasProbe] account=%d(%s)", account.ID, account.Name)
+	result, err := s.antigravityRetryLoop(antigravityRetryLoopParams{
+		ctx:            ctx,
+		prefix:         prefix,
+		account:        account,
+		proxyURL:       proxyURL,
+		accessToken:    accessToken,
+		action:         "streamGenerateContent",
+		body:           requestBody,
+		c:              nil,
+		httpUpstream:   s.httpUpstream,
+		settingService: s.settingService,
+		accountRepo:    s.accountRepo,
+		requestedModel: modelID,
+		handleError:    testConnectionHandleError,
+	})
+	if err != nil {
+		var switchErr *AntigravityAccountSwitchError
+		if errors.As(err, &switchErr) {
+			return nil, fmt.Errorf("model %s is currently rate limited on this account", switchErr.RateLimitedModel)
+		}
+		return nil, err
+	}
+	if result == nil || result.resp == nil {
+		return nil, errors.New("upstream returned empty response")
+	}
+	defer func() { _ = result.resp.Body.Close() }()
+
+	respBody, err := io.ReadAll(io.LimitReader(result.resp.Body, dubiasProbeMaxResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read antigravity probe response: %w", err)
+	}
+	return &AntigravityDubiasProbeResponse{
+		MappedModel: mappedModel,
+		StatusCode:  result.resp.StatusCode,
+		Header:      result.resp.Header.Clone(),
+		Body:        respBody,
+		FirstByteMs: time.Since(started).Milliseconds(),
+	}, nil
+}
+
 // testConnectionHandleError 是 TestConnection 使用的轻量 handleError 回调。
 // 仅记录日志，不做 ops 错误追踪或粘性会话清除。
 func testConnectionHandleError(

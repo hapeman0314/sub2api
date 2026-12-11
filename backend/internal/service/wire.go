@@ -1058,7 +1058,7 @@ var ProviderSet = wire.NewSet(
 	ProvideUserPlatformQuotaUsageFlusher,
 	NewUsageBillingLaneCombiner,
 	ProvideUsageBillingRepository,
-	NewDubiasProbeService,
+	ProvideDubiasProbeService,
 )
 
 // ProvideUsageBillingRepository 以按用户合并结算的通道作为各服务使用的计费仓储。
@@ -1077,6 +1077,37 @@ func ProvideUserPlatformQuotaUsageFlusher(cfg *config.Config, cache BillingCache
 // payment.EncryptionKey type instead of raw []byte, avoiding Wire ambiguity.
 func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, key payment.EncryptionKey) *PaymentConfigService {
 	return NewPaymentConfigService(entClient, settingRepo, []byte(key))
+}
+
+// ProvideDubiasProbeService constructs DubiasProbeService with all platform token
+// providers and gateway dependencies wired for multi-platform probing.
+func ProvideDubiasProbeService(
+	accountRepo AccountRepository,
+	proxyRepo ProxyRepository,
+	httpUpstream HTTPUpstream,
+	openAITokenProvider *OpenAITokenProvider,
+	claudeTokenProvider *ClaudeTokenProvider,
+	geminiTokenProvider *GeminiTokenProvider,
+	grokTokenProvider *GrokTokenProvider,
+	antigravityGatewayService *AntigravityGatewayService,
+	settingService *SettingService,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	cfg *config.Config,
+) *DubiasProbeService {
+	svc := NewDubiasProbeService(
+		accountRepo,
+		proxyRepo,
+		httpUpstream,
+		openAITokenProvider,
+		claudeTokenProvider,
+		tlsFPProfileService,
+		cfg,
+	)
+	svc.SetGeminiTokenProvider(geminiTokenProvider)
+	svc.SetGrokTokenProvider(grokTokenProvider)
+	svc.SetAntigravityGatewayService(antigravityGatewayService)
+	svc.SetSettingService(settingService)
+	return svc
 }
 
 // ProvideBalanceNotifyService creates BalanceNotifyService
