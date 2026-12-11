@@ -1,0 +1,14 @@
+backend/internal/service/dubias_probe_service.go
+  h_fd85d35ad73d3a 587
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b18687f84f101d27c6f478db11bff9f1ab48b529",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
