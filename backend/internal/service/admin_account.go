@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -322,6 +323,10 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if err != nil {
 		return nil, fmt.Errorf("normalize duplicate account extra: %w", err)
 	}
+	accountExtra, err = normalizeProxyFailoverChainExtra(input.Platform, input.ProxyID, accountExtra, false)
+	if err != nil {
+		return nil, fmt.Errorf("normalize duplicate account extra: %w", err)
+	}
 	if err := NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
 		return nil, err
 	}
@@ -516,6 +521,10 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err != nil {
 		return nil, err
 	}
+	accountExtra, err = normalizeProxyFailoverChainExtra(input.Platform, input.ProxyID, accountExtra, false)
+	if err != nil {
+		return nil, err
+	}
 	if err := ValidateUpstreamRequestIDHeaderExtra(accountExtra); err != nil {
 		return nil, err
 	}
@@ -623,6 +632,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	prevPlatform := account.Platform
 	prevOutboundSet := append([]string(nil), ollamaCloudOutboundModelNames(account)...)
 	prevSchedulable := ollamaCloudSchedulableBySave(account)
+	prevProxyFailoverChain := account.GetProxyFailoverChain()
+	effectiveProxyID := account.ProxyID
+	if input.ProxyID != nil && !account.IsCredentialShadow() {
+		if *input.ProxyID == 0 {
+			effectiveProxyID = nil
+		} else {
+			effectiveProxyID = input.ProxyID
+		}
+	}
 	var normalizedExtra map[string]any
 	if input.Extra != nil {
 		normalizedExtra, err = normalizeOpenAILongContextBillingUpdateExtra(account, input)
@@ -640,6 +658,21 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		normalizedExtra, err = normalizeOpenAIAutoResetCreditExtra(account.Platform, effectiveType, account.IsShadow(), normalizedExtra)
 		if err != nil {
 			return nil, err
+		}
+		if account.IsCredentialShadow() {
+			normalizedExtra = maps.Clone(normalizedExtra)
+			if normalizedExtra == nil {
+				normalizedExtra = make(map[string]any)
+			}
+			delete(normalizedExtra, AccountExtraProxyFailoverChain)
+			if existingChain, ok := account.Extra[AccountExtraProxyFailoverChain]; ok {
+				normalizedExtra[AccountExtraProxyFailoverChain] = existingChain
+			}
+		} else {
+			normalizedExtra, err = normalizeProxyFailoverChainExtra(account.Platform, effectiveProxyID, normalizedExtra, false)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := ValidateUpstreamRequestIDHeaderExtra(normalizedExtra); err != nil {
 			return nil, err
@@ -794,6 +827,14 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	if input.Extra == nil {
 		account.Extra = prepareCodexFingerprintExtraForUpdate(account, account.Extra)
+		if input.ProxyID != nil && !account.IsCredentialShadow() && account.Extra != nil {
+			if _, hasChain := account.Extra[AccountExtraProxyFailoverChain]; hasChain {
+				account.Extra, err = normalizeProxyFailoverChainExtra(account.Platform, effectiveProxyID, account.Extra, false)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	if groupSyncUpdate != nil && *groupSyncUpdate {
 		if requestedProbeEnabledUpdate != nil && !*requestedProbeEnabledUpdate {
@@ -995,10 +1036,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
-	// 将 proxy 变更传播到 spark 影子账号（同步；Update 内部已触发调度快照）。
+	// 将 proxy 及其故障转移链变更传播到 spark 影子账号（同步；Update 内部已触发调度快照）。
 	// 影子自身 proxy 不可独立编辑(见上),故对影子的更新不触发传播。
-	if input.ProxyID != nil && !account.IsCredentialShadow() {
-		if err := s.propagateProxyToShadows(ctx, id, account.ProxyID); err != nil {
+	nextProxyFailoverChain := account.GetProxyFailoverChain()
+	proxyFailoverChainChanged := !slices.Equal(prevProxyFailoverChain, nextProxyFailoverChain)
+	if (input.ProxyID != nil || proxyFailoverChainChanged) && !account.IsCredentialShadow() {
+		if err := s.propagateProxyConfigToShadows(ctx, id, account.ProxyID, nextProxyFailoverChain); err != nil {
 			return nil, err
 		}
 	}
@@ -1032,8 +1075,49 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
 	delete(updates, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(updates, OpenCodeGoUsageSnapshotExtraKey)
+
+	var loadedAccount *Account
+	loadAccount := func() (*Account, error) {
+		if loadedAccount != nil {
+			return loadedAccount, nil
+		}
+		acc, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		loadedAccount = acc
+		return acc, nil
+	}
+
+	var syncShadowProxyChain bool
+	var shadowProxyID *int64
+	var shadowProxyChain []int64
+	if _, exists := updates[AccountExtraProxyFailoverChain]; exists {
+		if err := ValidateProxyFailoverChainExtra(updates); err != nil {
+			return err
+		}
+		account, err := loadAccount()
+		if err != nil {
+			return err
+		}
+		if account.IsCredentialShadow() {
+			delete(updates, AccountExtraProxyFailoverChain)
+		} else {
+			updates, err = normalizeProxyFailoverChainExtra(account.Platform, account.ProxyID, updates, true)
+			if err != nil {
+				return err
+			}
+			if account.Platform == PlatformOpenAI {
+				syncShadowProxyChain = true
+				shadowProxyID = account.ProxyID
+				if normalizedChain, ok := updates[AccountExtraProxyFailoverChain].([]int64); ok && len(normalizedChain) > 0 {
+					shadowProxyChain = normalizedChain
+				}
+			}
+		}
+	}
 	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
-		account, err := s.accountRepo.GetByID(ctx, id)
+		account, err := loadAccount()
 		if err != nil {
 			return err
 		}
@@ -1042,7 +1126,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 		}
 	}
 	if _, exists := updates[OllamaCloudAllowedModelsExtraKey]; exists {
-		account, err := s.accountRepo.GetByID(ctx, id)
+		account, err := loadAccount()
 		if err != nil {
 			return err
 		}
@@ -1060,7 +1144,15 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if len(updates) == 0 {
 		return nil
 	}
-	return s.accountRepo.UpdateExtra(ctx, id, updates)
+	if err := s.accountRepo.UpdateExtra(ctx, id, updates); err != nil {
+		return err
+	}
+	if syncShadowProxyChain {
+		if err := s.propagateProxyConfigToShadows(ctx, id, shadowProxyID, shadowProxyChain); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // BulkUpdateAccounts updates multiple accounts in one request.
@@ -1078,6 +1170,27 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(input.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(input.Extra, OpenCodeGoUsageSnapshotExtraKey)
+
+	var hasProxyFailoverChain bool
+	var bulkProxyFailoverChain []int64
+	if rawChain, exists := input.Extra[AccountExtraProxyFailoverChain]; exists {
+		hasProxyFailoverChain = true
+		var bulkPrimaryProxyID *int64
+		if input.ProxyID != nil && *input.ProxyID > 0 {
+			bulkPrimaryProxyID = input.ProxyID
+		}
+		chain, err := parseProxyFailoverChainStrict(rawChain, bulkPrimaryProxyID)
+		if err != nil {
+			return nil, err
+		}
+		input.Extra = maps.Clone(input.Extra)
+		if (input.ProxyID != nil && *input.ProxyID == 0) || len(chain) == 0 {
+			input.Extra[AccountExtraProxyFailoverChain] = []int64{}
+		} else {
+			input.Extra[AccountExtraProxyFailoverChain] = chain
+			bulkProxyFailoverChain = chain
+		}
+	}
 
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
 		accountIDs, err := s.resolveBulkUpdateTargetIDs(ctx, input.Filters)
@@ -1160,11 +1273,30 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// 影子账号 proxy 恒继承母账号(与单账号 UpdateAccount 守卫对齐——外审第4轮 P1):批量携带 proxy
 	// 时目标不得含影子,否则影子会获得独立 proxy、破坏继承不变量(网关按所选影子自身 proxy 出站,
 	// 要等母账号下次改 proxy 才覆盖→漂移)。含影子即整体拒绝,提示从选择中剔除影子。
-	if input.ProxyID != nil {
+	if input.ProxyID != nil || hasProxyFailoverChain {
 		for _, acc := range cachedTargets {
 			if acc != nil && acc.IsCredentialShadow() {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_PROXY_INHERITED",
 					"spark shadow account %d proxy is inherited from its parent and cannot be set in bulk; manage it on the parent account", acc.ID)
+			}
+		}
+	}
+	if hasProxyFailoverChain {
+		for _, acc := range cachedTargets {
+			if acc == nil {
+				continue
+			}
+			if acc.Platform != PlatformOpenAI {
+				return nil, infraerrors.BadRequest(
+					"INVALID_PROXY_FAILOVER_CHAIN",
+					fmt.Sprintf("proxy_failover_chain is only supported for OpenAI accounts (account %d is %s)", acc.ID, acc.Platform),
+				)
+			}
+			if input.ProxyID == nil && len(bulkProxyFailoverChain) > 0 && (acc.ProxyID == nil || *acc.ProxyID <= 0) {
+				return nil, infraerrors.BadRequest(
+					"INVALID_PROXY_FAILOVER_CHAIN",
+					fmt.Sprintf("proxy_failover_chain requires a primary proxy on account %d", acc.ID),
+				)
 			}
 		}
 	}
@@ -1304,15 +1436,44 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, err
 	}
 
-	// 将 proxy 变更传播到每个目标账号的 spark 影子账号
-	if repoUpdates.ProxyID != nil {
-		var effectiveProxyID *int64
-		if *repoUpdates.ProxyID != 0 {
-			effectiveProxyID = repoUpdates.ProxyID
-		}
+	// 批量清空主代理（ProxyID=0）但未显式传 proxy_failover_chain 时，
+	// 同步清空已有故障转移链的 OpenAI 母账号，避免母账号残留旧链与下方影子清理结果分叉。
+	if repoUpdates.ProxyID != nil && *repoUpdates.ProxyID == 0 && !hasProxyFailoverChain {
 		for _, accountID := range input.AccountIDs {
-			if err := s.propagateProxyToShadows(ctx, accountID, effectiveProxyID); err != nil {
+			target, ok := targetsByID[accountID]
+			if !ok || target == nil || target.Platform != PlatformOpenAI || target.Extra == nil {
+				continue
+			}
+			if _, exists := target.Extra[AccountExtraProxyFailoverChain]; !exists {
+				continue
+			}
+			if err := s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{
+				AccountExtraProxyFailoverChain: []int64{},
+			}); err != nil {
 				return nil, err
+			}
+		}
+	}
+
+	// 将 proxy 及其故障转移链变更传播到每个目标账号的 spark 影子账号
+	if repoUpdates.ProxyID != nil || hasProxyFailoverChain {
+		for _, accountID := range input.AccountIDs {
+			var effectiveProxyID *int64
+			if repoUpdates.ProxyID != nil {
+				if *repoUpdates.ProxyID != 0 {
+					effectiveProxyID = repoUpdates.ProxyID
+				}
+			} else if target, ok := targetsByID[accountID]; ok && target != nil {
+				effectiveProxyID = target.ProxyID
+			}
+			if hasProxyFailoverChain {
+				if err := s.propagateProxyConfigToShadows(ctx, accountID, effectiveProxyID, bulkProxyFailoverChain); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := s.propagateProxyToShadows(ctx, accountID, effectiveProxyID); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -1642,6 +1803,12 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 	if priority <= 0 {
 		priority = parent.Priority
 	}
+	shadowExtra := map[string]any{
+		openAILongContextBillingEnabledKey: parent.IsOpenAILongContextBillingEnabled(),
+	}
+	if chain := parent.GetProxyFailoverChain(); len(chain) > 0 {
+		shadowExtra[AccountExtraProxyFailoverChain] = chain
+	}
 	shadow := &Account{
 		Name:            name,
 		Platform:        PlatformOpenAI,
@@ -1654,9 +1821,7 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 		Priority:        priority,
 		Concurrency:     concurrency,
 		Schedulable:     true,
-		Extra: map[string]any{
-			openAILongContextBillingEnabledKey: parent.IsOpenAILongContextBillingEnabled(),
-		},
+		Extra:           shadowExtra,
 	}
 
 	// 5. 持久化（Create 填充 shadow.ID）。并发竞态:预查(步骤2)放行后另一请求抢先建成,本次会撞
@@ -1695,6 +1860,49 @@ func (s *adminServiceImpl) propagateProxyToShadows(ctx context.Context, parentID
 	return propagateAccountProxyToShadows(ctx, s.accountRepo, parentID, proxyID)
 }
 
+func (s *adminServiceImpl) propagateProxyConfigToShadows(ctx context.Context, parentID int64, proxyID *int64, failoverChain []int64) error {
+	return propagateAccountProxyConfigToShadows(ctx, s.accountRepo, parentID, proxyID, failoverChain)
+}
+
+func applyProxyFailoverChainToShadowExtra(shadow *Account, proxyID *int64, failoverChain []int64) {
+	if shadow == nil {
+		return
+	}
+	if proxyID != nil && *proxyID > 0 && len(failoverChain) > 0 {
+		primaryID := *proxyID
+		seen := make(map[int64]struct{}, len(failoverChain))
+		cleaned := make([]int64, 0, len(failoverChain))
+		for _, id := range failoverChain {
+			if id <= 0 || id == primaryID {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			cleaned = append(cleaned, id)
+			if len(cleaned) >= maxOpenAIProxyFailoverHops {
+				break
+			}
+		}
+		if len(cleaned) > 0 {
+			if shadow.Extra == nil {
+				shadow.Extra = make(map[string]any, 1)
+			} else {
+				shadow.Extra = maps.Clone(shadow.Extra)
+			}
+			shadow.Extra[AccountExtraProxyFailoverChain] = cleaned
+			return
+		}
+	}
+	if shadow.Extra != nil {
+		if _, exists := shadow.Extra[AccountExtraProxyFailoverChain]; exists {
+			shadow.Extra = maps.Clone(shadow.Extra)
+			delete(shadow.Extra, AccountExtraProxyFailoverChain)
+		}
+	}
+}
+
 // propagateAccountProxyToShadows 把母账号的 proxy 同步到其所有 spark 影子(影子 proxy 恒继承母账号)。
 // 供 AdminService 编辑路径与 CRS 同步路径共用——后者改动母账号 proxy 后必须同样传播,否则影子保留
 // 旧 proxy 出现出站漂移(外审第8轮)。
@@ -1704,7 +1912,26 @@ func propagateAccountProxyToShadows(ctx context.Context, repo AccountRepository,
 		return fmt.Errorf("list spark shadows for proxy propagation: %w", err)
 	}
 	for _, shadow := range shadows {
+		existingChain := shadow.GetProxyFailoverChain()
 		shadow.ProxyID = proxyID
+		shadow.Proxy = nil
+		applyProxyFailoverChainToShadowExtra(shadow, proxyID, existingChain)
+		if err := repo.Update(ctx, shadow); err != nil {
+			return fmt.Errorf("update spark shadow %d proxy: %w", shadow.ID, err)
+		}
+	}
+	return nil
+}
+
+func propagateAccountProxyConfigToShadows(ctx context.Context, repo AccountRepository, parentID int64, proxyID *int64, failoverChain []int64) error {
+	shadows, err := repo.ListShadowsByParent(ctx, parentID)
+	if err != nil {
+		return fmt.Errorf("list spark shadows for proxy propagation: %w", err)
+	}
+	for _, shadow := range shadows {
+		shadow.ProxyID = proxyID
+		shadow.Proxy = nil
+		applyProxyFailoverChainToShadowExtra(shadow, proxyID, failoverChain)
 		if err := repo.Update(ctx, shadow); err != nil {
 			return fmt.Errorf("update spark shadow %d proxy: %w", shadow.ID, err)
 		}

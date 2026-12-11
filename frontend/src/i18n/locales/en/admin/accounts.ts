@@ -2082,6 +2082,21 @@ export default {
           chatCompatSynthesis: '/v1/chat/completions Codex Session Synthesis',
           chatCompatDesc: 'Automatically synthesizes Codex session identity headers for chat completions requests'
         }
+      },
+      proxyFailoverChain: {
+        label: 'Backup Proxy Failover Chain',
+        hint: 'Tried in order when the primary proxy fails (up to 4). Overrides the primary proxy backup setting and stays fail-closed without falling back to direct.',
+        addPlaceholder: 'Add backup proxy...',
+        searchPlaceholder: 'Search backup proxies...',
+        empty: 'No backup proxies configured (falls back to primary proxy backup setting if any).',
+        maxReached: 'Maximum of {max} backup proxies reached.',
+        moveUp: 'Move up',
+        moveDown: 'Move down',
+        remove: 'Remove',
+        unavailable: 'Unavailable',
+        inactive: 'Inactive',
+        expired: 'Expired',
+        noAvailableProxies: 'No other available proxies'
       }
     },
 

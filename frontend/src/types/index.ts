@@ -1321,6 +1321,7 @@ export interface Account {
       last_result_at?: string
       error_code?: string
     }
+    proxy_failover_chain?: number[]
   } & Record<string, unknown>)
   proxy_id: number | null
   proxy_fallback_origin_id?: number | null

@@ -3,17 +3,26 @@ package service
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
+	"math"
 	"net"
 	"strings"
 	"sync"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
+
+// AccountExtraProxyFailoverChain stores an ordered list of backup proxy IDs
+// configured at the account level for OpenAI proxy failover.
+const AccountExtraProxyFailoverChain = "proxy_failover_chain"
 
 const (
 	defaultOpenAIProxyFailoverTransportThreshold = 1
@@ -570,15 +579,287 @@ func (r *openAIProxyFailoverRouter) ensureCapacityLocked(now time.Time) {
 	}
 }
 
+func parsePositiveProxyID(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case int64:
+		return v, v > 0
+	case int:
+		return int64(v), v > 0
+	case int32:
+		return int64(v), v > 0
+	case int16:
+		return int64(v), v > 0
+	case int8:
+		return int64(v), v > 0
+	case uint64:
+		if v == 0 || v > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint:
+		if v == 0 || uint64(v) > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint32:
+		if v == 0 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint16:
+		if v == 0 {
+			return 0, false
+		}
+		return int64(v), true
+	case uint8:
+		if v == 0 {
+			return 0, false
+		}
+		return int64(v), true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || math.Trunc(v) != v || v >= math.Exp2(63) {
+			return 0, false
+		}
+		return int64(v), true
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || math.Trunc(f) != f || f >= math.Exp2(63) {
+			return 0, false
+		}
+		return int64(f), true
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func parseProxyFailoverChainStrict(raw any, primaryProxyID *int64) ([]int64, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	seen := make(map[int64]struct{}, maxOpenAIProxyFailoverHops)
+	chain := make([]int64, 0, maxOpenAIProxyFailoverHops)
+	addID := func(id int64) {
+		if primaryProxyID != nil && *primaryProxyID > 0 && id == *primaryProxyID {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		chain = append(chain, id)
+	}
+
+	switch typed := raw.(type) {
+	case []int64:
+		for _, v := range typed {
+			if v <= 0 {
+				return nil, infraerrors.BadRequest("INVALID_PROXY_FAILOVER_CHAIN", "proxy_failover_chain entries must be positive integers")
+			}
+			addID(v)
+		}
+	case []int:
+		for _, v := range typed {
+			if v <= 0 {
+				return nil, infraerrors.BadRequest("INVALID_PROXY_FAILOVER_CHAIN", "proxy_failover_chain entries must be positive integers")
+			}
+			addID(int64(v))
+		}
+	case []float64:
+		for _, v := range typed {
+			id, ok := parsePositiveProxyID(v)
+			if !ok {
+				return nil, infraerrors.BadRequest("INVALID_PROXY_FAILOVER_CHAIN", "proxy_failover_chain entries must be positive integers")
+			}
+			addID(id)
+		}
+	case []any:
+		for _, elem := range typed {
+			id, ok := parsePositiveProxyID(elem)
+			if !ok {
+				return nil, infraerrors.BadRequest("INVALID_PROXY_FAILOVER_CHAIN", "proxy_failover_chain entries must be positive integers")
+			}
+			addID(id)
+		}
+	default:
+		return nil, infraerrors.BadRequest("INVALID_PROXY_FAILOVER_CHAIN", "proxy_failover_chain must be an array of positive proxy IDs")
+	}
+
+	if len(chain) > maxOpenAIProxyFailoverHops {
+		return nil, infraerrors.BadRequest(
+			"INVALID_PROXY_FAILOVER_CHAIN",
+			fmt.Sprintf("proxy_failover_chain supports at most %d backup proxies", maxOpenAIProxyFailoverHops),
+		)
+	}
+	return chain, nil
+}
+
+// GetProxyFailoverChain returns the account's ordered backup proxy IDs when a
+// primary proxy is configured, defensively skipping invalid entries, the
+// primary proxy ID itself, and duplicates, capped at maxOpenAIProxyFailoverHops.
+func (a *Account) GetProxyFailoverChain() []int64 {
+	if a == nil || a.ProxyID == nil || *a.ProxyID <= 0 || a.Extra == nil {
+		return nil
+	}
+	raw, ok := a.Extra[AccountExtraProxyFailoverChain]
+	if !ok || raw == nil {
+		return nil
+	}
+
+	primaryID := *a.ProxyID
+	seen := make(map[int64]struct{}, maxOpenAIProxyFailoverHops)
+	chain := make([]int64, 0, maxOpenAIProxyFailoverHops)
+	appendID := func(id int64) bool {
+		if id <= 0 || id == primaryID {
+			return false
+		}
+		if _, dup := seen[id]; dup {
+			return false
+		}
+		seen[id] = struct{}{}
+		chain = append(chain, id)
+		return len(chain) >= maxOpenAIProxyFailoverHops
+	}
+
+	switch typed := raw.(type) {
+	case []int64:
+		for _, v := range typed {
+			if appendID(v) {
+				break
+			}
+		}
+	case []int:
+		for _, v := range typed {
+			if appendID(int64(v)) {
+				break
+			}
+		}
+	case []float64:
+		for _, v := range typed {
+			if id, ok := parsePositiveProxyID(v); ok && appendID(id) {
+				break
+			}
+		}
+	case []any:
+		for _, elem := range typed {
+			if id, ok := parsePositiveProxyID(elem); ok && appendID(id) {
+				break
+			}
+		}
+	default:
+		return nil
+	}
+
+	if len(chain) == 0 {
+		return nil
+	}
+	return chain
+}
+
+// ValidateProxyFailoverChainExtra performs stateless validation of
+// extra.proxy_failover_chain for HTTP handler entry points.
+func ValidateProxyFailoverChainExtra(extra map[string]any) error {
+	if extra == nil {
+		return nil
+	}
+	raw, exists := extra[AccountExtraProxyFailoverChain]
+	if !exists || raw == nil {
+		return nil
+	}
+	_, err := parseProxyFailoverChainStrict(raw, nil)
+	return err
+}
+
+func normalizeProxyFailoverChainExtra(
+	platform string,
+	primaryProxyID *int64,
+	extra map[string]any,
+	isPartialMerge bool,
+) (map[string]any, error) {
+	if extra == nil {
+		return extra, nil
+	}
+	raw, exists := extra[AccountExtraProxyFailoverChain]
+	if !exists {
+		return extra, nil
+	}
+
+	normalized := maps.Clone(extra)
+	if platform != PlatformOpenAI {
+		if raw != nil {
+			if _, err := parseProxyFailoverChainStrict(raw, nil); err != nil {
+				return nil, err
+			}
+		}
+		delete(normalized, AccountExtraProxyFailoverChain)
+		return normalized, nil
+	}
+
+	chain, err := parseProxyFailoverChainStrict(raw, primaryProxyID)
+	if err != nil {
+		return nil, err
+	}
+
+	if primaryProxyID == nil || *primaryProxyID <= 0 || len(chain) == 0 {
+		if isPartialMerge {
+			normalized[AccountExtraProxyFailoverChain] = []int64{}
+		} else {
+			delete(normalized, AccountExtraProxyFailoverChain)
+		}
+		return normalized, nil
+	}
+
+	normalized[AccountExtraProxyFailoverChain] = chain
+	return normalized, nil
+}
+
 func (r *openAIProxyFailoverRouter) resolveBackupProxy(
 	ctx context.Context,
 	repo ProxyRepository,
 	primaryID int64,
 	preloadedPrimary *Proxy,
+	accountChain []int64,
 	triedProxyIDs map[int64]struct{},
 	now time.Time,
 ) (*Proxy, string, bool) {
 	if r == nil || r.settings.disabled || primaryID <= 0 {
+		return nil, "", false
+	}
+
+	if len(accountChain) > 0 {
+		visited := map[int64]struct{}{primaryID: {}}
+		checked := 0
+		for _, candidateID := range accountChain {
+			if candidateID <= 0 {
+				continue
+			}
+			if _, seen := visited[candidateID]; seen {
+				continue
+			}
+			visited[candidateID] = struct{}{}
+			checked++
+			if checked > maxOpenAIProxyFailoverHops {
+				break
+			}
+
+			candidate, ok := r.lookupProxy(ctx, repo, candidateID, now)
+			if !ok || candidate == nil {
+				continue
+			}
+
+			urlStr, validURL := usableFailoverProxyURL(candidate, now)
+			if validURL && !hasTriedProxyID(triedProxyIDs, candidate.ID) && !r.isProxyTripped(candidate.ID, now) {
+				return candidate, urlStr, true
+			}
+		}
+		// Account-level failover chain is explicit and strictly fail-closed:
+		// when exhausted, never fall through to direct "" or primary's BackupProxyID.
 		return nil, "", false
 	}
 
@@ -663,9 +944,11 @@ func (r *openAIProxyFailoverRouter) resolveRouteWithMode(
 		return base
 	}
 
+	accountChain := account.GetProxyFailoverChain()
+
 	// Primary was already tried in this request: strictly search untried healthy backups.
 	if hasTriedProxyID(triedProxyIDs, base.PrimaryProxyID) {
-		if backup, backupURL, ok := r.resolveBackupProxy(ctx, repo, base.PrimaryProxyID, base.EffectiveProxy, triedProxyIDs, now); ok {
+		if backup, backupURL, ok := r.resolveBackupProxy(ctx, repo, base.PrimaryProxyID, base.EffectiveProxy, accountChain, triedProxyIDs, now); ok {
 			return openAIProxyRoute{
 				PrimaryProxyID: base.PrimaryProxyID,
 				EffectiveProxy: backup,
@@ -692,7 +975,7 @@ func (r *openAIProxyFailoverRouter) resolveRouteWithMode(
 		base.ProbeProxyID = base.PrimaryProxyID
 		return base
 	default: // openAIProxyPrimaryOpen
-		if backup, backupURL, ok := r.resolveBackupProxy(ctx, repo, base.PrimaryProxyID, base.EffectiveProxy, triedProxyIDs, now); ok {
+		if backup, backupURL, ok := r.resolveBackupProxy(ctx, repo, base.PrimaryProxyID, base.EffectiveProxy, accountChain, triedProxyIDs, now); ok {
 			return openAIProxyRoute{
 				PrimaryProxyID: base.PrimaryProxyID,
 				EffectiveProxy: backup,
@@ -728,7 +1011,7 @@ func (r *openAIProxyFailoverRouter) hasHealthyBackupProxy(
 	if account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == primaryID) {
 		preloaded = account.Proxy
 	}
-	_, _, ok := r.resolveBackupProxy(ctx, repo, primaryID, preloaded, excludeProxyIDs, now)
+	_, _, ok := r.resolveBackupProxy(ctx, repo, primaryID, preloaded, account.GetProxyFailoverChain(), excludeProxyIDs, now)
 	return ok
 }
 

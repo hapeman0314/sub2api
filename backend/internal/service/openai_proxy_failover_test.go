@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1137,4 +1138,413 @@ func TestOpenAIProxyFailover_WSPassthroughDialFailoverPreservesFastPolicy(t *tes
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for websocket passthrough server to exit")
 	}
+}
+
+func TestAccountGetProxyFailoverChain(t *testing.T) {
+	var nilAcc *Account
+	require.Nil(t, nilAcc.GetProxyFailoverChain())
+
+	require.Nil(t, (&Account{
+		Platform: PlatformOpenAI,
+		Extra:    map[string]any{AccountExtraProxyFailoverChain: []int64{20, 30}},
+	}).GetProxyFailoverChain(), "direct account without primary proxy must ignore failover chain")
+
+	require.Nil(t, (&Account{
+		Platform: PlatformOpenAI,
+		ProxyID:  failoverInt64Ptr(0),
+		Extra:    map[string]any{AccountExtraProxyFailoverChain: []int64{20, 30}},
+	}).GetProxyFailoverChain())
+
+	require.Nil(t, (&Account{
+		Platform: PlatformOpenAI,
+		ProxyID:  failoverInt64Ptr(10),
+	}).GetProxyFailoverChain())
+
+	accInt64 := &Account{
+		Platform: PlatformOpenAI,
+		ProxyID:  failoverInt64Ptr(10),
+		Extra: map[string]any{
+			AccountExtraProxyFailoverChain: []int64{0, -5, 10, 20, 30, 20, 40, 50, 60},
+		},
+	}
+	require.Equal(t, []int64{20, 30, 40, 50}, accInt64.GetProxyFailoverChain(),
+		"must skip <=0, primary, duplicates, and cap at maxOpenAIProxyFailoverHops")
+
+	accInt := &Account{
+		Platform: PlatformOpenAI,
+		ProxyID:  failoverInt64Ptr(10),
+		Extra: map[string]any{
+			AccountExtraProxyFailoverChain: []int{10, 21, 22, 21},
+		},
+	}
+	require.Equal(t, []int64{21, 22}, accInt.GetProxyFailoverChain())
+
+	accFloat := &Account{
+		Platform: PlatformOpenAI,
+		ProxyID:  failoverInt64Ptr(10),
+		Extra: map[string]any{
+			AccountExtraProxyFailoverChain: []float64{10, 25, 25.5, -1, 26},
+		},
+	}
+	require.Equal(t, []int64{25, 26}, accFloat.GetProxyFailoverChain())
+
+	accAny := &Account{
+		Platform: PlatformOpenAI,
+		ProxyID:  failoverInt64Ptr(10),
+		Extra: map[string]any{
+			AccountExtraProxyFailoverChain: []any{
+				json.Number("31"),
+				float64(32),
+				int(10),
+				"bad",
+				true,
+				nil,
+				float64(33.5),
+				uint64(33),
+				json.Number("31"),
+				int32(34),
+				int64(35),
+			},
+		},
+	}
+	require.Equal(t, []int64{31, 32, 33, 34}, accAny.GetProxyFailoverChain())
+}
+
+func TestOpenAIProxyFailover_AccountChainResolution(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	expiredAt := now.Add(-time.Hour)
+
+	t.Run("overrides_primary_fallback_mode_none_and_proxy_backup", func(t *testing.T) {
+		pPrimaryNone := makeFailoverTestProxy(10, "primary-none.example.com", FallbackModeNone, nil)
+		pPrimaryProxy := makeFailoverTestProxy(11, "primary-proxy.example.com", FallbackModeProxy, failoverInt64Ptr(99))
+		pProxyBackup := makeFailoverTestProxy(99, "proxy-backup.example.com", FallbackModeNone, nil)
+		pAccountB1 := makeFailoverTestProxy(20, "acc-b1.example.com", FallbackModeNone, nil)
+		pAccountB2 := makeFailoverTestProxy(21, "acc-b2.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pPrimaryNone, pPrimaryProxy, pProxyBackup, pAccountB1, pAccountB2)
+
+		router := newOpenAIProxyFailoverRouter(openAIProxyFailoverSettings{})
+		router.recordFailure(pPrimaryNone.ID, openAIProxyFailureKindTransport, false, now)
+		router.recordFailure(pPrimaryProxy.ID, openAIProxyFailureKindTransport, false, now)
+
+		accNone := &Account{
+			ID:       1,
+			Platform: PlatformOpenAI,
+			ProxyID:  failoverInt64Ptr(pPrimaryNone.ID),
+			Proxy:    pPrimaryNone,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pAccountB1.ID, pAccountB2.ID},
+			},
+		}
+		routeNone := router.resolveRoute(context.Background(), repo, accNone, nil, now)
+		require.True(t, routeNone.IsFailover)
+		require.Equal(t, pAccountB1.ID, routeNone.EffectiveID)
+		require.Equal(t, pAccountB1.URL(), routeNone.ProxyURL)
+
+		accOverride := &Account{
+			ID:       2,
+			Platform: PlatformOpenAI,
+			ProxyID:  failoverInt64Ptr(pPrimaryProxy.ID),
+			Proxy:    pPrimaryProxy,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pAccountB2.ID},
+			},
+		}
+		routeOverride := router.resolveRoute(context.Background(), repo, accOverride, nil, now)
+		require.True(t, routeOverride.IsFailover)
+		require.Equal(t, pAccountB2.ID, routeOverride.EffectiveID)
+		require.Equal(t, pAccountB2.URL(), routeOverride.ProxyURL)
+	})
+
+	t.Run("multi_hop_skips_missing_inactive_expired_invalid_tried_and_tripped", func(t *testing.T) {
+		pPrimary := makeFailoverTestProxy(100, "p-main.example.com", FallbackModeNone, nil)
+		pInactive := makeFailoverTestProxy(101, "p-inactive.example.com", FallbackModeNone, nil)
+		pInactive.Status = StatusDisabled
+		pExpired := makeFailoverTestProxy(102, "p-expired.example.com", FallbackModeNone, nil)
+		pExpired.ExpiresAt = &expiredAt
+		pInvalid := makeFailoverTestProxy(103, "", FallbackModeNone, nil)
+		pTripped := makeFailoverTestProxy(104, "p-tripped.example.com", FallbackModeNone, nil)
+		pHealthy := makeFailoverTestProxy(105, "p-healthy.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pPrimary, pInactive, pExpired, pInvalid, pTripped, pHealthy)
+
+		router := newOpenAIProxyFailoverRouter(openAIProxyFailoverSettings{})
+		router.recordFailure(pPrimary.ID, openAIProxyFailureKindTransport, false, now)
+		router.recordFailure(pTripped.ID, openAIProxyFailureKindTransport, false, now)
+
+		// Missing + inactive + expired -> healthy (4 hops).
+		acc1 := &Account{
+			ID:       10,
+			Platform: PlatformOpenAI,
+			ProxyID:  failoverInt64Ptr(pPrimary.ID),
+			Proxy:    pPrimary,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{9999, pInactive.ID, pExpired.ID, pHealthy.ID},
+			},
+		}
+		r1 := router.resolveRoute(context.Background(), repo, acc1, nil, now)
+		require.True(t, r1.IsFailover)
+		require.Equal(t, pHealthy.ID, r1.EffectiveID)
+
+		// Invalid URL + tripped + already-tried -> healthy (4 hops).
+		pTried := makeFailoverTestProxy(106, "p-tried.example.com", FallbackModeNone, nil)
+		repo2 := newFailoverStubProxyRepo(pPrimary, pInvalid, pTripped, pTried, pHealthy)
+		acc2 := &Account{
+			ID:       11,
+			Platform: PlatformOpenAI,
+			ProxyID:  failoverInt64Ptr(pPrimary.ID),
+			Proxy:    pPrimary,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pInvalid.ID, pTripped.ID, pTried.ID, pHealthy.ID},
+			},
+		}
+		r2 := router.resolveRoute(context.Background(), repo2, acc2, map[int64]struct{}{pTried.ID: {}}, now)
+		require.True(t, r2.IsFailover)
+		require.Equal(t, pHealthy.ID, r2.EffectiveID)
+	})
+
+	t.Run("exhausted_account_chain_fails_closed_without_proxy_backup_leak", func(t *testing.T) {
+		pPrimary := makeFailoverTestProxy(200, "p-exhaust.example.com", FallbackModeProxy, failoverInt64Ptr(299))
+		pProxyBackup := makeFailoverTestProxy(299, "p-proxy-backup.example.com", FallbackModeNone, nil)
+		pAccB1 := makeFailoverTestProxy(201, "p-acc-b1.example.com", FallbackModeNone, nil)
+		pAccB2 := makeFailoverTestProxy(202, "p-acc-b2.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pPrimary, pProxyBackup, pAccB1, pAccB2)
+
+		router := newOpenAIProxyFailoverRouter(openAIProxyFailoverSettings{})
+		router.recordFailure(pPrimary.ID, openAIProxyFailureKindTransport, false, now)
+		router.recordFailure(pAccB1.ID, openAIProxyFailureKindTransport, false, now)
+		router.recordFailure(pAccB2.ID, openAIProxyFailureKindTransport, false, now)
+
+		acc := &Account{
+			ID:       20,
+			Platform: PlatformOpenAI,
+			ProxyID:  failoverInt64Ptr(pPrimary.ID),
+			Proxy:    pPrimary,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pAccB1.ID, pAccB2.ID},
+			},
+		}
+
+		// First attempt with all chain hops tripped stays fail-closed on primary (never direct "", never proxy backup 299).
+		rFirst := router.resolveRoute(context.Background(), repo, acc, nil, now)
+		require.False(t, rFirst.IsFailover)
+		require.Equal(t, pPrimary.ID, rFirst.EffectiveID)
+		require.Equal(t, pPrimary.URL(), rFirst.ProxyURL)
+		require.NotEmpty(t, rFirst.ProxyURL)
+
+		// Same-request retry after primary tried reports Exhausted and never falls through to 299 or direct "".
+		rRetry := router.resolveRoute(context.Background(), repo, acc, map[int64]struct{}{pPrimary.ID: {}}, now)
+		require.True(t, rRetry.Exhausted)
+		require.Equal(t, pPrimary.URL(), rRetry.ProxyURL)
+		require.NotEmpty(t, rRetry.ProxyURL)
+	})
+
+	t.Run("empty_or_unset_chain_preserves_proxy_level_fallback", func(t *testing.T) {
+		pPrimary := makeFailoverTestProxy(300, "p-compat-main.example.com", FallbackModeProxy, failoverInt64Ptr(301))
+		pProxyBackup := makeFailoverTestProxy(301, "p-compat-backup.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pPrimary, pProxyBackup)
+
+		router := newOpenAIProxyFailoverRouter(openAIProxyFailoverSettings{})
+		router.recordFailure(pPrimary.ID, openAIProxyFailureKindTransport, false, now)
+
+		for _, extra := range []map[string]any{
+			nil,
+			{},
+			{AccountExtraProxyFailoverChain: []int64{}},
+		} {
+			acc := &Account{
+				ID:       30,
+				Platform: PlatformOpenAI,
+				ProxyID:  failoverInt64Ptr(pPrimary.ID),
+				Proxy:    pPrimary,
+				Extra:    extra,
+			}
+			route := router.resolveRoute(context.Background(), repo, acc, nil, now)
+			require.True(t, route.IsFailover)
+			require.Equal(t, pProxyBackup.ID, route.EffectiveID)
+		}
+	})
+
+	t.Run("direct_account_with_chain_stays_direct_and_has_no_backup", func(t *testing.T) {
+		pBackup := makeFailoverTestProxy(401, "p-direct-b1.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pBackup)
+		router := newOpenAIProxyFailoverRouter(openAIProxyFailoverSettings{})
+
+		acc := &Account{
+			ID:       40,
+			Platform: PlatformOpenAI,
+			ProxyID:  nil,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pBackup.ID},
+			},
+		}
+		route := router.resolveRoute(context.Background(), repo, acc, nil, now)
+		require.False(t, route.IsFailover)
+		require.Empty(t, route.ProxyURL)
+		require.Zero(t, route.PrimaryProxyID)
+		require.False(t, router.hasHealthyBackupProxy(context.Background(), repo, acc, nil, now))
+	})
+
+	t.Run("shared_fault_domain_skips_proxy_tripped_by_other_account", func(t *testing.T) {
+		pA := makeFailoverTestProxy(501, "p-a.example.com", FallbackModeNone, nil)
+		pB := makeFailoverTestProxy(502, "p-b.example.com", FallbackModeNone, nil)
+		pShared := makeFailoverTestProxy(503, "p-shared.example.com", FallbackModeNone, nil)
+		pFallbackB := makeFailoverTestProxy(504, "p-fb-b.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pA, pB, pShared, pFallbackB)
+
+		router := newOpenAIProxyFailoverRouter(openAIProxyFailoverSettings{})
+		// Account A trips pShared; Account B's primary pB is also tripped.
+		router.recordFailure(pShared.ID, openAIProxyFailureKindTransport, false, now)
+		router.recordFailure(pB.ID, openAIProxyFailureKindTransport, false, now)
+
+		accB := &Account{
+			ID:       52,
+			Platform: PlatformOpenAI,
+			ProxyID:  failoverInt64Ptr(pB.ID),
+			Proxy:    pB,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pShared.ID, pFallbackB.ID},
+			},
+		}
+		routeB := router.resolveRoute(context.Background(), repo, accB, nil, now)
+		require.True(t, routeB.IsFailover)
+		require.Equal(t, pFallbackB.ID, routeB.EffectiveID)
+	})
+
+	t.Run("stream_failure_skips_quarantine_until_account_chain_exhausted", func(t *testing.T) {
+		pPrimary := makeFailoverTestProxy(601, "p-stream-main.example.com", FallbackModeNone, nil)
+		pB1 := makeFailoverTestProxy(602, "p-stream-b1.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pPrimary, pB1)
+
+		svc := &OpenAIGatewayService{
+			cfg: &config.Config{},
+			openaiProxyStreamCircuit: newOpenAIProxyStreamCircuit(openAIProxyStreamCircuitSettings{
+				failureThreshold: 1,
+				failureWindow:    time.Minute,
+				quarantineTTL:    10 * time.Minute,
+				maxEntries:       16,
+			}),
+		}
+		svc.SetProxyRepository(repo)
+
+		acc := &Account{
+			ID:       60,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			ProxyID:  failoverInt64Ptr(pPrimary.ID),
+			Proxy:    pPrimary,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pB1.ID},
+			},
+		}
+
+		firstRoute := svc.resolveOpenAIProxyRoute(context.Background(), acc, nil)
+		svc.recordOpenAIProxyStreamFailure(context.Background(), acc, firstRoute, io.ErrUnexpectedEOF, "req_acc_chain_1")
+		require.False(t, svc.isOpenAIProxyStreamQuarantined(context.Background(), acc),
+			"healthy account-chain backup must skip account quarantine")
+
+		backupRoute := svc.resolveOpenAIProxyRoute(context.Background(), acc, nil)
+		require.True(t, backupRoute.IsFailover)
+		require.Equal(t, pB1.ID, backupRoute.EffectiveID)
+
+		// Exhausting the last hop in the account chain triggers account stream quarantine.
+		svc.recordOpenAIProxyStreamFailure(context.Background(), acc, backupRoute, io.ErrUnexpectedEOF, "req_acc_chain_2")
+		require.True(t, svc.isOpenAIProxyStreamQuarantined(context.Background(), acc))
+	})
+
+	t.Run("read_only_account_view_follows_account_chain_without_claiming_probe", func(t *testing.T) {
+		pPrimary := makeFailoverTestProxy(701, "p-ro-main.example.com", FallbackModeNone, nil)
+		pB1 := makeFailoverTestProxy(702, "p-ro-b1.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pPrimary, pB1)
+
+		gw := &OpenAIGatewayService{cfg: &config.Config{}}
+		gw.SetProxyRepository(repo)
+
+		acc := &Account{
+			ID:       70,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			ProxyID:  failoverInt64Ptr(pPrimary.ID),
+			Proxy:    pPrimary,
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pB1.ID},
+			},
+		}
+
+		// Place primary into Half-Open state.
+		router := gw.getOpenAIProxyFailoverRouter()
+		router.recordFailure(pPrimary.ID, openAIProxyFailureKindTransport, false, time.Now().Add(-10*time.Minute))
+
+		view, proxyURL := gw.ResolveOpenAIProxyAccountView(context.Background(), acc)
+		require.Equal(t, pB1.ID, *view.ProxyID)
+		require.Equal(t, pB1.URL(), proxyURL)
+		require.Equal(t, []int64{pB1.ID}, view.Extra[AccountExtraProxyFailoverChain], "accountView must preserve account Extra")
+
+		// Real gateway route must still be able to claim the Half-Open probe lease.
+		probeRoute := gw.resolveOpenAIProxyRoute(context.Background(), acc, nil)
+		require.True(t, probeRoute.IsProbe)
+		require.Equal(t, pPrimary.ID, probeRoute.ProbeProxyID)
+		gw.releaseOpenAIProxyProbe(probeRoute)
+	})
+
+	t.Run("end_to_end_http_transport_retry_walks_account_chain", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+
+		pPrimary := makeFailoverTestProxy(801, "e2e-main.example.com", FallbackModeNone, nil)
+		pB1 := makeFailoverTestProxy(802, "e2e-b1.example.com", FallbackModeNone, nil)
+		pB2 := makeFailoverTestProxy(803, "e2e-b2.example.com", FallbackModeNone, nil)
+		repo := newFailoverStubProxyRepo(pPrimary, pB1, pB2)
+
+		okSSE := "event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_chain_ok","model":"gpt-5.4","status":"completed","usage":{"input_tokens":5,"output_tokens":3}}}` + "\n\n"
+
+		upstream := &failoverStubHTTPUpstream{
+			handler: func(attempt int, _ *http.Request, proxyURL string) (*http.Response, error) {
+				switch attempt {
+				case 0:
+					require.Equal(t, pPrimary.URL(), proxyURL)
+					return nil, fmt.Errorf("TLS handshake failed: %w", context.DeadlineExceeded)
+				case 1:
+					require.Equal(t, pB1.URL(), proxyURL)
+					return nil, errors.New("proxyconnect tcp: i/o timeout")
+				default:
+					require.Equal(t, pB2.URL(), proxyURL)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"req_b2_ok"}},
+						Body:       io.NopCloser(strings.NewReader(okSSE)),
+					}, nil
+				}
+			},
+		}
+
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		svc.SetProxyRepository(repo)
+
+		acc := &Account{
+			ID:          880,
+			Name:        "oauth-chain",
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Concurrency: 1,
+			Status:      StatusActive,
+			Schedulable: true,
+			ProxyID:     failoverInt64Ptr(pPrimary.ID),
+			Proxy:       pPrimary,
+			Credentials: map[string]any{"access_token": "tok", "chatgpt_account_id": "cg_chain"},
+			Extra: map[string]any{
+				AccountExtraProxyFailoverChain: []int64{pB1.ID, pB2.ID},
+			},
+		}
+
+		reqBody := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"test","input":[{"role":"user","content":"hi"}]}`)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		res, err := svc.Forward(context.Background(), c, acc, reqBody)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, "resp_chain_ok", res.ResponseID)
+		require.Equal(t, []string{pPrimary.URL(), pB1.URL(), pB2.URL()}, upstream.proxyURLs)
+	})
 }

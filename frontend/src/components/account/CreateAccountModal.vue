@@ -3380,6 +3380,12 @@
           <ProxyAdBanner />
         </div>
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+        <ProxyFailoverChainSelector
+          v-if="form.platform === 'openai' && form.proxy_id !== null"
+          v-model="openAIProxyFailoverChain"
+          :proxies="proxies"
+          :primary-proxy-id="form.proxy_id"
+        />
       </div>
 
       <UpstreamRequestIdHeaderField
@@ -4382,6 +4388,7 @@ import {
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
+import ProxyFailoverChainSelector from '@/components/account/ProxyFailoverChainSelector.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
@@ -5003,6 +5010,28 @@ const openaiPassthroughModelFilterEnabled = ref(false)
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
 const openAILongContextBillingTouched = ref(false)
+const MAX_PROXY_FAILOVER_HOPS = 4
+const openAIProxyFailoverChain = ref<number[]>([])
+
+const normalizeProxyFailoverChain = (raw: unknown, primaryProxyId: number | null): number[] => {
+  if (primaryProxyId === null || !Array.isArray(raw)) {
+    return []
+  }
+  const seen = new Set<number>()
+  const result: number[] = []
+  for (const item of raw) {
+    const id = typeof item === 'number' ? item : Number(item)
+    if (!Number.isInteger(id) || id <= 0 || id === primaryProxyId || seen.has(id)) {
+      continue
+    }
+    seen.add(id)
+    result.push(id)
+    if (result.length >= MAX_PROXY_FAILOVER_HOPS) {
+      break
+    }
+  }
+  return result
+}
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
@@ -5337,6 +5366,17 @@ const form = reactive({
   rate_multiplier: 1,
   group_ids: [] as number[],
   expires_at: null as number | null
+})
+
+watch(() => form.proxy_id, (newProxyId) => {
+  if (newProxyId === null) {
+    openAIProxyFailoverChain.value = []
+    return
+  }
+  const filtered = openAIProxyFailoverChain.value.filter((id) => id !== newProxyId)
+  if (filtered.length !== openAIProxyFailoverChain.value.length) {
+    openAIProxyFailoverChain.value = filtered
+  }
 })
 
 // Helper to check if current type needs OAuth flow
@@ -6002,6 +6042,7 @@ const resetForm = () => {
   openaiFlattenNamespacesEnabled.value = false
   openAILongContextBillingEnabled.value = false
   openAILongContextBillingTouched.value = false
+  openAIProxyFailoverChain.value = []
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
@@ -6106,6 +6147,12 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     delete extra.openai_responses_flatten_namespaces
   }
   extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
+  const cleanedProxyFailoverChain = normalizeProxyFailoverChain(openAIProxyFailoverChain.value, form.proxy_id)
+  if (form.proxy_id !== null && cleanedProxyFailoverChain.length > 0) {
+    extra.proxy_failover_chain = cleanedProxyFailoverChain
+  } else {
+    delete extra.proxy_failover_chain
+  }
 
   if (accountCategory.value === 'oauth-based' && codexCLIOnlyEnabled.value) {
     extra.codex_cli_only = true

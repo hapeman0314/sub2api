@@ -2052,6 +2052,21 @@ export default {
           chatCompatSynthesis: '/v1/chat/completions Codex 会话合成',
           chatCompatDesc: '自动为兼容层请求补齐 Codex 会话标识与上下文头'
         }
+      },
+      proxyFailoverChain: {
+        label: '备用代理故障转移链',
+        hint: '主代理故障时按顺序切换备用代理（最多 4 个）。配置后优先生效，覆盖主代理自身备用设置，且全部不可用时严格失败关闭、绝不回退直连。',
+        addPlaceholder: '添加备用代理...',
+        searchPlaceholder: '搜索备用代理...',
+        empty: '未配置账号级备用代理（默认沿用主代理自身备用设置）。',
+        maxReached: '最多可配置 {max} 个备用代理。',
+        moveUp: '上移',
+        moveDown: '下移',
+        remove: '移除',
+        unavailable: '不可用',
+        inactive: '未启用',
+        expired: '已过期',
+        noAvailableProxies: '暂无其他可选代理'
       }
     },
 

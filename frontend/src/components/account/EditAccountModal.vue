@@ -1952,6 +1952,12 @@
           <ProxyAdBanner />
         </div>
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+        <ProxyFailoverChainSelector
+          v-if="account?.platform === 'openai' && form.proxy_id !== null"
+          v-model="openAIProxyFailoverChain"
+          :proxies="proxies"
+          :primary-proxy-id="form.proxy_id"
+        />
       </div>
 
       <UpstreamRequestIdHeaderField
@@ -3559,6 +3565,7 @@ import {
 import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
+import ProxyFailoverChainSelector from '@/components/account/ProxyFailoverChainSelector.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
@@ -4323,6 +4330,28 @@ const openaiPassthroughModelFilterEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
+const MAX_PROXY_FAILOVER_HOPS = 4
+const openAIProxyFailoverChain = ref<number[]>([])
+
+const normalizeProxyFailoverChain = (raw: unknown, primaryProxyId: number | null): number[] => {
+  if (primaryProxyId === null || !Array.isArray(raw)) {
+    return []
+  }
+  const seen = new Set<number>()
+  const result: number[] = []
+  for (const item of raw) {
+    const id = typeof item === 'number' ? item : Number(item)
+    if (!Number.isInteger(id) || id <= 0 || id === primaryProxyId || seen.has(id)) {
+      continue
+    }
+    seen.add(id)
+    result.push(id)
+    if (result.length >= MAX_PROXY_FAILOVER_HOPS) {
+      break
+    }
+  }
+  return result
+}
 // OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
 // 存于 credentials.plan_type;'' 表示清空/自动识别
 const editPlanType = ref<string>('')
@@ -4701,6 +4730,17 @@ const form = reactive({
   expires_at: null as number | null
 })
 
+watch(() => form.proxy_id, (newProxyId) => {
+  if (newProxyId === null) {
+    openAIProxyFailoverChain.value = []
+    return
+  }
+  const filtered = openAIProxyFailoverChain.value.filter((id) => id !== newProxyId)
+  if (filtered.length !== openAIProxyFailoverChain.value.length) {
+    openAIProxyFailoverChain.value = filtered
+  }
+})
+
 const handleUpstreamBillingRateSyncChange = (enabled: boolean) => {
   upstreamBillingRateSyncEnabled.value = enabled
   if (enabled) {
@@ -4901,7 +4941,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
+  openAIProxyFailoverChain.value = []
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
+    openAIProxyFailoverChain.value = normalizeProxyFailoverChain(extra?.proxy_failover_chain, newAccount.proxy_id)
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
     openaiPassthroughModelFilterEnabled.value = extra?.openai_passthrough_model_filter === true
     openaiFlattenNamespacesEnabled.value =
@@ -6606,6 +6648,12 @@ const handleSubmit = async () => {
         delete newExtra.openai_long_context_billing_enabled
       } else {
         newExtra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
+      }
+      const cleanedProxyFailoverChain = normalizeProxyFailoverChain(openAIProxyFailoverChain.value, form.proxy_id)
+      if (!isSparkShadow.value && form.proxy_id !== null && cleanedProxyFailoverChain.length > 0) {
+        newExtra.proxy_failover_chain = cleanedProxyFailoverChain
+      } else {
+        delete newExtra.proxy_failover_chain
       }
       if (openAICompactMode.value === 'auto') {
         delete newExtra.openai_compact_mode

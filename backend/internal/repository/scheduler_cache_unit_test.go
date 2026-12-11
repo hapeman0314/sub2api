@@ -1324,3 +1324,39 @@ func TestBuildSchedulerMetadataAccount_KeepsRPMFieldsForRPMGate(t *testing.T) {
 			"投影裁掉 rpm_strategy 会让粘性豁免账号退回三区判定")
 	})
 }
+
+func TestBuildSchedulerMetadataAccount_KeepsProxyFailoverChain(t *testing.T) {
+	ctx := context.Background()
+	cache := newSchedulerCacheUnit(t)
+	primaryID := int64(10)
+	account := service.Account{
+		ID:       9101,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		ProxyID:  &primaryID,
+		Extra: map[string]any{
+			service.AccountExtraProxyFailoverChain: []int64{20, 30, 40},
+		},
+	}
+
+	// 1. Metadata projection (filterSchedulerExtra) + JSON roundtrip preserves chain key.
+	meta := buildSchedulerMetadataAccount(account)
+	payload, err := json.Marshal(meta)
+	require.NoError(t, err)
+	var restored service.Account
+	require.NoError(t, json.Unmarshal(payload, &restored))
+	require.Equal(t, []any{float64(20), float64(30), float64(40)}, restored.Extra[service.AccountExtraProxyFailoverChain])
+	restored.ProxyID = &primaryID
+	require.Equal(t, []int64{20, 30, 40}, restored.GetProxyFailoverChain())
+
+	// 2. Full Redis snapshot write + GetAccount roundtrip preserves chain.
+	bucket := service.SchedulerBucket{GroupID: 91, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{account}))
+
+	cached, err := cache.GetAccount(ctx, account.ID)
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+	require.Equal(t, []int64{20, 30, 40}, cached.GetProxyFailoverChain())
+}

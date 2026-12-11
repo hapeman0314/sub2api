@@ -2576,3 +2576,119 @@ describe('EditAccountModal ollama_cloud regressions', () => {
     expect(capturedSignal!.aborted).toBe(true)
   })
 })
+
+describe('EditAccountModal proxy failover chain', () => {
+  beforeEach(() => {
+    resetPlatformCatalog()
+    authIsSimpleMode.value = true
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+  })
+
+  it('hydrates, reorders, saves, and clears extra.proxy_failover_chain for OpenAI accounts', async () => {
+    const proxies = [
+      { id: 10, name: 'Primary', protocol: 'socks5', host: 'p1.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' },
+      { id: 20, name: 'Backup 1', protocol: 'socks5', host: 'b1.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' },
+      { id: 30, name: 'Backup 2', protocol: 'socks5', host: 'b2.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' }
+    ] as any[]
+    const ProxySelectorInteractiveStub = defineComponent({
+      name: 'ProxySelector',
+      props: { modelValue: { type: Number, default: null }, proxies: { type: Array, default: () => [] } },
+      emits: ['update:modelValue'],
+      template: '<button type="button" data-testid="clear-primary-proxy" @click="$emit(\'update:modelValue\', null)">clear</button>'
+    })
+
+    const account = {
+      ...buildAccount(),
+      proxy_id: 10,
+      extra: { proxy_failover_chain: [20, 30] }
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mount(EditAccountModal, {
+      props: { show: true, account, proxies, groups: [] },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: SelectStub,
+          Icon: true,
+          ProxySelector: ProxySelectorInteractiveStub,
+          GroupSelector: GroupSelectorStub,
+          ModelWhitelistSelector: ModelWhitelistSelectorStub
+        }
+      }
+    })
+
+    const items = wrapper.findAll('[data-testid="proxy-failover-chain-item"]')
+    expect(items).toHaveLength(2)
+    expect(items[0].text()).toContain('Backup 1')
+    expect(items[1].text()).toContain('Backup 2')
+
+    // Move second hop up -> [30, 20] and save.
+    await wrapper.findAll('[data-testid="proxy-failover-move-up"]')[1].trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.proxy_failover_chain).toEqual([30, 20])
+
+    // Remove both hops -> extra.proxy_failover_chain is deleted on save.
+    await wrapper.findAll('[data-testid="proxy-failover-remove"]')[0].trigger('click')
+    await wrapper.findAll('[data-testid="proxy-failover-remove"]')[0].trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).not.toHaveProperty('proxy_failover_chain')
+
+    wrapper.unmount()
+  })
+
+  it('clears proxy failover chain when primary proxy is cleared and hides it for spark shadows', async () => {
+    const proxies = [
+      { id: 10, name: 'Primary', protocol: 'socks5', host: 'p1.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' },
+      { id: 20, name: 'Backup 1', protocol: 'socks5', host: 'b1.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' }
+    ] as any[]
+    const ProxySelectorInteractiveStub = defineComponent({
+      name: 'ProxySelector',
+      props: { modelValue: { type: Number, default: null }, proxies: { type: Array, default: () => [] } },
+      emits: ['update:modelValue'],
+      template: '<button type="button" data-testid="clear-primary-proxy" @click="$emit(\'update:modelValue\', null)">clear</button>'
+    })
+
+    const account = {
+      ...buildAccount(),
+      proxy_id: 10,
+      extra: { proxy_failover_chain: [20] }
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mount(EditAccountModal, {
+      props: { show: true, account, proxies, groups: [] },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: SelectStub,
+          Icon: true,
+          ProxySelector: ProxySelectorInteractiveStub,
+          GroupSelector: GroupSelectorStub,
+          ModelWhitelistSelector: ModelWhitelistSelectorStub
+        }
+      }
+    })
+
+    expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="clear-primary-proxy"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(false)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('proxy_failover_chain')
+    wrapper.unmount()
+
+    // Spark shadow never renders proxy failover chain selector.
+    const shadow = { ...buildOpenAISparkShadowAccount(), proxy_id: 10, extra: { proxy_failover_chain: [20] } }
+    const shadowWrapper = mountModal(shadow)
+    expect(shadowWrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(false)
+    shadowWrapper.unmount()
+  })
+})
