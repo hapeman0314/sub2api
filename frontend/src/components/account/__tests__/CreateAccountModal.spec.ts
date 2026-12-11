@@ -1382,6 +1382,44 @@ describe('CreateAccountModal proxy failover chain', () => {
     vi.clearAllMocks()
   })
 
+  it('hides proxy failover chain selector for non-OpenAI even when a primary proxy is selected', async () => {
+    const proxies = [
+      { id: 10, name: 'Primary US', protocol: 'socks5', host: 'us.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' },
+      { id: 20, name: 'Backup JP', protocol: 'socks5', host: 'jp.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' }
+    ] as any[]
+    const ProxySelectorInteractiveStub = defineComponent({
+      name: 'ProxySelector',
+      props: { modelValue: { type: Number, default: null }, proxies: { type: Array, default: () => [] } },
+      emits: ['update:modelValue'],
+      template: '<button type="button" data-testid="select-primary-proxy-10" @click="$emit(\'update:modelValue\', 10)">select</button>'
+    })
+
+    const wrapper = mount(CreateAccountModal, {
+      props: { show: true, proxies, groups: [] },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          OAuthAuthorizationFlow: OAuthAuthorizationFlowStub,
+          ConfirmDialog: true,
+          Select: true,
+          Icon: true,
+          PlatformIcon: true,
+          ProxySelector: ProxySelectorInteractiveStub,
+          ProxyAdBanner: true,
+          GroupSelector: GroupSelectorStub,
+          ModelWhitelistSelector: ModelWhitelistSelectorStub,
+          QuotaLimitCard: true
+        }
+      }
+    })
+
+    // Default platform is Anthropic: selecting API Key type + primary proxy must NOT show failover chain selector.
+    await selectButtonByText(wrapper, 'admin.accounts.claudeConsole')
+    await wrapper.get('[data-testid="select-primary-proxy-10"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(false)
+  })
+
   it('shows proxy failover chain selector only for OpenAI with a primary proxy and serializes extra.proxy_failover_chain', async () => {
     const proxies = [
       { id: 10, name: 'Primary US', protocol: 'socks5', host: 'us.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' },
@@ -1421,15 +1459,8 @@ describe('CreateAccountModal proxy failover chain', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(false)
 
-    // Non-OpenAI (Anthropic) with primary proxy selected must NOT show failover chain selector.
-    await selectButtonByText(wrapper, 'admin.accounts.claudeConsole')
+    // Selecting primary proxy on OpenAI shows the failover chain selector.
     await wrapper.get('[data-testid="select-primary-proxy-10"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(false)
-
-    // Switch back to OpenAI API Key -> primary proxy already selected -> selector appears.
-    await selectButtonByText(wrapper, 'OpenAI')
-    await selectButtonByText(wrapper, 'API Key')
     await flushPromises()
     expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(true)
 
