@@ -1,0 +1,54 @@
+backend/cmd/server/VERSION
+  h_fd85d35ad73d3a 1
+backend/cmd/server/wire_gen.go
+  h_fd85d35ad73d3a 296
+backend/internal/pkg/dubias/dubias.go
+  h_fd85d35ad73d3a 35
+backend/internal/service/antigravity_gateway_service.go
+  h_fd85d35ad73d3a 492-640
+backend/internal/service/dubias_probe_service.go
+  h_fd85d35ad73d3a 12,20,48,110-120,150-177,427-444,449,451,453-454,481-484,499-500,502-505,508-510,512-515,518-569,571-575,577-580,583-606,608-631,633,635-637,639-671,673,676,679,684-691,697-700,709,711,715-716,718-740,742-789,791,793,795,799-997,999-1001,1003-1004,1006,1009-1019,1021,1023-1024,1026-1048,1050-1065,1068-1130,1132-1140,1142-1202,1205,1208-1213,1226-1227,1229,1233-1251,1253-1256,1258-1266,1268-1269,1271,1284-1319,1325-1335,1341,1346-1350,1373-1397,1403-1416,1425,1464,1476,1479-1486,1488-1518,1520-1529,1532,1534-1543,1548-1550,1552,1554-1555,1559-1563,1565-1596,1599-1613,1618,1677-1684,1719-1722,1763-1764,1768-1789,1808,1811,1849-1856
+backend/internal/service/dubias_probe_service_test.go
+  h_fd85d35ad73d3a 525,528,532-1260
+backend/internal/service/wire.go
+  h_fd85d35ad73d3a 1061,1082-1112
+frontend/src/api/admin/accounts.ts
+  h_fd85d35ad73d3a 1154-1324,1394-1395
+frontend/src/components/account/CodexWireSettingsSection.vue
+  h_fd85d35ad73d3a 1-308
+frontend/src/components/account/CreateAccountModal.vue
+  h_fd85d35ad73d3a 3742-3757,4348-4356,5025-5029,5531-5535,5568-5572,6014-6018,6130-6143,6310-6318
+frontend/src/components/account/EditAccountModal.vue
+  h_fd85d35ad73d3a 2715-2733,3521-3534,4324-4331,4855-4862,4915-4928,5884-5893,6624-6639
+frontend/src/components/account/__tests__/CodexWireSettingsSection.spec.ts
+  h_fd85d35ad73d3a 1-102
+frontend/src/components/admin/account/AccountActionMenu.vue
+  h_fd85d35ad73d3a 18-21,76,79,114
+frontend/src/components/admin/account/AccountDubiasProbeModal.vue
+  h_fd85d35ad73d3a 1-1032
+frontend/src/components/admin/account/__tests__/AccountDubiasProbeModal.spec.ts
+  h_fd85d35ad73d3a 1-352
+frontend/src/i18n/locales/en/admin/accounts.ts
+  h_fd85d35ad73d3a 758-786,1928-2004
+frontend/src/i18n/locales/zh/admin/accounts.ts
+  h_fd85d35ad73d3a 878-906,1898-1973
+frontend/src/utils/__tests__/codexAccountExtra.spec.ts
+  h_fd85d35ad73d3a 1-172
+frontend/src/utils/codexAccountExtra.ts
+  h_fd85d35ad73d3a 1-317
+frontend/src/utils/dubiasProbe.ts
+  h_fd85d35ad73d3a 1-181
+frontend/src/views/admin/AccountsView.vue
+  h_fd85d35ad73d3a 455-463,483,486,542,565,634,674,1470,2434,2443-2448
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "80ba877c5c5ce756a63d414a10a2f405d547f7f0",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
