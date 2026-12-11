@@ -1,0 +1,66 @@
+backend/cmd/server/wire_gen.go
+  h_fd85d35ad73d3a 298-299,304
+backend/internal/handler/admin/codex_wire_diag_handler.go
+  h_fd85d35ad73d3a 1-93
+backend/internal/handler/admin/codex_wire_diag_handler_test.go
+  h_fd85d35ad73d3a 1-218
+backend/internal/handler/handler.go
+  h_fd85d35ad73d3a 47
+backend/internal/handler/wire.go
+  h_fd85d35ad73d3a 51,99,304
+backend/internal/pkg/tlsfingerprint/dialer.go
+  h_fd85d35ad73d3a 212-240
+backend/internal/server/routes/admin.go
+  h_fd85d35ad73d3a 404-407
+backend/internal/service/admin_account.go
+  h_fd85d35ad73d3a 739-741,767-771
+backend/internal/service/codex_wire_diag_service.go
+  h_fd85d35ad73d3a 1-446
+backend/internal/service/codex_wire_diag_service_test.go
+  h_fd85d35ad73d3a 1-795
+backend/internal/service/openai_codex_wire_timezone.go
+  h_fd85d35ad73d3a 42-54,110-113
+backend/internal/service/openai_codex_wire_timezone_resolver.go
+  h_fd85d35ad73d3a 10,58-67,175-252,335,354
+backend/internal/service/openai_codex_wire_user_location.go
+  h_fd85d35ad73d3a 34-37
+backend/internal/service/tls_fingerprint_profile_service.go
+  h_fd85d35ad73d3a 151-152,174-182,219-225,227,230-238,243,251-252,256-258,262
+backend/internal/service/wire.go
+  h_fd85d35ad73d3a 1062
+frontend/src/api/admin/accounts.ts
+  h_fd85d35ad73d3a 8,1326-1426,1497-1499
+frontend/src/components/account/CodexWireSettingsSection.vue
+  h_fd85d35ad73d3a 106,108,110-146,203-221,250-251,257-258,268-269,273
+frontend/src/components/account/EditAccountModal.vue
+  h_fd85d35ad73d3a 2730-2731,2733-2734,3492-3500,3535-3536,3541,3547,4194,4348-4364,4896-4897,5848-5849,5853-5905,6727-6728
+frontend/src/components/account/__tests__/CodexWireSettingsSection.spec.ts
+  h_fd85d35ad73d3a 102-155
+frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+  h_fd85d35ad73d3a 10,14,39-40,2483-2577
+frontend/src/components/admin/account/AccountActionMenu.vue
+  h_fd85d35ad73d3a 22-25,83,119-123
+frontend/src/components/admin/account/AccountCodexWirePreviewModal.vue
+  h_fd85d35ad73d3a 1-832
+frontend/src/components/admin/account/__tests__/AccountCodexWirePreviewModal.spec.ts
+  h_fd85d35ad73d3a 1-448
+frontend/src/i18n/locales/en/admin/accounts.ts
+  h_fd85d35ad73d3a 781-788,2012-2084
+frontend/src/i18n/locales/zh/admin/accounts.ts
+  h_fd85d35ad73d3a 901-908,1982-2054
+frontend/src/utils/codexAccountExtra.ts
+  h_fd85d35ad73d3a 85,87,104-107,249-258,260-265,281-316
+frontend/src/views/admin/AccountsView.vue
+  h_fd85d35ad73d3a 484,487,544,637,678,1475,2440,2455-2460
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "487f82d1874c8228bf3a5d5db98d3b1a8f1bf1e9",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
