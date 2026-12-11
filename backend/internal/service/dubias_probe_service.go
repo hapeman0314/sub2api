@@ -584,7 +584,7 @@ func (s *DubiasProbeService) resolveAnthropicProbeTarget(
 		return nil
 
 	case credentialAccount.Type == AccountTypeServiceAccount:
-		upstream := requested
+		var upstream string
 		if mappedModel, matched := account.ResolveMappedModel(requested); matched {
 			upstream = mappedModel
 		} else {
