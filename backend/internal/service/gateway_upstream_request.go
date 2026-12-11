@@ -87,7 +87,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		if err != nil {
 			return nil, nil, err
 		}
-		targetURL = s.buildCustomRelayURL(validatedURL, "/v1/messages", account)
+		targetURL, err = s.buildCustomRelayURL(validatedURL, "/v1/messages", account)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	clientHeaders := http.Header{}
@@ -1026,16 +1029,20 @@ func truncateForLog(b []byte, maxBytes int) string {
 }
 
 // buildCustomRelayURL 构建自定义中继转发 URL
-// 在 path 后附加 beta=true 和可选的 proxy 查询参数
-func (s *GatewayService) buildCustomRelayURL(baseURL, path string, account *Account) string {
+// 在 path 后附加 beta=true 和可选的 proxy 查询参数；若账号绑定了代理但代理不可用，
+// 直接 fail-closed 返回错误，避免向外部中继发起直连请求或泄露哨兵地址。
+func (s *GatewayService) buildCustomRelayURL(baseURL, path string, account *Account) (string, error) {
 	u := strings.TrimRight(baseURL, "/") + path + "?beta=true"
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL := account.Proxy.URL()
+	if account != nil && account.ProxyID != nil {
+		proxyURL := AccountProxyURLFailClosed(account)
+		if proxyURL == FailClosedProxyURL {
+			return "", fmt.Errorf("account %d bound proxy unavailable; refusing custom relay request", account.ID)
+		}
 		if proxyURL != "" {
 			u += "&proxy=" + url.QueryEscape(proxyURL)
 		}
 	}
-	return u
+	return u, nil
 }
 
 func (s *GatewayService) validateUpstreamBaseURL(raw string) (string, error) {

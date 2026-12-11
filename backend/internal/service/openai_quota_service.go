@@ -546,11 +546,11 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 	if account.ProxyID != nil {
 		var rawProxyURL string
 		switch {
-		case account.Proxy != nil:
+		case account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == *account.ProxyID):
 			rawProxyURL = account.Proxy.URL()
 		case s.proxyRepo != nil:
 			proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-			if perr != nil || proxy == nil {
+			if perr != nil || proxy == nil || (proxy.ID != 0 && proxy.ID != *account.ProxyID) {
 				slog.Warn("openai_quota_proxy_lookup_failed", "account_id", account.ID, "proxy_id", *account.ProxyID, "error", perr)
 				return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "account proxy is unavailable")
 			}
@@ -646,7 +646,7 @@ func (s *OpenAIQuotaService) buildCodexQuotaHeaders(ctx context.Context, account
 			return nil, "", fmt.Errorf("agent identity shadow credentials are unavailable")
 		}
 	}
-	headers["user-agent"] = resolveCodexOutboundIdentity(account.GetOpenAIUserAgent()).userAgent
+	headers["user-agent"], _, _ = CodexClientIdentityForAccount(account, account)
 	if !account.IsOpenAIAgentIdentity() {
 		return headers, "", nil
 	}

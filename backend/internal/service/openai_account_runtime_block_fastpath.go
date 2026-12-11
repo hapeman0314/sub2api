@@ -145,6 +145,16 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		return false
 	}
 
+	// chatgpt.com/backend-api/codex/images/* 只消耗账号的生图额度。它的 429
+	// （「The usage limit has been reached」）不带图片模型名，响应头描述的是生图窗口；
+	// 走下面的通用路径会把整个账号限流，连仍然可用的文字模型也停掉。这里只记在生图范围上。
+	if statusCode == http.StatusTooManyRequests && account != nil && account.Platform == PlatformOpenAI && isOpenAIImagesCodexDirectRequest(ctx) {
+		if s != nil && s.rateLimitService != nil {
+			_ = s.rateLimitService.HandleOpenAIImageQuota429(stateCtx, account, statusCode, headers, responseBody)
+		}
+		return false
+	}
+
 	// Self-built images requests always carry a matching image_generation tool, so a
 	// "tool choice not found in 'tools'" 400 means upstream revoked this account's
 	// image capability. Gated on the self-built marker: passthrough clients control
@@ -179,6 +189,11 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		s.rateLimitService.HandleOpenAICodexSparkRateLimit(stateCtx, account, canonicalModel[0], statusCode, headers, responseBody) {
 		return false
 	}
+	// Codex 文字额度（5h/7d）用完的 429 只停文字请求；codex/images 用的是另一份额度，照常可用。
+	if statusCode == http.StatusTooManyRequests && s.rateLimitService != nil &&
+		s.rateLimitService.HandleOpenAICodexTextQuota429(stateCtx, account, headers, responseBody) {
+		return false
+	}
 	if statusCode == http.StatusTooManyRequests {
 		s.markOpenAIOAuth429RateLimited(stateCtx, account, headers, responseBody)
 	}
@@ -197,7 +212,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	// cooldown here would block the next approved retry before that budget is used.
 	poolModeRetryable := account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
 	if !shouldDisable && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
-		shouldCooldownOpenAITransientUpstreamError(statusCode, responseBody) && !poolModeRetryable {
+		shouldCooldownOpenAITransientUpstreamError(statusCode, responseBody) && !poolModeRetryable && !isSingleAccountRetry(stateCtx) {
 		model := ""
 		if len(canonicalModel) > 0 {
 			model = canonicalModel[0]
@@ -239,6 +254,15 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	s.recordOpenAIOAuth429()
 	disposition, resetAt := classifyOpenAIOAuth429(headers, responseBody)
 	if disposition == openAIOAuth429Transient && s.openAIOAuth429RetryWindowActive(account) {
+		return
+	}
+	if disposition == openAIOAuth429Transient && resetAt == nil && isSingleAccountRetry(ctx) {
+		// Keep the expired openaiOAuth429RetryStartedAt timestamp in place so
+		// ShouldRetryOpenAIOAuth429 / shouldRetryOpenAIOAuth429OnSameAccountWithResponse
+		// do not immediately LoadOrStore a fresh 2m window and create an infinite retry
+		// loop. The account remains unblocked for subsequent requests, and the next
+		// successful request clears openaiOAuth429RetryStartedAt.
+		slog.Info("openai_bare_429_single_account_skip_cooldown", "account_id", account.ID, "platform", account.Platform)
 		return
 	}
 

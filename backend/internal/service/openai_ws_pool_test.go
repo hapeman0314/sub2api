@@ -2642,3 +2642,120 @@ func TestOpenAIWSConnPool_SnapshotTransportMetrics(t *testing.T) {
 	require.Equal(t, int64(2), snapshot.ProxyClientCacheMisses)
 	require.InDelta(t, 1.0/3.0, snapshot.TransportReuseRatio, 0.0001)
 }
+
+type openAIWSProxyRecordingDialer struct {
+	mu            sync.Mutex
+	dialedProxies []string
+}
+
+func (d *openAIWSProxyRecordingDialer) Dial(
+	_ context.Context,
+	_ string,
+	_ http.Header,
+	proxyURL string,
+) (openAIWSClientConn, int, http.Header, error) {
+	d.mu.Lock()
+	d.dialedProxies = append(d.dialedProxies, proxyURL)
+	d.mu.Unlock()
+	return &openAIWSFakeConn{}, http.StatusSwitchingProtocols, http.Header{}, nil
+}
+
+func TestOpenAIWSConnPool_ProxyChangePreventsIdleReuse(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 4
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 4
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 2
+
+	pool := newOpenAIWSConnPool(cfg)
+	dialer := &openAIWSProxyRecordingDialer{}
+	pool.setClientDialerForTest(dialer)
+
+	directAcc := &Account{ID: 501, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	// 1. Warm an idle direct connection and confirm direct reuse works.
+	lease1, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  directAcc,
+		WSURL:    "wss://example.com/v1/responses",
+		ProxyURL: AccountProxyURLFailClosed(directAcc),
+	})
+	require.NoError(t, err)
+	directConnID := lease1.ConnID()
+	require.False(t, lease1.reused)
+	lease1.Release()
+
+	lease1Reuse, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  directAcc,
+		WSURL:    "wss://example.com/v1/responses",
+		ProxyURL: AccountProxyURLFailClosed(directAcc),
+	})
+	require.NoError(t, err)
+	require.True(t, lease1Reuse.reused)
+	require.Equal(t, directConnID, lease1Reuse.ConnID())
+	lease1Reuse.Release()
+
+	// 2. Binding a proxy must prevent reusing the warm idle direct connection.
+	proxyID1 := int64(11)
+	proxiedAcc1 := &Account{
+		ID:       501,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		ProxyID:  &proxyID1,
+		Proxy:    &Proxy{ID: proxyID1, Protocol: "socks5h", Host: "proxy-a.internal", Port: 1080},
+	}
+	lease2, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  proxiedAcc1,
+		WSURL:    "wss://example.com/v1/responses",
+		ProxyURL: AccountProxyURLFailClosed(proxiedAcc1),
+	})
+	require.NoError(t, err)
+	require.False(t, lease2.reused)
+	require.NotEqual(t, directConnID, lease2.ConnID())
+	proxyAConnID := lease2.ConnID()
+	lease2.Release()
+
+	// 3. Switching to a different proxy must dial a fresh connection instead of reusing proxy A or direct.
+	proxyID2 := int64(12)
+	proxiedAcc2 := &Account{
+		ID:       501,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		ProxyID:  &proxyID2,
+		Proxy:    &Proxy{ID: proxyID2, Protocol: "socks5h", Host: "proxy-b.internal", Port: 1080},
+	}
+	lease3, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  proxiedAcc2,
+		WSURL:    "wss://example.com/v1/responses",
+		ProxyURL: AccountProxyURLFailClosed(proxiedAcc2),
+	})
+	require.NoError(t, err)
+	require.False(t, lease3.reused)
+	require.NotEqual(t, directConnID, lease3.ConnID())
+	require.NotEqual(t, proxyAConnID, lease3.ConnID())
+	lease3.Release()
+
+	// 4. Bound proxy failing to load must NOT reuse any idle connection and must dial FailClosedProxyURL.
+	unloadedProxyAcc := &Account{
+		ID:       501,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		ProxyID:  &proxyID2,
+	}
+	lease4, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  unloadedProxyAcc,
+		WSURL:    "wss://example.com/v1/responses",
+		ProxyURL: AccountProxyURLFailClosed(unloadedProxyAcc),
+	})
+	require.NoError(t, err)
+	require.False(t, lease4.reused)
+	lease4.Release()
+
+	dialer.mu.Lock()
+	gotProxies := append([]string(nil), dialer.dialedProxies...)
+	dialer.mu.Unlock()
+	require.Equal(t, []string{
+		"",
+		"socks5h://proxy-a.internal:1080",
+		"socks5h://proxy-b.internal:1080",
+		FailClosedProxyURL,
+	}, gotProxies)
+}

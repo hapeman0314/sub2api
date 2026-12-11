@@ -1397,6 +1397,10 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 }
 
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *Account, reason string) {
+	if isSingleAccountRetry(ctx) {
+		slog.Info("rate_limit_429_fallback_skipped_single_account", "account_id", account.ID, "platform", account.Platform, "reason", reason)
+		return
+	}
 	cooldown, enabled := s.get429FallbackCooldown(ctx, account)
 	if !enabled {
 		slog.Info("rate_limit_429_fallback_ignored", "account_id", account.ID, "platform", account.Platform, "reason", reason)

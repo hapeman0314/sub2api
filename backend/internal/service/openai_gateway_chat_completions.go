@@ -210,6 +210,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
+	inboundPromptCacheKey := promptCacheKey
+	inboundCompatPromptCacheTenantIsolated := compatPromptCacheTenantIsolated
 	compatPromptCacheInjected := false
 	if promptCacheKey == "" && !isResponsesShape && (account.UsesOpenAICodexProtocol() || account.IsOpenAIApiKey()) && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
 		promptCacheKey = deriveCompatPromptCacheKey(&chatReq, upstreamModel)
@@ -301,6 +303,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
+	var (
+		synthesizedChatIdentity *compatChatCodexIdentity
+		preservedCodexIdentity  bool
+	)
+	upstreamPromptCacheKey := promptCacheKey
 	if account.UsesOpenAICodexProtocol() {
 		// Project <environment_context> timezone/date (for Responses-shape
 		// payloads) and align web_search user_location before
@@ -332,10 +339,26 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		if codexResult.PromptCacheKey != "" {
 			promptCacheKey = codexResult.PromptCacheKey
+			upstreamPromptCacheKey = codexResult.PromptCacheKey
 		} else if promptCacheKey != "" {
 			reqBody["prompt_cache_key"] = promptCacheKey
 		}
-		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
+		if hasGenuineCodexSessionIdentity(inboundRequestHeaders(c), reqBody) {
+			preservedCodexIdentity = true
+			applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
+		} else {
+			var chatReqForIdentity *apicompat.ChatCompletionsRequest
+			if !isResponsesShape {
+				chatReqForIdentity = &chatReq
+			}
+			if synth := synthesizeCompatChatCodexIdentity(c, account, promptCacheKey, compatPromptCacheInjected, chatReqForIdentity, reqBody); synth != nil {
+				synthesizedChatIdentity = synth
+				applyCompatChatCodexBodyIdentity(reqBody, synth)
+				upstreamPromptCacheKey = synth.SessionID
+			} else {
+				applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
+			}
+		}
 		responsesBody, err = json.Marshal(reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("remarshal after codex transform: %w", err)
@@ -397,26 +420,30 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
 	}
 	defer cancelUpstream()
-	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
+	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, upstreamPromptCacheKey, false)
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 
-	if promptCacheKey != "" {
-		apiKeyID := getAPIKeyIDFromContext(c)
-		sessionKey := promptCacheKey
-		if !compatPromptCacheTenantIsolated {
-			sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
+	if synthesizedChatIdentity != nil {
+		applyCompatChatCodexOutboundHeaders(upstreamReq.Header, synthesizedChatIdentity)
+	} else {
+		if preservedCodexIdentity {
+			preserveGenuineCodexSessionHeaders(upstreamReq.Header, inboundRequestHeaders(c), codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c))
 		}
-		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+		if upstreamPromptCacheKey != "" {
+			apiKeyID := getAPIKeyIDFromContext(c)
+			sessionKey := upstreamPromptCacheKey
+			if !compatPromptCacheTenantIsolated {
+				sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), upstreamPromptCacheKey)
+			}
+			upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+		}
 	}
 
 	// 7. Send request
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := AccountProxyURLFailClosed(account)
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -434,7 +461,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
-			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
+			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, inboundPromptCacheKey, defaultMappedModel, inboundCompatPromptCacheTenantIsolated)
 		}
 		if account.Type == AccountTypeAPIKey &&
 			!account.routesByModel() &&

@@ -79,10 +79,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		return fmt.Errorf("responses input_tokens: build upstream request: %w", err)
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := AccountProxyURLFailClosed(account)
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
@@ -323,10 +320,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		return fmt.Errorf("build input_tokens request: %w", err)
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := AccountProxyURLFailClosed(account)
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
@@ -473,10 +467,23 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 			if lower != "user-agent" && lower != "accept-language" {
 				continue
 			}
+			// Never forward raw third-party client User-Agent (e.g. curl/...,
+			// claude-cli/...) on OpenAI OAuth / Codex protocol accounts; keep
+			// accept-language untouched.
+			if lower == "user-agent" && account.UsesOpenAICodexProtocol() {
+				continue
+			}
 			for _, v := range values {
 				req.Header.Add(key, v)
 			}
 		}
+	}
+
+	if account.UsesOpenAICodexProtocol() {
+		identity := s.resolveCodexClientIdentity(c, account)
+		req.Header.Set("user-agent", identity.userAgent)
+		req.Header.Set("version", identity.version)
+		s.enforceCodexClientIdentity(c, req.Header, account)
 	}
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）

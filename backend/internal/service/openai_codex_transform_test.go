@@ -1827,6 +1827,176 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		require.Equal(t, "developer", developer["role"])
 		require.Len(t, developer["content"], 2)
 	})
+
+	t.Run("omit keeps mid-conversation system text in place as user reminder", func(t *testing.T) {
+		reqBody := map[string]any{
+			"input": []any{
+				map[string]any{"role": "system", "content": "Leading."},
+				map[string]any{"role": "user", "content": "hi"},
+				map[string]any{"role": "assistant", "content": "hello"},
+				map[string]any{"role": "system", "content": "Mid."},
+				map[string]any{"role": "user", "content": "next"},
+			},
+		}
+
+		result := extractSystemMessagesFromInput(reqBody, true)
+
+		require.True(t, result)
+		require.Equal(t, "Leading.", reqBody["instructions"])
+		input, ok := reqBody["input"].([]any)
+		require.True(t, ok)
+		require.Len(t, input, 4)
+		mid, ok := input[2].(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, "user", mid["role"])
+		require.Equal(t, "<system-reminder>\nMid.\n</system-reminder>", mid["content"])
+	})
+
+	t.Run("omit treats function_call as model output", func(t *testing.T) {
+		reqBody := map[string]any{
+			"input": []any{
+				map[string]any{"role": "user", "content": "hi"},
+				map[string]any{"type": "function_call", "name": "f", "call_id": "c1", "arguments": "{}"},
+				map[string]any{"type": "function_call_output", "call_id": "c1", "output": "ok"},
+				map[string]any{"role": "system", "content": "Mid."},
+			},
+		}
+
+		result := extractSystemMessagesFromInput(reqBody, true)
+
+		require.True(t, result)
+		_, hasInstructions := reqBody["instructions"]
+		require.False(t, hasInstructions)
+		input, ok := reqBody["input"].([]any)
+		require.True(t, ok)
+		require.Len(t, input, 4)
+		mid, ok := input[3].(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, "user", mid["role"])
+	})
+
+	t.Run("omit keeps instructions stable and input prefix across turns", func(t *testing.T) {
+		turn1 := []any{
+			map[string]any{"role": "system", "content": "Leading."},
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": "hello"},
+			map[string]any{"role": "system", "content": "Mid."},
+			map[string]any{"role": "user", "content": "next"},
+		}
+		turn2 := []any{
+			map[string]any{"role": "system", "content": "Leading."},
+			map[string]any{"role": "user", "content": "hi"},
+			map[string]any{"role": "assistant", "content": "hello"},
+			map[string]any{"role": "system", "content": "Mid."},
+			map[string]any{"role": "user", "content": "next"},
+			map[string]any{"role": "assistant", "content": "sure"},
+			map[string]any{"role": "system", "content": "Later."},
+			map[string]any{"role": "user", "content": "again"},
+		}
+		body1 := map[string]any{"input": turn1}
+		body2 := map[string]any{"input": turn2}
+
+		extractSystemMessagesFromInput(body1, true)
+		extractSystemMessagesFromInput(body2, true)
+
+		require.Equal(t, body1["instructions"], body2["instructions"])
+		in1, ok := body1["input"].([]any)
+		require.True(t, ok)
+		in2, ok := body2["input"].([]any)
+		require.True(t, ok)
+		require.Greater(t, len(in2), len(in1))
+		require.Equal(t, in1, in2[:len(in1)])
+	})
+
+	t.Run("without omit mid-conversation system is unchanged", func(t *testing.T) {
+		reqBody := map[string]any{
+			"input": []any{
+				map[string]any{"role": "user", "content": "hi"},
+				map[string]any{"role": "assistant", "content": "hello"},
+				map[string]any{"role": "system", "content": "Mid."},
+			},
+		}
+
+		result := extractSystemMessagesFromInput(reqBody, false)
+
+		require.True(t, result)
+		require.Equal(t, "Mid.", reqBody["instructions"])
+		input, ok := reqBody["input"].([]any)
+		require.True(t, ok)
+		require.Len(t, input, 3)
+		mid, ok := input[2].(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, "developer", mid["role"])
+	})
+}
+
+func TestCodexInputHasOfficialBasePrompt(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "string content", body: `{"input":[{"role":"developer","content":"You are Codex, a coding agent."}]}`, want: true},
+		{name: "array content with leading whitespace", body: `{"input":[{"role":"developer","content":[{"type":"input_text","text":" \n\tYou are Codex, a coding agent."}]}]}`, want: true},
+		{name: "after leading additional_tools", body: `{"input":[{"type":"additional_tools","id":"at_1","tools":[]},{"role":"developer","content":"You are Codex, a coding agent."}]}`, want: true},
+		{name: "developer after user message is ignored", body: `{"input":[{"role":"user","content":"Hi"},{"role":"developer","content":"You are Codex, a coding agent."}]}`},
+		{name: "prefix after other text", body: `{"input":[{"role":"developer","content":"Quoted example: You are Codex"}]}`},
+		{name: "prefix only in second part", body: `{"input":[{"role":"developer","content":[{"type":"input_text","text":"Other guidance"},{"type":"input_text","text":"You are Codex"}]}]}`},
+		{name: "user role", body: `{"input":[{"role":"user","content":"You are Codex"}]}`},
+		{name: "system role", body: `{"input":[{"role":"system","content":"You are Codex"}]}`},
+		{name: "after another developer message", body: `{"input":[{"role":"developer","content":"Project rules."},{"role":"developer","content":"You are Codex."}]}`, want: true},
+		{name: "gpt-5.1 official base prompt", body: `{"input":[{"role":"developer","content":"You are GPT-5.1 running in the Codex CLI, a terminal-based coding assistant."}]}`, want: true},
+		{name: "gpt-5.2 official base prompt", body: `{"input":[{"role":"developer","content":[{"type":"input_text","text":"You are GPT-5.2 running in the Codex CLI, a terminal-based coding assistant."}]}]}`, want: true},
+		{name: "missing input", body: `{}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, codexInputHasOfficialBasePrompt([]byte(tt.body)))
+		})
+	}
+}
+
+func TestApplyCodexOAuthTransform_AvoidsDuplicatingOfficialDeveloperBasePrompt(t *testing.T) {
+	reqBody := map[string]any{
+		"model": "gpt-5.5",
+		"input": []any{
+			map[string]any{
+				"type": "message",
+				"role": "developer",
+				"content": []any{
+					map[string]any{"type": "input_text", "text": "You are Codex, a coding agent based on GPT-5."},
+				},
+			},
+			map[string]any{"type": "message", "role": "user", "content": "hi"},
+		},
+	}
+
+	applyCodexOAuthTransform(reqBody, true, false)
+	_, hasInstructions := reqBody["instructions"]
+	require.False(t, hasInstructions, "must not duplicate official base prompt into top-level instructions when leading developer input already provides it")
+
+	// Explicit blank instructions alongside leading developer base prompt should be dropped, not synthesized.
+	reqBodyBlank := map[string]any{
+		"model":        "gpt-5.5",
+		"instructions": "   ",
+		"input": []any{
+			map[string]any{"type": "message", "role": "developer", "content": "You are Codex, a coding agent."},
+		},
+	}
+	applyCodexOAuthTransform(reqBodyBlank, true, false)
+	_, hasBlank := reqBodyBlank["instructions"]
+	require.False(t, hasBlank)
+}
+
+func TestStripOpenAIImageGenerationToolsFromRawPayload_PreservesUnescapedHTML(t *testing.T) {
+	raw := []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"},{"type":"function","name":"f"}],"input":[{"role":"user","content":"Keep <tag> & > intact"}]}`)
+	rebuilt, changed, err := stripOpenAIImageGenerationToolsFromRawPayload(raw)
+	require.NoError(t, err)
+	require.True(t, changed)
+	out := string(rebuilt)
+	require.Contains(t, out, "Keep <tag> & > intact")
+	require.NotContains(t, out, `\u003c`)
+	require.NotContains(t, out, `\u003e`)
+	require.NotContains(t, out, `\u0026`)
 }
 
 // TestApplyCodexOAuthTransform_StripsPromptCacheRetention is a regression

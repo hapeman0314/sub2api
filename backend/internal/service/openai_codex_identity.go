@@ -131,13 +131,24 @@ type codexOutboundIdentity struct {
 }
 
 // resolveCodexOutboundIdentity 由候选 User-Agent 推导自洽的出站身份。
-// candidateUA 为空时使用规范 User-Agent；推导不出官方身份时整体回退为规范 CLI 身份。
+// candidateUA 为空时，若显式配置了全局客户端预设则直接按预设生成身份；否则走既有规范 CLI 身份链。
 //
 // 候选 UA（面板 / 账号级的管理员显式配置）只贡献客户端名与 OS / 架构 / 终端指纹，
 // 其自带的版本段一律用当前生效版本重建：一条填写于某个历史版本的 UA 否则会把出站身份
 // 永久钉死在陈旧版本上，绕过版本自动同步，落回上游身份风控更严格的一侧。
 // 需要固定版本请填「Codex 客户端版本号」并关闭自动同步。
 func resolveCodexOutboundIdentity(candidateUA string) codexOutboundIdentity {
+	if strings.TrimSpace(candidateUA) == "" {
+		if profile, releases := codexGlobalClientProfile(); profile != nil {
+			return profile.identity(releases)
+		}
+	}
+	return resolveCodexUserAgentIdentity(candidateUA)
+}
+
+// resolveCodexUserAgentIdentity 是预设之前的解析链（候选 UA → 全局自定义 UA → 规范 CLI）。
+// 存量未配置全局预设的账号及非预设路径均走此链，保证 100% 向后兼容。
+func resolveCodexUserAgentIdentity(candidateUA string) codexOutboundIdentity {
 	canonical := codexCanonicalUserAgent()
 	if _, _, ok := openai.PairCodexClientIdentity(canonical); !ok {
 		canonical = codexCLIUserAgent
@@ -162,6 +173,15 @@ func resolveCodexOutboundIdentity(candidateUA string) codexOutboundIdentity {
 		pairedUA = rebuilt
 	}
 	return codexOutboundIdentity{userAgent: pairedUA, originator: originator, version: version}
+}
+
+// codexWholeVersion 去掉预发布/构建后缀（1.2.3-alpha.4 → 1.2.3），
+// 与 codex-rs client_version_to_whole 保持一致。
+func codexWholeVersion(version string) string {
+	if i := strings.IndexAny(version, "-+"); i >= 0 {
+		return version[:i]
+	}
+	return version
 }
 
 // codexClientVersionFromUA 取 UA 的版本段作为生效版本；
@@ -230,7 +250,17 @@ func enforceCodexIdentityHeadersWithUA(h http.Header, overrideUA string) {
 		pairCodexIdentityHeaders(h)
 		return
 	}
-	identity := resolveCodexOutboundIdentity(overrideUA)
+	enforceResolvedCodexIdentity(h, resolveCodexOutboundIdentity(overrideUA))
+}
+
+func enforceResolvedCodexIdentity(h http.Header, identity codexOutboundIdentity) {
+	if h == nil || h.Get("originator") == "" {
+		return
+	}
+	if !codexIdentityEnforcement.Load() {
+		pairCodexIdentityHeaders(h)
+		return
+	}
 	h.Set("user-agent", identity.userAgent)
 	h.Set("originator", identity.originator)
 	h.Set("version", identity.version)

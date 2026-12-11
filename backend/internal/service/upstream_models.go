@@ -1252,6 +1252,10 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
+	// Always set an explicit User-Agent so net/http never falls back to
+	// Go-http-client/1.1 on outbound model discovery requests. Account header
+	// overrides below can still customize it.
+	req.Header.Set("User-Agent", resolveCodexOutboundIdentity(account.GetOpenAIUserAgent()).userAgent)
 	// 账号级请求头覆写：模型列表探测与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
@@ -1308,14 +1312,14 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
 
-	identity := resolveCodexOutboundIdentity(credentialAccount.GetOpenAIUserAgent())
+	identity := codexClientIdentityFor(credentialAccount, credentialAccount)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Originator", identity.originator)
 	req.Header.Set("User-Agent", identity.userAgent)
 	req.Header.Set("Version", identity.version)
 	setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
 	credentialAccount.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
-	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
+	enforceCodexClientIdentityHeaders(req.Header, credentialAccount, credentialAccount)
 	return req, nil
 }
 
@@ -1418,10 +1422,7 @@ func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL
 }
 
 func upstreamModelsProxyURL(account *Account) string {
-	if account != nil && account.ProxyID != nil && account.Proxy != nil {
-		return account.Proxy.URL()
-	}
-	return ""
+	return AccountProxyURLFailClosed(account)
 }
 
 func buildV1ModelsURL(base string) string {

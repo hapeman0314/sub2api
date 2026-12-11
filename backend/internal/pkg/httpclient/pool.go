@@ -91,7 +91,17 @@ func buildClient(opts Options) (*http.Client, error) {
 
 	var rt http.RoundTripper = transport
 	if opts.ValidateResolvedIP && !opts.AllowPrivateHosts {
-		rt = newValidatedTransport(transport)
+		if strings.TrimSpace(opts.ProxyURL) != "" {
+			// When a proxy is configured the target hostname is resolved by the
+			// proxy (socks5h / HTTP CONNECT). Skip the redundant local DNS
+			// lookup so we neither leak local DNS queries nor break deployments
+			// that locally blackhole upstream domains, while still blocking
+			// literal localhost/loopback/private/link-local SSRF targets
+			// (including redirect hops).
+			rt = newProxyValidatedTransport(transport)
+		} else {
+			rt = newValidatedTransport(transport)
+		}
 	}
 	rt = servertiming.WrapRoundTripper(rt)
 	return &http.Client{
@@ -159,6 +169,7 @@ func buildClientKey(opts Options) string {
 
 type validatedTransport struct {
 	base           http.RoundTripper
+	proxied        bool
 	validatedHosts sync.Map // map[string]time.Time, value 为过期时间
 	now            func() time.Time
 }
@@ -167,6 +178,14 @@ func newValidatedTransport(base http.RoundTripper) *validatedTransport {
 	return &validatedTransport{
 		base: base,
 		now:  time.Now,
+	}
+}
+
+func newProxyValidatedTransport(base http.RoundTripper) *validatedTransport {
+	return &validatedTransport{
+		base:    base,
+		proxied: true,
+		now:     time.Now,
 	}
 }
 
@@ -194,15 +213,25 @@ func (t *validatedTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if req != nil && req.URL != nil {
 		host := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
 		if host != "" {
-			now := time.Now()
-			if t != nil && t.now != nil {
-				now = t.now()
-			}
-			if !t.isValidatedHost(host, now) {
-				if err := validateResolvedIP(host); err != nil {
-					return nil, err
+			if t != nil && t.proxied {
+				// Proxied transport: skip local DNS resolution (performed by
+				// the proxy), but still reject literal localhost/private/
+				// loopback/link-local targets on initial and redirected hops.
+				normalized := strings.TrimRight(host, ".")
+				if normalized == "" || urlvalidator.IsBlockedHost(normalized) {
+					return nil, fmt.Errorf("host is not allowed: %s", host)
 				}
-				t.validatedHosts.Store(host, now.Add(validatedHostTTL))
+			} else {
+				now := time.Now()
+				if t != nil && t.now != nil {
+					now = t.now()
+				}
+				if !t.isValidatedHost(host, now) {
+					if err := validateResolvedIP(host); err != nil {
+						return nil, err
+					}
+					t.validatedHosts.Store(host, now.Add(validatedHostTTL))
+				}
 			}
 		}
 	}

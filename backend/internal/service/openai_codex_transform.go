@@ -521,7 +521,7 @@ func normalizeCodexToolRoleMessages(input []any) ([]any, bool) {
 			}
 		}
 		if output == "" && m["content"] != nil {
-			if b, err := json.Marshal(m["content"]); err == nil {
+			if b, err := marshalOpenAIUpstreamJSON(m["content"]); err == nil {
 				output = string(b)
 			}
 		}
@@ -615,7 +615,7 @@ func stringifyCodexContentText(value any) string {
 	case nil:
 		return ""
 	default:
-		if b, err := json.Marshal(v); err == nil {
+		if b, err := marshalOpenAIUpstreamJSON(v); err == nil {
 			return string(b)
 		}
 		return fmt.Sprint(v)
@@ -864,7 +864,7 @@ func stripOpenAIImageGenerationToolsFromRawPayload(payload []byte) ([]byte, bool
 	if !stripOpenAIImageGenerationTools(payloadMap) {
 		return payload, false, nil
 	}
-	rebuilt, err := json.Marshal(payloadMap)
+	rebuilt, err := marshalOpenAIUpstreamJSON(payloadMap)
 	if err != nil {
 		return payload, false, err
 	}
@@ -1321,11 +1321,83 @@ func extractTextFromContent(content any) string {
 	}
 }
 
+var codexOfficialBasePromptPrefixes = []string{
+	"You are Codex",
+	"You are GPT-5.1 running in the Codex CLI",
+	"You are GPT-5.2 running in the Codex CLI",
+}
+
+// isCodexOfficialBasePrompt reports whether text begins with an official Codex
+// CLI base prompt so sub2api avoids duplicating it into top-level instructions.
+func isCodexOfficialBasePrompt(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	for _, prefix := range codexOfficialBasePromptPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexInputHasOfficialBasePrompt reports whether the leading developer prefix
+// of input (after any leading additional_tools items) already contains an
+// official Codex base prompt.
+func codexInputHasOfficialBasePrompt(body []byte) bool {
+	found := false
+	gjson.GetBytes(body, "input").ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").String() == "additional_tools" {
+			return true
+		}
+		if item.Get("role").String() != "developer" {
+			return false
+		}
+		text := item.Get("content")
+		if text.IsArray() {
+			text = text.Get("0.text")
+		}
+		found = text.Type == gjson.String && isCodexOfficialBasePrompt(text.String())
+		return !found
+	})
+	return found
+}
+
+// codexInputItemsHaveOfficialBasePrompt is the decoded-slice equivalent of
+// codexInputHasOfficialBasePrompt.
+func codexInputItemsHaveOfficialBasePrompt(input []any) bool {
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "additional_tools" {
+			continue
+		}
+		if item["role"] != "developer" {
+			return false
+		}
+		var text string
+		switch content := item["content"].(type) {
+		case string:
+			text = content
+		case []any:
+			if len(content) > 0 {
+				part, _ := content[0].(map[string]any)
+				text, _ = part["text"].(string)
+			}
+		}
+		if isCodexOfficialBasePrompt(text) {
+			return true
+		}
+	}
+	return false
+}
+
 // extractSystemMessagesFromInput scans input for role=="system" and mirrors
 // their text into reqBody["instructions"]. By default it maps those items to
 // developer so Responses JSON mode can still see JSON instructions in input.
 // When omitPromoted is true, text-only items are removed after their content is
 // losslessly promoted; mixed or malformed content is retained as developer.
+// When omitPromoted is true, text-only system items that appear after the first
+// model output item (mid-conversation) are kept in place as user messages
+// wrapped in <system-reminder>, so instructions stay stable across turns and
+// the previous turn's input remains a prefix of the next one (prompt caching).
 func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) bool {
 	input, ok := reqBody["input"].([]any)
 	if !ok || len(input) == 0 {
@@ -1335,11 +1407,25 @@ func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) b
 	var systemTexts []string
 	filteredInput := make([]any, 0, len(input))
 	modified := false
+	seenModelOutput := false
 	for _, item := range input {
 		m, ok := item.(map[string]any)
 		if !ok || m["role"] != "system" {
+			if ok && isCodexModelOutputItem(m) {
+				seenModelOutput = true
+			}
 			filteredInput = append(filteredInput, item)
 			continue
+		}
+
+		if omitPromoted && seenModelOutput {
+			if losslessText, lossless := extractLosslessTextFromContent(m["content"]); lossless {
+				m["role"] = "user"
+				m["content"] = "<system-reminder>\n" + losslessText + "\n</system-reminder>"
+				filteredInput = append(filteredInput, item)
+				modified = true
+				continue
+			}
 		}
 
 		if omitPromoted {
@@ -1374,6 +1460,17 @@ func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) b
 		reqBody["instructions"] = extracted
 	}
 	return true
+}
+
+// isCodexModelOutputItem reports whether an input item is a prior model output:
+// an assistant message or a role-less non-message item (function_call,
+// reasoning, ...).
+func isCodexModelOutputItem(m map[string]any) bool {
+	if role, ok := m["role"].(string); ok {
+		return role == "assistant"
+	}
+	typeName, _ := m["type"].(string)
+	return typeName != "" && typeName != "message"
 }
 
 // extractLosslessTextFromContent returns text only when the entire content can
@@ -1507,9 +1604,17 @@ func applyCodexClientMetadata(reqBody map[string]any, account *Account) bool {
 	}
 }
 
-// applyInstructions 处理 instructions 字段：仅在 instructions 为空时填充默认值。
+// applyInstructions 处理 instructions 字段：仅在 instructions 为空且 input
+// 尚未携带官方 Codex 基础提示词时填充默认值。
 func applyInstructions(reqBody map[string]any, isCodexCLI bool) bool {
 	if !isInstructionsEmpty(reqBody) {
+		return false
+	}
+	if input, ok := reqBody["input"].([]any); ok && codexInputItemsHaveOfficialBasePrompt(input) {
+		if _, exists := reqBody["instructions"]; exists {
+			delete(reqBody, "instructions")
+			return true
+		}
 		return false
 	}
 	model, _ := reqBody["model"].(string)

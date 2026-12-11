@@ -181,6 +181,11 @@ func TestPrepareUpstreamCall_FailClosedProxyResolution(t *testing.T) {
 			proxyRepo: &stubQuotaProxyRepo{proxies: map[int64]*Proxy{}},
 		},
 		{
+			name:      "stale cached proxy with mismatched ID fails closed when repo cannot load bound proxy",
+			account:   baseAccount(&Proxy{ID: proxyID + 99, Protocol: "http", Host: "stale-proxy.internal", Port: 8080}),
+			proxyRepo: &stubQuotaProxyRepo{proxies: map[int64]*Proxy{}},
+		},
+		{
 			name:    "eager proxy with empty host fails closed",
 			account: baseAccount(&Proxy{ID: proxyID, Protocol: "http", Host: "", Port: 8080}),
 		},
