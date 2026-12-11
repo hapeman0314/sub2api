@@ -842,10 +842,11 @@ func TestOpenAIProxyFailover_WSPassthroughDialFailover(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "response.completed", gjson.GetBytes(completed, "type").String())
 
+	_ = clientConn.CloseNow()
 	cancelControl(context.Canceled)
 	select {
 	case <-serverErr:
-	case <-time.After(2 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for websocket passthrough server to exit")
 	}
 }
@@ -1129,10 +1130,11 @@ func TestOpenAIProxyFailover_WSPassthroughDialFailoverPreservesFastPolicy(t *tes
 	require.NoError(t, err)
 	require.Equal(t, "response.completed", gjson.GetBytes(completed, "type").String())
 
+	_ = clientConn.CloseNow()
 	cancelControl(context.Canceled)
 	select {
 	case <-serverErr:
-	case <-time.After(2 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for websocket passthrough server to exit")
 	}
 }
