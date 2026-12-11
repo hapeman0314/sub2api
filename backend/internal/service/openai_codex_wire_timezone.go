@@ -39,6 +39,19 @@ const (
 	codexWireTimezoneResolvedProxyExtraKey = "codex_wire_timezone_resolved_proxy"
 )
 
+// codexWireResolvedGeoExtraKeys lists all backend-managed exit-IP timezone and
+// geo keys stored in account.Extra. Ordinary account edit forms must never
+// overwrite or clear these keys.
+var codexWireResolvedGeoExtraKeys = []string{
+	codexWireTimezoneResolvedExtraKey,
+	codexWireTimezoneResolvedAtExtraKey,
+	codexWireTimezoneResolvedIPExtraKey,
+	codexWireTimezoneResolvedProxyExtraKey,
+	codexWireLocationCityExtraKey,
+	codexWireLocationRegionExtraKey,
+	codexWireLocationCountryExtraKey,
+}
+
 // codexWireTimezoneResolveTTL bounds how long an auto-resolved exit timezone
 // remains fresh before background re-resolution (proxy changes invalidate sooner).
 const codexWireTimezoneResolveTTL = 24 * time.Hour
@@ -94,10 +107,13 @@ func codexWireTimezoneEnabled(account *Account) bool {
 // timezone. Returns "" when disabled, unresolved, invalid, or invalidated by a
 // proxy change.
 func codexWireTimezoneName(account *Account) string {
+	return codexWireTimezoneNameForProxyTag(account, codexWireTimezoneProxyTag(account))
+}
+
+func codexWireTimezoneNameForProxyTag(account *Account, proxyTag string) string {
 	if !codexWireTimezoneEnabled(account) {
 		return ""
 	}
-	proxyTag := codexWireTimezoneProxyTag(account)
 	for _, key := range []string{codexWireTimezoneExtraKey, codexWireTimezoneResolvedExtraKey} {
 		if key == codexWireTimezoneResolvedExtraKey {
 			if proxyTag == "" || account.GetExtraString(codexWireTimezoneResolvedProxyExtraKey) != proxyTag {

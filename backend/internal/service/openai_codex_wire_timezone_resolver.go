@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -53,6 +54,16 @@ type codexWireExit struct {
 	region   string
 	country  string
 }
+
+type codexWireLookupStatusError struct {
+	statusCode int
+}
+
+func (e codexWireLookupStatusError) Error() string {
+	return fmt.Sprintf("exit timezone lookup returned %d", e.statusCode)
+}
+
+var errCodexWireEmptyTimezone = errors.New("exit timezone lookup returned no timezone")
 
 func (s *OpenAIGatewayService) codexWireTimezoneProxyRepo() ProxyRepository {
 	if s == nil {
@@ -161,6 +172,84 @@ func resolveCodexWireTimezoneOnce(ctx context.Context, accountRepo AccountReposi
 		"city", exit.city, "region", exit.region, "country", exit.country)
 }
 
+// forceResolveCodexWireTimezone bypasses the 24h TTL cache, in-flight dedup,
+// and manual/off timezone overrides to re-probe the account's exit IP via its
+// bound proxy fail-closed and atomically persist the resolved exit metadata.
+// Returned client-facing errors never include proxy hostnames, ports, or credentials.
+func forceResolveCodexWireTimezone(
+	ctx context.Context,
+	accountRepo AccountRepository,
+	proxyRepo ProxyRepository,
+	account *Account,
+	now time.Time,
+) (codexWireExit, string, map[string]any, error) {
+	if accountRepo == nil || account == nil || account.ID <= 0 {
+		return codexWireExit{}, "", nil, errors.New("codex wire geo refresh requires valid account and repository")
+	}
+	proxyURL, err := resolveCodexWireProxyURL(ctx, proxyRepo, account.ProxyID, account.Proxy)
+	if err != nil {
+		rawHint := ""
+		if account.Proxy != nil {
+			rawHint = account.Proxy.URL()
+		}
+		slog.Warn("codex_wire_timezone_force_refresh_proxy_failed",
+			"account_id", account.ID, "error", redactCodexWireProxyError(err, rawHint))
+		return codexWireExit{}, "", nil, fmt.Errorf("%w: bound proxy is unavailable or invalid", ErrCodexWireGeoRefreshFailed)
+	}
+	proxyTag := codexWireTimezoneProxyTagFor(account.ProxyID, proxyURL)
+	if proxyTag == "" {
+		slog.Warn("codex_wire_timezone_force_refresh_proxy_tag_failed", "account_id", account.ID)
+		return codexWireExit{}, "", nil, fmt.Errorf("%w: bound proxy configuration is invalid", ErrCodexWireGeoRefreshFailed)
+	}
+	exit, err := lookupCodexWireTimezone(ctx, proxyURL)
+	if err != nil {
+		slog.Warn("codex_wire_timezone_force_refresh_lookup_failed",
+			"account_id", account.ID, "error", redactCodexWireProxyError(err, proxyURL))
+		return codexWireExit{}, "", nil, fmt.Errorf("%w: %s", ErrCodexWireGeoRefreshFailed, safeCodexWireGeoLookupReason(err, account.ProxyID != nil))
+	}
+	updates := codexWireTimezoneExtraUpdates(proxyTag, exit, now)
+	if updates == nil {
+		slog.Warn("codex_wire_timezone_force_refresh_invalid_timezone",
+			"account_id", account.ID, "timezone", exit.timezone)
+		return codexWireExit{}, "", nil, fmt.Errorf("%w: exit IP lookup returned an invalid timezone", ErrCodexWireGeoRefreshFailed)
+	}
+	if err := accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
+		slog.Error("codex_wire_timezone_force_refresh_persist_failed",
+			"account_id", account.ID, "error", err)
+		return codexWireExit{}, "", nil, fmt.Errorf("persist codex wire geo: %w", err)
+	}
+	slog.Info("codex_wire_timezone_force_refreshed",
+		"account_id", account.ID, "timezone", exit.timezone, "exit_ip", exit.ip,
+		"city", exit.city, "region", exit.region, "country", exit.country)
+	return exit, proxyTag, updates, nil
+}
+
+// safeCodexWireGeoLookupReason maps transport/lookup errors to safe user-facing
+// reasons without leaking proxy hostnames, ports, IPs, or credentials.
+func safeCodexWireGeoLookupReason(err error, hasProxy bool) string {
+	if errors.Is(err, context.Canceled) {
+		return "exit IP lookup canceled"
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		if hasProxy {
+			return "exit IP lookup timed out via bound proxy"
+		}
+		return "exit IP lookup timed out"
+	}
+	var statusErr codexWireLookupStatusError
+	if errors.As(err, &statusErr) {
+		return fmt.Sprintf("exit IP lookup returned HTTP %d", statusErr.statusCode)
+	}
+	if errors.Is(err, errCodexWireEmptyTimezone) {
+		return "exit IP lookup returned no timezone"
+	}
+	if hasProxy {
+		return "bound proxy connection or exit IP lookup failed"
+	}
+	return "exit IP lookup request failed"
+}
+
 // resolveCodexWireProxyURL resolves and validates an account's bound proxy URL.
 // Fail-closed: if proxyID != nil and the proxy cannot be loaded or its URL is
 // empty/invalid, an error is returned and callers MUST NOT dial direct.
@@ -243,7 +332,7 @@ func lookupCodexWireTimezoneAt(ctx context.Context, client *http.Client, endpoin
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return codexWireExit{}, fmt.Errorf("exit timezone lookup returned %d", resp.StatusCode)
+		return codexWireExit{}, codexWireLookupStatusError{statusCode: resp.StatusCode}
 	}
 
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, codexWireTimezoneMaxResponseLen))
@@ -262,7 +351,7 @@ func lookupCodexWireTimezoneAt(ctx context.Context, client *http.Client, endpoin
 	}
 	timezone := strings.TrimSpace(payload.Timezone)
 	if timezone == "" {
-		return codexWireExit{}, errors.New("exit timezone lookup returned no timezone")
+		return codexWireExit{}, errCodexWireEmptyTimezone
 	}
 	return codexWireExit{
 		ip:       strings.TrimSpace(payload.IP),

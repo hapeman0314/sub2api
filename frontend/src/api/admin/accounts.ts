@@ -5,6 +5,7 @@
 
 import { apiClient } from '../client'
 import type { OpenAIReferralRefreshResult, OpenAIReferralSendResult } from '@/types/openaiReferrals'
+import type { CodexClientProfileObject } from '@/utils/codexAccountExtra'
 import type {
   Account,
   AccountListItem,
@@ -1322,6 +1323,107 @@ export async function runDubiasProbe(
   return data
 }
 
+export interface CodexWireGeoRefreshResult {
+  account_id: number
+  refreshed: boolean
+  resolved_timezone: string
+  resolved_ip: string
+  resolved_at: string
+  location_city: string
+  location_region: string
+  location_country: string
+  effective_timezone: string
+  timezone_source: string
+}
+
+export interface CodexWirePreviewTLS {
+  enabled: boolean
+  profile_name: string
+  profile_id?: number | null
+  source: string
+  alpn?: string[]
+  grease: boolean
+  cipher_suite_count: number
+  curve_count: number
+  ws_profile_name: string
+  http2_enabled: boolean
+}
+
+export interface CodexWirePreviewIdentity {
+  user_agent: string
+  originator: string
+  version: string
+  source: string
+  force_codex_cli: boolean
+  synced_cli_version: string
+  synced_desktop_version: string
+  configured_profile?: CodexClientProfileObject | Record<string, unknown> | string | null
+}
+
+export interface CodexWirePreviewCompression {
+  enabled: boolean
+  encoding: string
+  frame_header: string
+}
+
+export interface CodexWirePreviewGeo {
+  mode: string
+  manual_timezone?: string
+  effective_timezone: string
+  resolved_timezone?: string
+  resolved_ip?: string
+  resolved_at?: string
+  location_city?: string
+  location_region?: string
+  location_country?: string
+  user_location_active: boolean
+  proxy_bound: boolean
+  proxy_scheme?: string
+}
+
+export interface CodexWirePreviewResult {
+  account_id: number
+  account_name: string
+  platform: string
+  type: string
+  tls: CodexWirePreviewTLS
+  identity: CodexWirePreviewIdentity
+  compression: CodexWirePreviewCompression
+  geo: CodexWirePreviewGeo
+  fingerprint_mode: string
+  chat_compat_identity_synthesis: boolean
+}
+
+/**
+ * Force-refresh and persist exit IP geolocation & timezone for an OpenAI Codex OAuth/SetupToken account.
+ */
+export async function refreshCodexWireGeo(
+  id: number,
+  signal?: AbortSignal
+): Promise<CodexWireGeoRefreshResult> {
+  const { data } = await apiClient.post<CodexWireGeoRefreshResult>(
+    `/admin/accounts/${id}/codex-wire-geo/refresh`,
+    undefined,
+    { timeout: 50000, signal }
+  )
+  return data
+}
+
+/**
+ * Dry-run preview of effective outbound Codex wire fingerprint (TLS, identity, compression, geo, protocol).
+ * Never sends any upstream request to OpenAI.
+ */
+export async function getCodexWirePreview(
+  id: number,
+  signal?: AbortSignal
+): Promise<CodexWirePreviewResult> {
+  const { data } = await apiClient.get<CodexWirePreviewResult>(
+    `/admin/accounts/${id}/codex-wire-preview`,
+    { signal }
+  )
+  return data
+}
+
 export const accountsAPI = {
   list,
   listWithEtag,
@@ -1392,7 +1494,9 @@ export const accountsAPI = {
   getOpenCodeGoUsage,
   setOpenCodeGoUsageAutoRefresh,
   refreshOpenCodeGoUsage,
-  runDubiasProbe
+  runDubiasProbe,
+  refreshCodexWireGeo,
+  getCodexWirePreview
 }
 
 export default accountsAPI

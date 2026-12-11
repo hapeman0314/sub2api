@@ -7,10 +7,11 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode } = vi.hoisted(() => ({
+const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, refreshCodexWireGeoMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
+  refreshCodexWireGeoMock: vi.fn(),
   authIsSimpleMode: { value: true }
 }))
 
@@ -35,7 +36,8 @@ vi.mock('@/api/admin', () => ({
     accounts: {
       update: updateAccountMock,
       previewUpstreamGroup,
-      checkMixedChannelRisk: checkMixedChannelRiskMock
+      checkMixedChannelRisk: checkMixedChannelRiskMock,
+      refreshCodexWireGeo: refreshCodexWireGeoMock
     },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
@@ -2477,5 +2479,100 @@ describe('EditAccountModal ollama_cloud regressions', () => {
       account_scheduling_threshold: null
     })
     wrapper.unmount()
+  })
+
+  it('refreshes codex wire exit geo live in-place and strips all 7 backend-managed geo keys on submit', async () => {
+    refreshCodexWireGeoMock.mockReset()
+    refreshCodexWireGeoMock.mockResolvedValue({
+      account_id: 1,
+      refreshed: true,
+      resolved_timezone: 'Asia/Tokyo',
+      resolved_ip: '198.51.100.88',
+      resolved_at: '2026-12-11T09:15:00Z',
+      location_city: 'Tokyo',
+      location_region: 'Tokyo',
+      location_country: 'JP',
+      effective_timezone: 'Asia/Tokyo',
+      timezone_source: 'auto_resolved'
+    })
+
+    const account = {
+      ...buildAccount(),
+      id: 1,
+      platform: 'openai',
+      type: 'oauth',
+      credentials: { access_token: 'tok' },
+      extra: {
+        codex_wire_timezone_resolved: 'America/Los_Angeles',
+        codex_wire_timezone_resolved_at: '2026-12-10T00:00:00Z',
+        codex_wire_timezone_resolved_ip: '203.0.113.5',
+        codex_wire_timezone_resolved_proxy: 'proxy:10',
+        codex_wire_location_city: 'Los Angeles',
+        codex_wire_location_region: 'California',
+        codex_wire_location_country: 'US'
+      }
+    } as any
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+
+    await wrapper.get('[data-testid="edit-codex-wire-settings-toggle"]').trigger('click')
+    expect(wrapper.get('[data-testid="edit-codex-wire-resolved-info"]').text()).toContain('America/Los_Angeles')
+
+    await wrapper.get('[data-testid="edit-codex-wire-refresh-geo-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(refreshCodexWireGeoMock).toHaveBeenCalledTimes(1)
+    expect(refreshCodexWireGeoMock.mock.calls[0]?.[0]).toBe(1)
+    expect(refreshCodexWireGeoMock.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal)
+    expect(wrapper.emitted('close')).toBeUndefined()
+    const resolvedText = wrapper.get('[data-testid="edit-codex-wire-resolved-info"]').text()
+    expect(resolvedText).toContain('Asia/Tokyo')
+    expect(resolvedText).toContain('Tokyo, Tokyo, JP')
+    expect(resolvedText).toContain('198.51.100.88')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const submittedExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(submittedExtra?.codex_wire_timezone_resolved).toBeUndefined()
+    expect(submittedExtra?.codex_wire_timezone_resolved_at).toBeUndefined()
+    expect(submittedExtra?.codex_wire_timezone_resolved_ip).toBeUndefined()
+    expect(submittedExtra?.codex_wire_timezone_resolved_proxy).toBeUndefined()
+    expect(submittedExtra?.codex_wire_location_city).toBeUndefined()
+    expect(submittedExtra?.codex_wire_location_region).toBeUndefined()
+    expect(submittedExtra?.codex_wire_location_country).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('aborts in-flight codex wire geo refresh when EditAccountModal closes', async () => {
+    refreshCodexWireGeoMock.mockReset()
+    let capturedSignal: AbortSignal | undefined
+    refreshCodexWireGeoMock.mockImplementation((_id: number, signal?: AbortSignal) => {
+      capturedSignal = signal
+      return new Promise(() => {
+        // stay pending until aborted
+      })
+    })
+
+    const account = {
+      ...buildAccount(),
+      id: 1,
+      platform: 'openai',
+      type: 'oauth',
+      credentials: { access_token: 'tok' },
+      extra: {}
+    } as any
+    const wrapper = mountModal(account)
+
+    await wrapper.get('[data-testid="edit-codex-wire-settings-toggle"]').trigger('click')
+    await wrapper.get('[data-testid="edit-codex-wire-refresh-geo-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(capturedSignal).toBeDefined()
+    expect(capturedSignal!.aborted).toBe(false)
+
+    wrapper.unmount()
+    expect(capturedSignal!.aborted).toBe(true)
   })
 })

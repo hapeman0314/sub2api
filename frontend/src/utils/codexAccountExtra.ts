@@ -82,9 +82,9 @@ function cloneValue<T>(value: T): T {
   }
 }
 
-function summarizeCustomCodexClientProfile(raw: unknown): string {
+export function formatCodexClientProfileSummary(raw: unknown): string {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return typeof raw === 'string' ? raw : ''
+    return typeof raw === 'string' ? raw.trim() : ''
   }
   const obj = raw as Record<string, unknown>
   const parts: string[] = []
@@ -99,6 +99,10 @@ function summarizeCustomCodexClientProfile(raw: unknown): string {
     parts.push(obj.versionMode)
   }
   return parts.join(' / ')
+}
+
+function summarizeCustomCodexClientProfile(raw: unknown): string {
+  return formatCodexClientProfileSummary(raw)
 }
 
 function tryMatchStandardPreset(
@@ -242,18 +246,23 @@ export function applyCodexWireTimezoneToExtra(
   }
 }
 
-export function extractCodexWireResolvedInfo(
-  extra: Record<string, unknown> | null | undefined
-): CodexWireResolvedInfo {
-  const getStr = (key: string): string =>
-    typeof extra?.[key] === 'string' ? (extra[key] as string).trim() : ''
+export function buildCodexWireResolvedInfo(fields: {
+  timezone?: string | null
+  city?: string | null
+  region?: string | null
+  country?: string | null
+  ip?: string | null
+  resolvedAt?: string | null
+}): CodexWireResolvedInfo {
+  const clean = (value: string | null | undefined): string =>
+    typeof value === 'string' ? value.trim() : ''
 
-  const timezone = getStr('codex_wire_timezone_resolved')
-  const city = getStr('codex_wire_location_city')
-  const region = getStr('codex_wire_location_region')
-  const country = getStr('codex_wire_location_country')
-  const ip = getStr('codex_wire_timezone_resolved_ip')
-  const resolvedAt = getStr('codex_wire_timezone_resolved_at')
+  const timezone = clean(fields.timezone)
+  const city = clean(fields.city)
+  const region = clean(fields.region)
+  const country = clean(fields.country)
+  const ip = clean(fields.ip)
+  const resolvedAt = clean(fields.resolvedAt)
   const locationSummary = [city, region, country].filter(Boolean).join(', ')
   const hasAny = Boolean(timezone || locationSummary || ip)
 
@@ -266,6 +275,42 @@ export function extractCodexWireResolvedInfo(
     resolvedAt,
     locationSummary,
     hasAny
+  }
+}
+
+export function extractCodexWireResolvedInfo(
+  extra: Record<string, unknown> | null | undefined
+): CodexWireResolvedInfo {
+  const getStr = (key: string): string =>
+    typeof extra?.[key] === 'string' ? (extra[key] as string).trim() : ''
+
+  return buildCodexWireResolvedInfo({
+    timezone: getStr('codex_wire_timezone_resolved'),
+    city: getStr('codex_wire_location_city'),
+    region: getStr('codex_wire_location_region'),
+    country: getStr('codex_wire_location_country'),
+    ip: getStr('codex_wire_timezone_resolved_ip'),
+    resolvedAt: getStr('codex_wire_timezone_resolved_at')
+  })
+}
+
+export const CODEX_WIRE_RESOLVED_GEO_EXTRA_KEYS = [
+  'codex_wire_timezone_resolved',
+  'codex_wire_timezone_resolved_at',
+  'codex_wire_timezone_resolved_ip',
+  'codex_wire_timezone_resolved_proxy',
+  'codex_wire_location_city',
+  'codex_wire_location_region',
+  'codex_wire_location_country'
+] as const
+
+/**
+ * Strips all 7 backend-managed exit-geo keys from an outgoing account `extra` payload
+ * so EditAccountModal saves never overwrite fresher server-resolved geo or proxy-tag state.
+ */
+export function stripCodexWireResolvedInfoFromExtra(extra: Record<string, unknown>): void {
+  for (const key of CODEX_WIRE_RESOLVED_GEO_EXTRA_KEYS) {
+    delete extra[key]
   }
 }
 

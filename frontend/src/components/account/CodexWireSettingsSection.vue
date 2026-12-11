@@ -103,22 +103,47 @@
         </div>
 
         <div
-          v-if="wireResolvedInfo?.hasAny"
+          v-if="wireResolvedInfo?.hasAny || hasAccountContext"
           :data-testid="`${testIdPrefix}-codex-wire-resolved-info`"
-          class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-gray-50 px-2.5 py-1.5 text-[11px] text-gray-600 dark:bg-dark-700/60 dark:text-gray-300"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-md bg-gray-50 px-2.5 py-1.5 text-[11px] text-gray-600 dark:bg-dark-700/60 dark:text-gray-300"
         >
-          <span class="font-medium text-gray-500 dark:text-gray-400">
-            {{ t('admin.accounts.openai.codexWireResolvedStatus') }}:
-          </span>
-          <span v-if="wireResolvedInfo.timezone" class="font-mono">
-            {{ wireResolvedInfo.timezone }}
-          </span>
-          <span v-if="wireResolvedInfo.locationSummary">
-            {{ wireResolvedInfo.locationSummary }}
-          </span>
-          <span v-if="wireResolvedInfo.ip" class="font-mono text-gray-400 dark:text-gray-500">
-            ({{ wireResolvedInfo.ip }})
-          </span>
+          <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+            <span class="font-medium text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.codexWireResolvedStatus') }}:
+            </span>
+            <template v-if="wireResolvedInfo?.hasAny">
+              <span v-if="wireResolvedInfo.timezone" class="font-mono">
+                {{ wireResolvedInfo.timezone }}
+              </span>
+              <span v-if="wireResolvedInfo.locationSummary">
+                {{ wireResolvedInfo.locationSummary }}
+              </span>
+              <span v-if="wireResolvedInfo.ip" class="font-mono text-gray-400 dark:text-gray-500">
+                ({{ wireResolvedInfo.ip }})
+              </span>
+            </template>
+            <span v-else class="text-gray-400 dark:text-gray-500">
+              {{ t('admin.accounts.openai.codexWireResolvedEmpty') }}
+            </span>
+          </div>
+          <button
+            v-if="hasAccountContext"
+            type="button"
+            :data-testid="`${testIdPrefix}-codex-wire-refresh-geo-btn`"
+            :disabled="refreshingGeo"
+            class="inline-flex shrink-0 items-center gap-1 rounded-md border border-gray-200 bg-white px-2 py-0.5 text-[11px] font-medium text-gray-700 transition-colors hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-dark-500 dark:bg-dark-800 dark:text-gray-200 dark:hover:bg-dark-600"
+            @click="emit('refresh-geo')"
+          >
+            <Icon
+              name="refresh"
+              size="xs"
+              :class="refreshingGeo ? 'animate-spin' : ''"
+              :stroke-width="2"
+            />
+            <span>
+              {{ refreshingGeo ? t('admin.accounts.openai.codexWireRefreshingGeo') : t('admin.accounts.openai.codexWireRefreshGeo') }}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -175,6 +200,25 @@
           </p>
         </div>
       </div>
+
+      <!-- 4. Outbound Fingerprint Dry-Run Preview (Edit mode only) -->
+      <div
+        v-if="hasAccountContext"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-dark-700"
+      >
+        <span class="text-[11px] text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.openai.codexWirePreviewHint') }}
+        </span>
+        <button
+          type="button"
+          :data-testid="`${testIdPrefix}-codex-wire-preview-btn`"
+          class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-primary-200 bg-primary-50/70 px-2.5 py-1 text-xs font-medium text-primary-700 transition-colors hover:bg-primary-100 dark:border-primary-800/60 dark:bg-primary-900/20 dark:text-primary-300 dark:hover:bg-primary-900/40"
+          @click="emit('open-preview')"
+        >
+          <Icon name="eye" size="xs" :stroke-width="2" />
+          <span>{{ t('admin.accounts.openai.codexWirePreviewButton') }}</span>
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -203,11 +247,15 @@ const props = withDefaults(defineProps<{
   tlsFingerprintEnabled: boolean
   tlsFingerprintProfileId: number | null
   tlsFingerprintProfiles: Array<{ id: number; name: string }>
+  accountId?: number | null
+  refreshingGeo?: boolean
   testIdPrefix?: string
 }>(), {
   customClientProfileSummary: '',
   hideClientProfile: false,
   wireResolvedInfo: null,
+  accountId: null,
+  refreshingGeo: false,
   testIdPrefix: 'codex'
 })
 
@@ -217,9 +265,12 @@ const emit = defineEmits<{
   (e: 'update:wireTimezoneManual', value: string): void
   (e: 'update:tlsFingerprintEnabled', value: boolean): void
   (e: 'update:tlsFingerprintProfileId', value: number | null): void
+  (e: 'refresh-geo'): void
+  (e: 'open-preview'): void
 }>()
 
 const expanded = ref(false)
+const hasAccountContext = computed(() => typeof props.accountId === 'number' && props.accountId > 0)
 
 const clientProfileOptions = computed(() => {
   const options: Array<{ value: CodexClientProfilePresetKey; label: string }> = [

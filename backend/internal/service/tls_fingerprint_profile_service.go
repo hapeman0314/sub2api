@@ -148,8 +148,8 @@ func (s *TLSFingerprintProfileService) GetProfileByID(id int64) *tlsfingerprint.
 	return nil
 }
 
-// getRandomProfile 从本地缓存中随机选择一个 Profile
-func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profile {
+// getRandomModelProfile 从本地缓存中随机选择一个原始 Profile 模型
+func (s *TLSFingerprintProfileService) getRandomModelProfile() *model.TLSFingerprintProfile {
 	if s == nil {
 		return nil
 	}
@@ -171,7 +171,15 @@ func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profil
 		return nil
 	}
 
-	return profiles[rand.IntN(len(profiles))].ToTLSProfile()
+	return profiles[rand.IntN(len(profiles))]
+}
+
+// getRandomProfile 从本地缓存中随机选择一个 Profile
+func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profile {
+	if p := s.getRandomModelProfile(); p != nil {
+		return p.ToTLSProfile()
+	}
+	return nil
 }
 
 // ResolveTLSProfile 根据 Account 的配置解析出运行时 TLS Profile
@@ -208,16 +216,31 @@ func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsf
 //  3. OpenAI Codex 账号且绑定了 profile_id > 0（或 -1 随机）并在本地缓存命中 → 返回绑定模板
 //  4. 其余情况默认返回内置 Codex rustls 指纹（即使 s == nil 也安全生效）
 func (s *TLSFingerprintProfileService) ResolveOpenAITLSProfile(account *Account) *tlsfingerprint.Profile {
+	profile, _, _ := s.ResolveOpenAITLSProfileWithSource(account)
+	return profile
+}
+
+// ResolveOpenAITLSProfileWithSource 解析 OpenAI 上游请求使用的运行时 TLS Profile 及其来源元数据。
+// source 取值："builtin_codex_rustls" | "custom_profile" | "disabled"。
+func (s *TLSFingerprintProfileService) ResolveOpenAITLSProfileWithSource(account *Account) (*tlsfingerprint.Profile, *int64, string) {
 	if account == nil {
-		return nil
+		return nil, nil, "disabled"
 	}
 	if !account.UsesOpenAICodexProtocol() || (account.Platform != "" && account.Platform != PlatformOpenAI) {
-		return s.ResolveTLSProfile(account)
+		p := s.ResolveTLSProfile(account)
+		if p == nil {
+			return nil, nil, "disabled"
+		}
+		if id := account.GetTLSFingerprintProfileID(); id > 0 && s != nil && s.GetProfileByID(id) != nil {
+			profileID := id
+			return p, &profileID, "custom_profile"
+		}
+		return p, nil, "builtin_default"
 	}
 	if account.Extra != nil {
 		if v, ok := account.Extra["enable_tls_fingerprint"]; ok {
 			if enabled, ok := v.(bool); ok && !enabled {
-				return nil
+				return nil, nil, "disabled"
 			}
 		}
 	}
@@ -225,16 +248,18 @@ func (s *TLSFingerprintProfileService) ResolveOpenAITLSProfile(account *Account)
 		id := account.GetTLSFingerprintProfileID()
 		if id > 0 {
 			if p := s.GetProfileByID(id); p != nil {
-				return p
+				profileID := id
+				return p, &profileID, "custom_profile"
 			}
 		}
 		if id == -1 {
-			if p := s.getRandomProfile(); p != nil {
-				return p
+			if mp := s.getRandomModelProfile(); mp != nil {
+				profileID := mp.ID
+				return mp.ToTLSProfile(), &profileID, "custom_profile"
 			}
 		}
 	}
-	return tlsfingerprint.CodexRustlsProfile()
+	return tlsfingerprint.CodexRustlsProfile(), nil, "builtin_codex_rustls"
 }
 
 // --- 缓存管理 ---

@@ -99,4 +99,58 @@ describe('CodexWireSettingsSection', () => {
     expect(wrapper.text()).toContain('admin.accounts.openai.codexWireTimezoneInvalid')
     wrapper.unmount()
   })
+
+  it('hides refresh-geo and preview buttons in create mode (no accountId)', async () => {
+    const wrapper = mountSection({ testIdPrefix: 'create' })
+    await wrapper.get('[data-testid="create-codex-wire-settings-toggle"]').trigger('click')
+
+    expect(wrapper.find('[data-testid="create-codex-wire-refresh-geo-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="create-codex-wire-preview-btn"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows refresh-geo and preview buttons in edit mode, handles loading state, emits events, and live-updates resolved info', async () => {
+    const wrapper = mountSection({
+      accountId: 42,
+      refreshingGeo: false,
+      wireResolvedInfo: null
+    })
+    await wrapper.get('[data-testid="edit-codex-wire-settings-toggle"]').trigger('click')
+
+    expect(wrapper.get('[data-testid="edit-codex-wire-resolved-info"]').text()).toContain(
+      'admin.accounts.openai.codexWireResolvedEmpty'
+    )
+
+    const refreshBtn = wrapper.get('[data-testid="edit-codex-wire-refresh-geo-btn"]')
+    await refreshBtn.trigger('click')
+    expect(wrapper.emitted('refresh-geo')).toHaveLength(1)
+
+    await wrapper.setProps({ refreshingGeo: true })
+    expect(refreshBtn.attributes('disabled')).toBeDefined()
+    expect(refreshBtn.text()).toContain('admin.accounts.openai.codexWireRefreshingGeo')
+
+    await wrapper.setProps({
+      refreshingGeo: false,
+      wireResolvedInfo: {
+        timezone: 'Asia/Tokyo',
+        city: 'Tokyo',
+        region: 'Tokyo',
+        country: 'JP',
+        ip: '198.51.100.42',
+        resolvedAt: '2026-12-11T08:30:00Z',
+        locationSummary: 'Tokyo, Tokyo, JP',
+        hasAny: true
+      }
+    })
+    const resolvedText = wrapper.get('[data-testid="edit-codex-wire-resolved-info"]').text()
+    expect(resolvedText).toContain('Asia/Tokyo')
+    expect(resolvedText).toContain('Tokyo, Tokyo, JP')
+    expect(resolvedText).toContain('198.51.100.42')
+
+    const previewBtn = wrapper.get('[data-testid="edit-codex-wire-preview-btn"]')
+    await previewBtn.trigger('click')
+    expect(wrapper.emitted('open-preview')).toHaveLength(1)
+
+    wrapper.unmount()
+  })
 })

@@ -401,6 +401,10 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		if h.Admin.DubiasProbe != nil {
 			accounts.POST("/:id/dubias-probe", h.Admin.DubiasProbe.RunProbe)
 		}
+		if h.Admin.CodexWireDiag != nil {
+			accounts.POST("/:id/codex-wire-geo/refresh", h.Admin.CodexWireDiag.RefreshGeo)
+			accounts.GET("/:id/codex-wire-preview", h.Admin.CodexWireDiag.Preview)
+		}
 		accounts.POST("/:id/recover-state", h.Admin.Account.RecoverState)
 		accounts.POST("/:id/refresh", h.Admin.Account.Refresh)
 		accounts.POST("/:id/apply-oauth-credentials", h.Admin.Account.ApplyOAuthCredentials)

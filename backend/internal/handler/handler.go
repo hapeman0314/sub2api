@@ -44,6 +44,7 @@ type AdminHandlers struct {
 	Compliance             *admin.ComplianceHandler
 	AuditLog               *admin.AuditLogHandler
 	DubiasProbe            *admin.DubiasProbeHandler
+	CodexWireDiag          *admin.CodexWireDiagHandler
 }
 
 // Handlers contains all HTTP handlers

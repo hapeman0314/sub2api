@@ -209,6 +209,35 @@ func NodeJSDefaultProfile() *Profile {
 	return &Profile{Name: "Built-in Default (Node.js 24.x)"}
 }
 
+// EffectiveALPNProtocols returns the ALPN protocols this profile advertises on
+// the wire, falling back to the dialer default when unset.
+func (p *Profile) EffectiveALPNProtocols() []string {
+	if p != nil && len(p.ALPNProtocols) > 0 {
+		out := make([]string, len(p.ALPNProtocols))
+		copy(out, p.ALPNProtocols)
+		return out
+	}
+	return []string{"http/1.1"}
+}
+
+// EffectiveCipherSuiteCount returns the number of cipher suites this profile
+// advertises on the wire, falling back to the dialer default when unset.
+func (p *Profile) EffectiveCipherSuiteCount() int {
+	if p != nil && len(p.CipherSuites) > 0 {
+		return len(p.CipherSuites)
+	}
+	return len(defaultCipherSuites)
+}
+
+// EffectiveCurveCount returns the number of supported curves this profile
+// advertises on the wire, falling back to the dialer default when unset.
+func (p *Profile) EffectiveCurveCount() int {
+	if p != nil && len(p.Curves) > 0 {
+		return len(p.Curves)
+	}
+	return len(defaultCurves)
+}
+
 // NewDialTLSContext builds a DialTLSContext function for the given TLS profile and optional proxy URL.
 // Supports direct connections (proxyURL == nil), HTTP CONNECT proxies ("http"), and SOCKS5 proxies ("socks5", "socks5h").
 func NewDialTLSContext(profile *Profile, proxyURL *url.URL) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {

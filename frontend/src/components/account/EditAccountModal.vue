@@ -2727,7 +2727,11 @@
           v-model:tls-fingerprint-enabled="codexTLSFingerprintEnabled"
           v-model:tls-fingerprint-profile-id="codexTLSFingerprintProfileId"
           :tls-fingerprint-profiles="tlsFingerprintProfiles"
+          :account-id="account?.id ?? null"
+          :refreshing-geo="refreshingCodexWireGeo"
           test-id-prefix="edit"
+          @refresh-geo="handleRefreshCodexWireGeo"
+          @open-preview="showCodexWirePreview = true"
         />
       </div>
 
@@ -3485,6 +3489,15 @@
     @confirm="handleMixedChannelConfirm"
     @cancel="handleMixedChannelCancel"
   />
+
+  <!-- Outbound Codex Wire Fingerprint Dry-Run Preview -->
+  <AccountCodexWirePreviewModal
+    :show="showCodexWirePreview"
+    :account="account"
+    :z-index="60"
+    @close="showCodexWirePreview = false"
+    @geo-refreshed="applyCodexWireGeoRefreshResult"
+  />
 </template>
 
 <script setup lang="ts">
@@ -3519,15 +3532,19 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import UpstreamGroupSyncButton from '@/components/account/UpstreamGroupSyncButton.vue'
 import CodexWireSettingsSection from '@/components/account/CodexWireSettingsSection.vue'
+import AccountCodexWirePreviewModal from '@/components/admin/account/AccountCodexWirePreviewModal.vue'
+import type { CodexWireGeoRefreshResult } from '@/api/admin/accounts'
 import {
   applyCodexClientProfileToExtra,
   applyCodexTLSFingerprintToExtra,
   applyCodexWireTimezoneToExtra,
+  buildCodexWireResolvedInfo,
   extractCodexWireResolvedInfo,
   hydrateCodexClientProfile,
   hydrateCodexTLSFingerprint,
   hydrateCodexWireTimezone,
   isValidCodexWireTimezoneName,
+  stripCodexWireResolvedInfoFromExtra,
   type CodexClientProfilePresetKey,
   type CodexWireResolvedInfo,
   type CodexWireTimezoneMode
@@ -4174,6 +4191,7 @@ watch(
 
 onBeforeUnmount(() => {
   resetGrokDiagnostics()
+  abortCodexWireGeoRefresh()
 })
 
 // Grok Free OAuth accounts use client-tool prompt caching by default. Keep an
@@ -4327,6 +4345,23 @@ const codexClientProfileCustomSummary = ref('')
 const codexWireTimezoneMode = ref<CodexWireTimezoneMode>('auto')
 const codexWireTimezoneManual = ref('')
 const codexWireResolvedInfo = ref<CodexWireResolvedInfo | null>(null)
+const refreshingCodexWireGeo = ref(false)
+const showCodexWirePreview = ref(false)
+let codexWireGeoRefreshSeq = 0
+let codexWireGeoAbortController: AbortController | null = null
+const abortCodexWireGeoRefresh = () => {
+  codexWireGeoRefreshSeq++
+  if (codexWireGeoAbortController) {
+    codexWireGeoAbortController.abort()
+    codexWireGeoAbortController = null
+  }
+  refreshingCodexWireGeo.value = false
+}
+const isCodexWireAbortError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') return false
+  const err = error as { code?: string; name?: string }
+  return err.code === 'ERR_CANCELED' || err.name === 'AbortError' || err.name === 'CanceledError'
+}
 const codexTLSFingerprintEnabled = ref(true)
 const codexTLSFingerprintProfileId = ref<number | null>(null)
 type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
@@ -4858,6 +4893,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexWireTimezoneMode.value = 'auto'
   codexWireTimezoneManual.value = ''
   codexWireResolvedInfo.value = null
+  abortCodexWireGeoRefresh()
+  showCodexWirePreview.value = false
   codexTLSFingerprintEnabled.value = true
   codexTLSFingerprintProfileId.value = null
   codexImageToolMode.value = 'inherit'
@@ -5808,7 +5845,62 @@ const parseDateTimeLocal = parseDateTimeLocalInput
 const handleClose = () => {
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
+  showCodexWirePreview.value = false
+  abortCodexWireGeoRefresh()
   emit('close')
+}
+
+const applyCodexWireGeoRefreshResult = (res: CodexWireGeoRefreshResult) => {
+  abortCodexWireGeoRefresh()
+  codexWireResolvedInfo.value = buildCodexWireResolvedInfo({
+    timezone: res.resolved_timezone,
+    city: res.location_city,
+    region: res.location_region,
+    country: res.location_country,
+    ip: res.resolved_ip,
+    resolvedAt: res.resolved_at
+  })
+}
+
+const handleRefreshCodexWireGeo = async () => {
+  const targetAccountId = props.account?.id
+  if (!targetAccountId || refreshingCodexWireGeo.value) return
+  if (codexWireGeoAbortController) {
+    codexWireGeoAbortController.abort()
+  }
+  const controller = new AbortController()
+  codexWireGeoAbortController = controller
+  const seq = ++codexWireGeoRefreshSeq
+  refreshingCodexWireGeo.value = true
+  try {
+    const res = await adminAPI.accounts.refreshCodexWireGeo(targetAccountId, controller.signal)
+    if (seq !== codexWireGeoRefreshSeq || props.account?.id !== targetAccountId) return
+    codexWireResolvedInfo.value = buildCodexWireResolvedInfo({
+      timezone: res.resolved_timezone,
+      city: res.location_city,
+      region: res.location_region,
+      country: res.location_country,
+      ip: res.resolved_ip,
+      resolvedAt: res.resolved_at
+    })
+    const tz = res.resolved_timezone || res.effective_timezone
+    if (tz) {
+      appStore.showSuccess(t('admin.accounts.openai.codexWireRefreshGeoSuccess', { timezone: tz }))
+    } else {
+      appStore.showInfo(t('admin.accounts.openai.codexWireRefreshGeoNoChange'))
+    }
+  } catch (error) {
+    if (isCodexWireAbortError(error) || seq !== codexWireGeoRefreshSeq || props.account?.id !== targetAccountId) return
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.openai.codexWireRefreshGeoFailed')))
+  } finally {
+    const isCurrentController = codexWireGeoAbortController === controller
+    if (isCurrentController) {
+      codexWireGeoAbortController = null
+    }
+    if (isCurrentController || seq === codexWireGeoRefreshSeq) {
+      refreshingCodexWireGeo.value = false
+    }
+  }
 }
 
 const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Account): Promise<Account> => {
@@ -6632,6 +6724,8 @@ const handleSubmit = async () => {
           codexWireTimezoneMode.value,
           codexWireTimezoneManual.value
         )
+        // Strip backend-managed exit-geo keys so saves never overwrite server-resolved geo or proxy-tag state.
+        stripCodexWireResolvedInfoFromExtra(newExtra)
         applyCodexTLSFingerprintToExtra(
           newExtra,
           codexTLSFingerprintEnabled.value,

@@ -31,6 +31,10 @@ const (
 // overridden to a valid IANA name, and the resolved proxy tag matches the
 // account's current proxy.
 func codexWireLocation(account *Account) (city, region, country string, ok bool) {
+	return codexWireLocationForProxyTag(account, codexWireTimezoneProxyTag(account))
+}
+
+func codexWireLocationForProxyTag(account *Account, proxyTag string) (city, region, country string, ok bool) {
 	if !codexWireTimezoneEnabled(account) {
 		return "", "", "", false
 	}
@@ -41,7 +45,6 @@ func codexWireLocation(account *Account) (city, region, country string, ok bool)
 			return "", "", "", false
 		}
 	}
-	proxyTag := codexWireTimezoneProxyTag(account)
 	if proxyTag == "" || account.GetExtraString(codexWireTimezoneResolvedProxyExtraKey) != proxyTag {
 		return "", "", "", false
 	}
