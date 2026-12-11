@@ -278,9 +278,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	applyOpenCodeSessionHeader(c, account, targetURL, upstreamReq.Header, body)
 
 	proxyURL := AccountProxyURLFailClosed(account)
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, route, err := s.doOpenAIUpstreamForGin(c, upstreamReq, proxyURL, account)
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, route.accountView(account), err, false)
 	}
 	return resp, nil
 }
@@ -362,6 +362,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 	}
 
 	if err := scanner.Err(); err != nil {
+		var reqCtx context.Context
+		if c != nil && c.Request != nil {
+			reqCtx = c.Request.Context()
+		}
+		s.recordOpenAIProxyStreamFailure(reqCtx, account, getOpenAIProxyRoute(c, account), err, requestID)
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn(logPrefix+": stream read error",
 				zap.Error(err),
@@ -369,6 +374,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 		}
 		st.Err = err
+	} else if st.SawDone {
+		s.clearOpenAIProxyStreamFailure(account, getOpenAIProxyRoute(c, account))
 	}
 	return st
 }

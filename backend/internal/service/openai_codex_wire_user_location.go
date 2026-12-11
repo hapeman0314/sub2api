@@ -34,6 +34,34 @@ func codexWireLocation(account *Account) (city, region, country string, ok bool)
 	return codexWireLocationForProxyTag(account, codexWireTimezoneProxyTag(account))
 }
 
+// codexWireLocationForRoute returns the resolved exit city/region/country tuple
+// for the active proxy route. On failover, it reads strictly from the in-memory
+// per-proxy geo cache so stale primary location is never leaked over a backup IP.
+func codexWireLocationForRoute(account *Account, route openAIProxyRoute) (city, region, country string, ok bool) {
+	if !codexWireTimezoneEnabled(account) {
+		return "", "", "", false
+	}
+	if name := strings.TrimSpace(account.GetExtraString(codexWireTimezoneExtraKey)); name != "" {
+		if _, err := codexWireTimezoneLocation(name); err == nil {
+			return "", "", "", false
+		}
+	}
+	if !route.IsFailover {
+		return codexWireLocation(account)
+	}
+	exit, found := getCodexWireProxyGeoCache(codexWireRouteProxyTag(route))
+	if !found {
+		return "", "", "", false
+	}
+	city = strings.TrimSpace(exit.city)
+	region = strings.TrimSpace(exit.region)
+	country = strings.TrimSpace(exit.country)
+	if city == "" || region == "" || country == "" {
+		return "", "", "", false
+	}
+	return city, region, country, true
+}
+
 func codexWireLocationForProxyTag(account *Account, proxyTag string) (city, region, country string, ok bool) {
 	if !codexWireTimezoneEnabled(account) {
 		return "", "", "", false
@@ -66,6 +94,16 @@ func rewriteCodexWebSearchUserLocation(account *Account, body []byte) []byte {
 	return rewriteCodexWebSearchUserLocationWith(account, codexWireTimezoneName(account), body)
 }
 
+// rewriteCodexWebSearchUserLocationForRoute aligns tools[].user_location using
+// the active proxy route's exit timezone and geo metadata.
+func rewriteCodexWebSearchUserLocationForRoute(account *Account, route openAIProxyRoute, body []byte) []byte {
+	if len(body) == 0 || !codexWireTimezoneEnabled(account) {
+		return body
+	}
+	city, region, country, haveGeo := codexWireLocationForRoute(account, route)
+	return rewriteCodexWebSearchUserLocationWithGeo(codexWireTimezoneNameForRoute(account, route), city, region, country, haveGeo, body)
+}
+
 // rewriteCodexAlphaSearchUserLocation aligns settings.user_location in
 // /alpha/search payloads when exit-IP timezone alignment is active.
 func rewriteCodexAlphaSearchUserLocation(account *Account, body []byte) []byte {
@@ -90,6 +128,11 @@ func rewriteCodexAlphaSearchUserLocation(account *Account, body []byte) []byte {
 // for web_search tools when timezone is active and the client already sent a
 // non-null user_location.
 func rewriteCodexWebSearchUserLocationWith(account *Account, timezone string, body []byte) []byte {
+	city, region, country, haveGeo := codexWireLocation(account)
+	return rewriteCodexWebSearchUserLocationWithGeo(timezone, city, region, country, haveGeo, body)
+}
+
+func rewriteCodexWebSearchUserLocationWithGeo(timezone, city, region, country string, haveGeo bool, body []byte) []byte {
 	timezone = strings.TrimSpace(timezone)
 	if timezone == "" || len(body) == 0 || !gjson.ValidBytes(body) {
 		return body
@@ -110,7 +153,7 @@ func rewriteCodexWebSearchUserLocationWith(account *Account, timezone string, bo
 	}
 	next := body
 	for _, index := range indexes {
-		updated, ok := rewriteCodexUserLocationAt(next, "tools."+strconv.Itoa(index)+".user_location", account, timezone)
+		updated, ok := rewriteCodexUserLocationAtWithGeo(next, "tools."+strconv.Itoa(index)+".user_location", timezone, city, region, country, haveGeo)
 		if !ok {
 			return body
 		}
@@ -123,6 +166,11 @@ func rewriteCodexWebSearchUserLocationWith(account *Account, timezone string, bo
 // either replaces it with the exit approximate location or leaves it deleted
 // when consistent exit geo is unavailable.
 func rewriteCodexUserLocationAt(body []byte, path string, account *Account, timezone string) ([]byte, bool) {
+	city, region, country, haveGeo := codexWireLocation(account)
+	return rewriteCodexUserLocationAtWithGeo(body, path, timezone, city, region, country, haveGeo)
+}
+
+func rewriteCodexUserLocationAtWithGeo(body []byte, path, timezone, city, region, country string, haveGeo bool) ([]byte, bool) {
 	for attempt := 0; gjson.GetBytes(body, path).Exists(); attempt++ {
 		if attempt >= codexUserLocationDeleteAttempts {
 			return nil, false
@@ -133,7 +181,6 @@ func rewriteCodexUserLocationAt(body []byte, path string, account *Account, time
 		}
 		body = next
 	}
-	city, region, country, haveGeo := codexWireLocation(account)
 	if !haveGeo {
 		return body, true
 	}

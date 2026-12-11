@@ -782,6 +782,34 @@ func TestLoadDefaultOpenAIHTTP2Enabled(t *testing.T) {
 	require.Equal(t, 2, cfg.Gateway.OpenAIProxyStreamCircuit.FailureThreshold)
 	require.Equal(t, 60, cfg.Gateway.OpenAIProxyStreamCircuit.WindowSeconds)
 	require.Equal(t, 600, cfg.Gateway.OpenAIProxyStreamCircuit.TTLSeconds)
+	require.False(t, cfg.Gateway.OpenAIProxyFailover.Disabled)
+	require.Equal(t, 1, cfg.Gateway.OpenAIProxyFailover.TransportFailureThreshold)
+	require.Equal(t, 1, cfg.Gateway.OpenAIProxyFailover.StreamFailureThreshold)
+	require.Equal(t, 60, cfg.Gateway.OpenAIProxyFailover.FailureWindowSeconds)
+	require.Equal(t, 300, cfg.Gateway.OpenAIProxyFailover.FailoverTTLSeconds)
+	require.Equal(t, 1800, cfg.Gateway.OpenAIProxyFailover.MaxFailoverTTLSeconds)
+	require.Equal(t, 30, cfg.Gateway.OpenAIProxyFailover.ProbeLeaseSeconds)
+}
+
+func TestLoadOpenAIProxyFailoverFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_PROXY_FAILOVER_DISABLED", "true")
+	t.Setenv("GATEWAY_OPENAI_PROXY_FAILOVER_TRANSPORT_FAILURE_THRESHOLD", "2")
+	t.Setenv("GATEWAY_OPENAI_PROXY_FAILOVER_STREAM_FAILURE_THRESHOLD", "3")
+	t.Setenv("GATEWAY_OPENAI_PROXY_FAILOVER_FAILURE_WINDOW_SECONDS", "90")
+	t.Setenv("GATEWAY_OPENAI_PROXY_FAILOVER_FAILOVER_TTL_SECONDS", "420")
+	t.Setenv("GATEWAY_OPENAI_PROXY_FAILOVER_MAX_FAILOVER_TTL_SECONDS", "3600")
+	t.Setenv("GATEWAY_OPENAI_PROXY_FAILOVER_PROBE_LEASE_SECONDS", "45")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Gateway.OpenAIProxyFailover.Disabled)
+	require.Equal(t, 2, cfg.Gateway.OpenAIProxyFailover.TransportFailureThreshold)
+	require.Equal(t, 3, cfg.Gateway.OpenAIProxyFailover.StreamFailureThreshold)
+	require.Equal(t, 90, cfg.Gateway.OpenAIProxyFailover.FailureWindowSeconds)
+	require.Equal(t, 420, cfg.Gateway.OpenAIProxyFailover.FailoverTTLSeconds)
+	require.Equal(t, 3600, cfg.Gateway.OpenAIProxyFailover.MaxFailoverTTLSeconds)
+	require.Equal(t, 45, cfg.Gateway.OpenAIProxyFailover.ProbeLeaseSeconds)
 }
 
 func TestLoadOpenAIProxyStreamCircuitFromEnv(t *testing.T) {
@@ -2144,6 +2172,36 @@ func TestValidateConfigErrors(t *testing.T) {
 			name:    "gateway openai proxy stream circuit ttl",
 			mutate:  func(c *Config) { c.Gateway.OpenAIProxyStreamCircuit.TTLSeconds = -1 },
 			wantErr: "gateway.openai_proxy_stream_circuit.ttl_seconds",
+		},
+		{
+			name:    "gateway openai proxy failover transport threshold",
+			mutate:  func(c *Config) { c.Gateway.OpenAIProxyFailover.TransportFailureThreshold = -1 },
+			wantErr: "gateway.openai_proxy_failover.transport_failure_threshold",
+		},
+		{
+			name:    "gateway openai proxy failover stream threshold",
+			mutate:  func(c *Config) { c.Gateway.OpenAIProxyFailover.StreamFailureThreshold = -1 },
+			wantErr: "gateway.openai_proxy_failover.stream_failure_threshold",
+		},
+		{
+			name:    "gateway openai proxy failover failure window",
+			mutate:  func(c *Config) { c.Gateway.OpenAIProxyFailover.FailureWindowSeconds = -1 },
+			wantErr: "gateway.openai_proxy_failover.failure_window_seconds",
+		},
+		{
+			name:    "gateway openai proxy failover ttl",
+			mutate:  func(c *Config) { c.Gateway.OpenAIProxyFailover.FailoverTTLSeconds = -1 },
+			wantErr: "gateway.openai_proxy_failover.failover_ttl_seconds",
+		},
+		{
+			name:    "gateway openai proxy failover max ttl",
+			mutate:  func(c *Config) { c.Gateway.OpenAIProxyFailover.MaxFailoverTTLSeconds = -1 },
+			wantErr: "gateway.openai_proxy_failover.max_failover_ttl_seconds",
+		},
+		{
+			name:    "gateway openai proxy failover probe lease",
+			mutate:  func(c *Config) { c.Gateway.OpenAIProxyFailover.ProbeLeaseSeconds = -1 },
+			wantErr: "gateway.openai_proxy_failover.probe_lease_seconds",
 		},
 		{
 			name:    "gateway stream data interval range",

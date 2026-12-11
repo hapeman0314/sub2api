@@ -478,6 +478,7 @@ type OpenAIGatewayService struct {
 	channelService        *ChannelService
 	balanceNotifyService  *BalanceNotifyService
 	settingService        *SettingService
+	proxyRepo             ProxyRepository
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	liveAttestation       liveattestation.Provider
 	liveAttestationCipher SecretEncryptor
@@ -486,6 +487,7 @@ type OpenAIGatewayService struct {
 	openaiWSStateStoreOnce         sync.Once
 	openaiSchedulerOnce            sync.Once
 	openaiProxyStreamCircuitOnce   sync.Once
+	openaiProxyFailoverOnce        sync.Once
 	openaiWSPassthroughDialerOnce  sync.Once
 	openaiModelTransientOnce       sync.Once
 	agentIdentityTaskMu            sync.Mutex
@@ -497,6 +499,7 @@ type OpenAIGatewayService struct {
 	openaiAccountStats             *openAIAccountRuntimeStats
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
+	openaiProxyFailover            *openAIProxyFailoverRouter
 	openaiProxyStreamFailOpenLogAt atomic.Int64
 
 	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
@@ -607,6 +610,32 @@ func (s *OpenAIGatewayService) SetTLSFingerprintProfileService(svc *TLSFingerpri
 		return
 	}
 	s.tlsFPProfileService = svc
+}
+
+// SetProxyRepository injects an explicit ProxyRepository used by runtime proxy
+// failover and codex wire geo resolution. When unset, openAIProxyRepo discovers
+// the repository wired into openAITokenProvider or settingService.
+func (s *OpenAIGatewayService) SetProxyRepository(repo ProxyRepository) {
+	if s == nil {
+		return
+	}
+	s.proxyRepo = repo
+}
+
+func (s *OpenAIGatewayService) openAIProxyRepo() ProxyRepository {
+	if s == nil {
+		return nil
+	}
+	if s.proxyRepo != nil {
+		return s.proxyRepo
+	}
+	if s.openAITokenProvider != nil && s.openAITokenProvider.openAIOAuthService != nil && s.openAITokenProvider.openAIOAuthService.proxyRepo != nil {
+		return s.openAITokenProvider.openAIOAuthService.proxyRepo
+	}
+	if s.settingService != nil && s.settingService.proxyRepo != nil {
+		return s.settingService.proxyRepo
+	}
+	return nil
 }
 
 // ResolveChannelMapping 解析渠道级模型映射（代理到 ChannelService）

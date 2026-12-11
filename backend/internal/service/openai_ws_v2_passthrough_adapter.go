@@ -733,7 +733,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
-	s.maybeRefreshCodexWireTimezone(ctx, account)
+	triedProxyIDs := make(map[int64]struct{})
+	route := s.resolveOpenAIProxyRoute(ctx, account, triedProxyIDs)
+	effectiveAccount := route.accountView(account)
+	routeSettled := false
+	releaseProbeIfUnsettled := func() {
+		if !routeSettled {
+			s.releaseOpenAIProxyProbe(route)
+			routeSettled = true
+			route.IsProbe = false
+		}
+	}
+	defer releaseProbeIfUnsettled()
+	s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
 	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(firstClientMessage, account)
 		if liteErr != nil {
@@ -791,37 +803,47 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	if capturedSessionModel != "" && capturedSessionModel != strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String()) {
 		firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
 	}
-	if account.UsesOpenAICodexProtocol() {
-		// Project <environment_context> timezone/date and align web_search
-		// user_location before normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig
-		// strips internal_chat_message_metadata_passthrough.
-		firstClientMessage = rewriteCodexEnvironmentTimezone(account, firstClientMessage)
-		firstClientMessage = rewriteCodexWebSearchUserLocation(account, firstClientMessage)
-	}
-	firstMessageResponsesLite := isOpenAIResponsesLiteWebSocketPayload(firstClientMessage)
-	if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, firstClientMessage, account, firstMessageResponsesLite); normalizeErr != nil {
-		return fmt.Errorf("normalize first websocket response.create: %w", normalizeErr)
-	} else if compatibilityChanged {
-		firstClientMessage = normalized
-	}
-	if account.IsOpenAIOAuthLike() {
-		aliasedBody, reverse, aliased, aliasErr := aliasOpenAIOAuthReservedToolNamesBody(firstClientMessage)
-		if aliasErr != nil {
-			return aliasErr
+	preGeoFirstClientMessage := firstClientMessage
+	prepareFirstClientMessage := func(activeRoute openAIProxyRoute) ([]byte, error) {
+		msg := preGeoFirstClientMessage
+		if account.UsesOpenAICodexProtocol() {
+			// Project <environment_context> timezone/date and align web_search
+			// user_location before normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig
+			// strips internal_chat_message_metadata_passthrough.
+			msg = rewriteCodexEnvironmentTimezoneForRoute(account, activeRoute, msg)
+			msg = rewriteCodexWebSearchUserLocationForRoute(account, activeRoute, msg)
 		}
-		updateCodexToolNameReverseForWSFrame(c, firstClientMessage, reverse)
-		if aliased {
-			firstClientMessage = aliasedBody
+		firstMessageResponsesLite := isOpenAIResponsesLiteWebSocketPayload(msg)
+		if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, msg, account, firstMessageResponsesLite); normalizeErr != nil {
+			return nil, fmt.Errorf("normalize first websocket response.create: %w", normalizeErr)
+		} else if compatibilityChanged {
+			msg = normalized
 		}
+		if account.IsOpenAIOAuthLike() {
+			aliasedBody, reverse, aliased, aliasErr := aliasOpenAIOAuthReservedToolNamesBody(msg)
+			if aliasErr != nil {
+				return nil, aliasErr
+			}
+			updateCodexToolNameReverseForWSFrame(c, msg, reverse)
+			if aliased {
+				msg = aliasedBody
+			}
+		}
+		accountScopedFirst, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(msg, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
+		if scopeErr != nil {
+			return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", scopeErr)
+		}
+		if accountScoped {
+			msg = accountScopedFirst
+		}
+		msg = s.guardOpenAICodexWSFrameTurnState(c, account, msg)
+		return msg, nil
 	}
-	accountScopedFirst, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(firstClientMessage, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
-	if scopeErr != nil {
-		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", scopeErr)
+	preparedFirst, prepErr := prepareFirstClientMessage(route)
+	if prepErr != nil {
+		return prepErr
 	}
-	if accountScoped {
-		firstClientMessage = accountScopedFirst
-	}
-	firstClientMessage = s.guardOpenAICodexWSFrameTurnState(c, account, firstClientMessage)
+	firstClientMessage = preparedFirst
 	usageMeta := newOpenAIWSPassthroughUsageMeta(initialRequestModel, firstClientMessage)
 	updatedFirst, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, capturedSessionModel, firstClientMessage)
 	if policyErr != nil {
@@ -910,14 +932,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	proxyURL := AccountProxyURLFailClosed(account)
-
 	dialer := s.getOpenAIWSPassthroughDialer()
 	if dialer == nil {
 		return errors.New("openai ws passthrough dialer is nil")
 	}
 
 	agentTaskRecoveryTried := false
+	proxyFailoverRetries := 0
 	var upstreamConn openAIWSClientConn
 	statusCode := 0
 	var handshakeHeaders http.Header
@@ -927,11 +948,54 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
-		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
+		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, route.ProxyURL)
 		cancelDial()
 		if err == nil {
+			s.recordOpenAIProxyTransportSuccess(route)
+			routeSettled = true
+			route.IsProbe = false
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
 			break
+		}
+		if statusCode == 0 {
+			if shouldTriggerOpenAIProxyTransportFailover(ctx, err) {
+				s.recordOpenAIProxyTransportFailure(account, route, err)
+				routeSettled = true
+				route.IsProbe = false
+				if proxyFailoverRetries < maxOpenAIProxyFailoverHops {
+					nextRoute := s.resolveNextOpenAIProxyRoute(ctx, account, triedProxyIDs, route.EffectiveID)
+					if !nextRoute.Exhausted && nextRoute.EffectiveID > 0 && nextRoute.EffectiveID != route.EffectiveID {
+						if route.EffectiveID > 0 {
+							triedProxyIDs[route.EffectiveID] = struct{}{}
+						}
+						logOpenAIWSV2Passthrough(
+							"relay_dial_proxy_failover account_id=%d from_proxy_id=%d to_proxy_id=%d err=%s",
+							account.ID,
+							route.EffectiveID,
+							nextRoute.EffectiveID,
+							truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
+						)
+						route = nextRoute
+						routeSettled = false
+						effectiveAccount = route.accountView(account)
+						proxyFailoverRetries++
+						s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
+						if updatedFirst, prepErr := prepareFirstClientMessage(route); prepErr == nil {
+							if fastUpdated, _, fastErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, capturedSessionModel, updatedFirst); fastErr == nil {
+								updatedFirst = fastUpdated
+							}
+							firstClientMessage = updatedFirst
+						}
+						continue
+					}
+				}
+			} else {
+				releaseProbeIfUnsettled()
+			}
+		} else {
+			s.recordOpenAIProxyTransportSuccess(route)
+			routeSettled = true
+			route.IsProbe = false
 		}
 		var handshakeErr *openAIWSHandshakeError
 		responseBody := []byte(nil)
@@ -1066,8 +1130,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 				// Project <environment_context> timezone/date and align web_search
 				// user_location before normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig
 				// strips internal_chat_message_metadata_passthrough.
-				payload = rewriteCodexEnvironmentTimezone(account, payload)
-				payload = rewriteCodexWebSearchUserLocation(account, payload)
+				payload = rewriteCodexEnvironmentTimezoneForRoute(account, route, payload)
+				payload = rewriteCodexWebSearchUserLocationForRoute(account, route, payload)
 			}
 			responsesLite := isResponseCreate && isOpenAIResponsesLiteWebSocketPayload(payload)
 			if isResponseCreate {
@@ -1213,6 +1277,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)
 	cancelFirstWrite()
 	if firstWriteErr != nil {
+		if shouldTriggerOpenAIProxyStreamFailover(ctx, firstWriteErr) {
+			s.recordOpenAIProxyStreamFailure(ctx, account, route, firstWriteErr, openAIWSHeaderValueForLog(handshakeHeaders, "x-request-id"))
+		}
 		return wrapOpenAIWSIngressTurnError(
 			"write_upstream",
 			fmt.Errorf("write first upstream websocket request: %w", firstWriteErr),
@@ -1478,6 +1545,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 
 	turnCount := int(completedTurns.Load())
 	if relayExit == nil {
+		s.clearOpenAIProxyStreamFailure(account, route)
 		logOpenAIWSV2Passthrough(
 			"relay_completed account_id=%d request_id=%s terminal_event=%s duration_ms=%d c2u_frames=%d u2c_frames=%d dropped_frames=%d turns=%d",
 			account.ID,
@@ -1512,12 +1580,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	)
 
 	relayErr := relayExit.Err
+	if (relayExit.Stage == "read_upstream" || relayExit.Stage == "write_upstream") &&
+		!IsOpenAIWSUpstreamNormalClose(relayErr) &&
+		shouldTriggerOpenAIProxyStreamFailover(ctx, relayErr) {
+		s.recordOpenAIProxyStreamFailure(ctx, account, route, relayErr, result.RequestID)
+	}
 	var firstOutputTimeoutErr *openAIWSPassthroughFirstOutputTimeoutError
 	if errors.As(relayErr, &firstOutputTimeoutErr) {
 		deadline := firstOutputTimeoutErr.deadline
 		// The relay ran over the WebSocket transport, so a missing managed
 		// proxy is an unknown route (http.DefaultClient), not a direct one.
-		wsProxyID, wsProxyName := opsUpstreamWSProxyAttribution(account)
+		wsProxyID, wsProxyName := opsUpstreamWSProxyAttribution(effectiveAccount)
 		failoverErr := s.newOpenAIFirstOutputTimeoutError(
 			ctx,
 			c,

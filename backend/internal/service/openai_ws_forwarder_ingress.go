@@ -967,16 +967,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
+	initialRoute := s.resolveOpenAIProxyRouteReadOnly(ctx, account, nil)
+	activeProxyRoute := initialRoute
 	baseAcquireReq := openAIWSAcquireRequest{
-		Account: account,
+		Account: initialRoute.accountView(account),
 		WSURL:   wsURL,
 		Headers: wsHeaders,
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 		},
-		ProxyURL: func() string {
-			return AccountProxyURLFailClosed(account)
-		}(),
+		ProxyURL:     initialRoute.ProxyURL,
 		ForceNewConn: false,
 	}
 	pool := s.getOpenAIWSConnPool()
@@ -1037,15 +1037,75 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	agentTaskRecoveryTried := false
 	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
 	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
-		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
-		req.PreferredConnID = strings.TrimSpace(preferred)
-		req.ForcePreferredConn = forcePreferredConn
-		// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文；
-		// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
-		req.ForceNewConn = dedicatedMode || forceNewConn
-		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
-		lease, acquireErr := pool.Acquire(acquireCtx, req)
-		acquireCancel()
+		triedProxyIDs := make(map[int64]struct{})
+		route := s.resolveOpenAIProxyRoute(ctx, account, triedProxyIDs)
+		routeSettled := false
+		releaseProbeIfUnsettled := func() {
+			if !routeSettled {
+				s.releaseOpenAIProxyProbe(route)
+				routeSettled = true
+				route.IsProbe = false
+			}
+		}
+		defer releaseProbeIfUnsettled()
+		var lease *openAIWSConnLease
+		var acquireErr error
+		for proxyAttempt := 0; proxyAttempt <= maxOpenAIProxyFailoverHops; proxyAttempt++ {
+			req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
+			req.Account = route.accountView(account)
+			req.ProxyURL = route.ProxyURL
+			if proxyAttempt == 0 {
+				req.PreferredConnID = strings.TrimSpace(preferred)
+				req.ForcePreferredConn = forcePreferredConn
+				// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文；
+				// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
+				req.ForceNewConn = dedicatedMode || forceNewConn
+			} else {
+				req.PreferredConnID = ""
+				req.ForcePreferredConn = false
+				req.ForceNewConn = true
+			}
+			acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
+			lease, acquireErr = pool.Acquire(acquireCtx, req)
+			acquireCancel()
+			if acquireErr == nil {
+				s.recordOpenAIProxyTransportSuccess(route)
+				routeSettled = true
+				route.IsProbe = false
+				activeProxyRoute = route
+				baseAcquireReq.Account = req.Account
+				baseAcquireReq.ProxyURL = req.ProxyURL
+				break
+			}
+			var wsDialErr *openAIWSDialError
+			reachedUpstreamHTTP := errors.As(acquireErr, &wsDialErr) && wsDialErr != nil && wsDialErr.StatusCode != 0
+			isTransportDialErr := !reachedUpstreamHTTP &&
+				!errors.Is(acquireErr, errOpenAIWSPreferredConnUnavailable) &&
+				!errors.Is(acquireErr, errOpenAIWSConnQueueFull)
+			if isTransportDialErr && shouldTriggerOpenAIProxyTransportFailover(ctx, acquireErr) {
+				s.recordOpenAIProxyTransportFailure(account, route, acquireErr)
+				routeSettled = true
+				route.IsProbe = false
+				if proxyAttempt < maxOpenAIProxyFailoverHops && !forcePreferredConn {
+					nextRoute := s.resolveNextOpenAIProxyRoute(ctx, account, triedProxyIDs, route.EffectiveID)
+					if !nextRoute.Exhausted && nextRoute.EffectiveID > 0 && nextRoute.EffectiveID != route.EffectiveID {
+						if route.EffectiveID > 0 {
+							triedProxyIDs[route.EffectiveID] = struct{}{}
+						}
+						route = nextRoute
+						routeSettled = false
+						continue
+					}
+				}
+			} else if reachedUpstreamHTTP {
+				s.recordOpenAIProxyTransportSuccess(route)
+				routeSettled = true
+				route.IsProbe = false
+			} else {
+				releaseProbeIfUnsettled()
+			}
+			break
+		}
 		var dialErr *openAIWSDialError
 		if acquireErr != nil && s.isAgentIdentityAccount(ctx, account) && errors.As(acquireErr, &dialErr) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
@@ -1154,6 +1214,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
+			if shouldTriggerOpenAIProxyStreamFailover(ctx, err) {
+				s.recordOpenAIProxyStreamFailure(ctx, account, activeProxyRoute, err, "")
+			}
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
 				fmt.Errorf("write upstream websocket request: %w", err),
@@ -1233,6 +1296,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {
 				lease.MarkBroken()
+				if !clientDisconnected && !IsOpenAIWSUpstreamNormalClose(readErr) && shouldTriggerOpenAIProxyStreamFailover(ctx, readErr) {
+					s.recordOpenAIProxyStreamFailure(ctx, account, activeProxyRoute, readErr, responseID)
+				}
 				return nil, wrapOpenAIWSIngressTurnError(
 					"read_upstream",
 					fmt.Errorf("read upstream websocket event: %w", openAIWSMarkUpstreamNormalClose(readErr)),
@@ -1494,6 +1560,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					result.ImageInputSize = imageInputSize
 					result.ImageOutputSizes = imageCounter.Sizes()
 					result.BillingModel = imageBillingModel
+				}
+				if eventType != "response.failed" && eventType != "error" {
+					s.clearOpenAIProxyStreamFailure(account, activeProxyRoute)
 				}
 				return result, nil
 			}

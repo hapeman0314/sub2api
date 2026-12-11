@@ -137,6 +137,60 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	reqStream bool,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	triedProxyIDs := make(map[int64]struct{})
+	route := s.resolveOpenAIProxyRoute(ctx, account, triedProxyIDs)
+	for attempt := 0; attempt <= maxOpenAIProxyFailoverHops; attempt++ {
+		allowProxyRetry := attempt < maxOpenAIProxyFailoverHops
+		res, err := s.forwardOpenAIPassthroughWithRoute(
+			ctx, c, account, body, canonicalImageIntentBody, reqModel,
+			attemptImageIntentInvalidated, reasoningEffort, reqStream, startTime,
+			route, triedProxyIDs, allowProxyRetry,
+		)
+		var retrySig *openAIProxyFailoverRetrySignal
+		if errors.As(err, &retrySig) && retrySig != nil && !retrySig.nextRoute.Exhausted {
+			if retrySig.failedProxyID > 0 {
+				triedProxyIDs[retrySig.failedProxyID] = struct{}{}
+			}
+			route = retrySig.nextRoute
+			continue
+		}
+		return res, err
+	}
+	return nil, errors.New("openai passthrough proxy failover attempts exhausted")
+}
+
+func (s *OpenAIGatewayService) forwardOpenAIPassthroughWithRoute(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	canonicalImageIntentBody []byte,
+	reqModel string,
+	attemptImageIntentInvalidated bool,
+	reasoningEffort *string,
+	reqStream bool,
+	startTime time.Time,
+	route openAIProxyRoute,
+	triedProxyIDs map[int64]struct{},
+	allowProxyRetry bool,
+) (*OpenAIForwardResult, error) {
+	effectiveAccount := route.accountView(account)
+	routeSettled := false
+	releaseProbeIfUnsettled := func() {
+		if !routeSettled {
+			s.releaseOpenAIProxyProbe(route)
+			routeSettled = true
+			route.IsProbe = false
+		}
+	}
+	defer releaseProbeIfUnsettled()
+	setOpenAIProxyFailoverAttempt(c, openAIProxyFailoverAttempt{
+		account:          account,
+		route:            route,
+		triedProxyIDs:    triedProxyIDs,
+		outputSizeBefore: OpenAICompactKeepaliveAdjustedWrittenSize(c),
+		allowProxyRetry:  allowProxyRetry,
+	})
 	requestedModel := reqModel
 	upstreamPassthroughModel := ""
 	if isOpenAIResponsesCompactPath(c) {
@@ -153,12 +207,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	if account != nil && account.UsesOpenAICodexProtocol() {
-		s.maybeRefreshCodexWireTimezone(ctx, account)
+		s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
 		// Project <environment_context> timezone/date and align web_search
 		// user_location before normalizeOpenAIPassthroughOAuthBody strips
 		// internal_chat_message_metadata_passthrough.
-		body = rewriteCodexEnvironmentTimezone(account, body)
-		body = rewriteCodexWebSearchUserLocation(account, body)
+		body = rewriteCodexEnvironmentTimezoneForRoute(account, route, body)
+		body = rewriteCodexWebSearchUserLocationForRoute(account, route, body)
 		if isOpenAICodexModel(reqModel) && !gjson.GetBytes(body, "instructions").Exists() {
 			nextBody, setErr := sjson.SetBytes(body, "instructions", defaultCodexSynthInstructions(reqModel))
 			if setErr != nil {
@@ -347,8 +401,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		return nil, err
 	}
 
-	proxyURL := AccountProxyURLFailClosed(account)
-
 	if c != nil {
 		c.Set("openai_passthrough", true)
 	}
@@ -377,13 +429,38 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		upstreamStart := time.Now()
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+		setOpenAIProxyFailoverAttempt(c, openAIProxyFailoverAttempt{
+			account:          account,
+			route:            route,
+			triedProxyIDs:    triedProxyIDs,
+			outputSizeBefore: attemptOutputSizeBefore,
+			allowProxyRetry:  allowProxyRetry,
+		})
+		resp, err = s.doOpenAIUpstreamOnRoute(ctx, upstreamReq, route, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if shouldTriggerOpenAIProxyTransportFailover(ctx, err) {
+				retrySig := s.handleOpenAIProxyTransportFailure(
+					ctx, c, account, route, triedProxyIDs, attemptOutputSizeBefore, allowProxyRetry, err,
+				)
+				routeSettled = true
+				route.IsProbe = false
+				if retrySig != nil {
+					return nil, retrySig
+				}
+			} else {
+				releaseProbeIfUnsettled()
+			}
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
 			// a failover so the handler switches to a healthy account.
-			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
+			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, effectiveAccount, err, true)
 		}
+		routeSettled = true
+		route.IsProbe = false
 		if resp.StatusCode >= 400 {
 			// Peek only to identify an invalid task. Restore the body so the existing
 			// passthrough error handling sees the same response after recovery fails.
@@ -448,8 +525,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		if reqStream {
-			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel)
+			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, effectiveAccount, startTime, reqModel, actualModel)
 			if handleErr != nil {
+				var proxyRetrySig *openAIProxyFailoverRetrySignal
+				if errors.As(handleErr, &proxyRetrySig) && proxyRetrySig != nil {
+					_ = resp.Body.Close()
+					return nil, handleErr
+				}
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
@@ -475,7 +557,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
 		} else {
-			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
+			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, effectiveAccount, reqModel, actualModel)
 			if handleErr != nil {
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
@@ -492,6 +574,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 						return nil, s.handleFailoverErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
 					}
 					return nil, s.handleErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
+				}
+				if retrySig := s.handleOpenAIProxyPreOutputStreamFailure(
+					ctx, c, account, route, triedProxyIDs, attemptOutputSizeBefore, allowProxyRetry, handleErr, resp.Header.Get("x-request-id"),
+				); retrySig != nil {
+					_ = resp.Body.Close()
+					return nil, retrySig
 				}
 				_ = resp.Body.Close()
 				return nil, handleErr
@@ -2605,9 +2693,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 	ensureResponseFailedTerminal()
+	proxyRoute := getOpenAIProxyRoute(c, account)
+	primaryAccount := getOpenAIProxyPrimaryAccount(c, account)
 	if err := documentScanner.Err(); err != nil {
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
-			s.clearOpenAIProxyStreamDisconnect(account)
+			s.clearOpenAIProxyStreamFailure(primaryAccount, proxyRoute)
 			return resultWithUsage(), nil
 		}
 		if sawFailedEvent {
@@ -2621,6 +2711,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return resultWithUsage(), err
 		}
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			if retrySig := s.tryOpenAIProxyPreOutputStreamFailoverFromContext(ctx, c, primaryAccount, err, upstreamRequestID); retrySig != nil {
+				return resultWithUsage(), retrySig
+			}
 			msg := "OpenAI stream disconnected before completion"
 			if errText := strings.TrimSpace(err.Error()); errText != "" {
 				msg += ": " + errText
@@ -2631,7 +2724,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if clientDisconnected {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", err)
 		}
-		s.recordOpenAIProxyStreamDisconnect(account, err, upstreamRequestID)
+		s.recordOpenAIProxyStreamFailure(ctx, primaryAccount, proxyRoute, err, upstreamRequestID)
 		logger.LegacyPrintf("service.openai_gateway",
 			"[OpenAI passthrough] 流读取异常中断: account=%d request_id=%s err=%v",
 			account.ID,
@@ -2650,14 +2743,17 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			zap.String("upstream_request_id", upstreamRequestID),
 		).Info("OpenAI passthrough 上游流在未收到 [DONE] 时结束，疑似断流")
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			if retrySig := s.tryOpenAIProxyPreOutputStreamFailoverFromContext(ctx, c, primaryAccount, ErrOpenAIUpstreamStreamTruncated, upstreamRequestID); retrySig != nil {
+				return resultWithUsage(), retrySig
+			}
 			return resultWithUsage(),
 				s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, nil, "OpenAI stream ended before a terminal event")
 		}
-		s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
+		s.recordOpenAIProxyStreamFailure(ctx, primaryAccount, proxyRoute, ErrOpenAIUpstreamStreamTruncated, upstreamRequestID)
 		return resultWithUsage(), errors.New("stream usage incomplete: missing terminal event")
 	}
 	if (sawDone || sawTerminalEvent) && !sawFailedEvent {
-		s.clearOpenAIProxyStreamDisconnect(account)
+		s.clearOpenAIProxyStreamFailure(primaryAccount, proxyRoute)
 	}
 	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
 

@@ -37,6 +37,53 @@ var codexWireTimezoneLookupURLs = []string{
 // proxy tag) across concurrent requests for 5 minutes.
 var codexWireTimezoneInFlight = gocache.New(5*time.Minute, time.Minute)
 
+const maxCodexWireProxyGeoCacheEntries = 4096
+
+// codexWireProxyGeoCache stores resolved exit timezone and geo metadata keyed
+// by proxyTag so runtime backup proxy failover aligns payloads to the backup
+// exit IP without mutating persisted account.Extra fields.
+var codexWireProxyGeoCache = gocache.New(codexWireTimezoneResolveTTL, 10*time.Minute)
+
+func setCodexWireProxyGeoCache(proxyTag string, exit codexWireExit) {
+	if proxyTag == "" {
+		return
+	}
+	if _, err := codexWireTimezoneLocation(exit.timezone); err != nil {
+		return
+	}
+	if _, exists := codexWireProxyGeoCache.Get(proxyTag); !exists && codexWireProxyGeoCache.ItemCount() >= maxCodexWireProxyGeoCacheEntries {
+		codexWireProxyGeoCache.DeleteExpired()
+		if codexWireProxyGeoCache.ItemCount() >= maxCodexWireProxyGeoCacheEntries {
+			var oldestKey string
+			var oldestExp int64
+			hasOldest := false
+			for key, item := range codexWireProxyGeoCache.Items() {
+				if !hasOldest || item.Expiration < oldestExp {
+					oldestKey = key
+					oldestExp = item.Expiration
+					hasOldest = true
+				}
+			}
+			if hasOldest {
+				codexWireProxyGeoCache.Delete(oldestKey)
+			}
+		}
+	}
+	codexWireProxyGeoCache.Set(proxyTag, exit, gocache.DefaultExpiration)
+}
+
+func getCodexWireProxyGeoCache(proxyTag string) (codexWireExit, bool) {
+	if proxyTag == "" {
+		return codexWireExit{}, false
+	}
+	raw, ok := codexWireProxyGeoCache.Get(proxyTag)
+	if !ok {
+		return codexWireExit{}, false
+	}
+	exit, valid := raw.(codexWireExit)
+	return exit, valid
+}
+
 // codexWireTimezoneHTTPClientFactory creates a fail-closed HTTP client routed
 // through proxyURL. Overridden in unit tests.
 var codexWireTimezoneHTTPClientFactory = func(proxyURL string) (*http.Client, error) {
@@ -66,16 +113,7 @@ func (e codexWireLookupStatusError) Error() string {
 var errCodexWireEmptyTimezone = errors.New("exit timezone lookup returned no timezone")
 
 func (s *OpenAIGatewayService) codexWireTimezoneProxyRepo() ProxyRepository {
-	if s == nil {
-		return nil
-	}
-	if s.openAITokenProvider != nil && s.openAITokenProvider.openAIOAuthService != nil && s.openAITokenProvider.openAIOAuthService.proxyRepo != nil {
-		return s.openAITokenProvider.openAIOAuthService.proxyRepo
-	}
-	if s.settingService != nil && s.settingService.proxyRepo != nil {
-		return s.settingService.proxyRepo
-	}
-	return nil
+	return s.openAIProxyRepo()
 }
 
 func codexWireTimezoneInFlightKey(account *Account) string {
@@ -127,6 +165,75 @@ func (s *OpenAIGatewayService) maybeRefreshCodexWireTimezone(ctx context.Context
 	}()
 }
 
+// maybeRefreshCodexWireTimezoneForRoute refreshes exit-IP geo metadata for the
+// active proxy route. Primary routes keep the existing DB-backed account.Extra
+// refresh; failover routes populate only the in-memory per-proxy geo cache so
+// transient backup usage never overwrites persisted primary geo on account.Extra.
+func (s *OpenAIGatewayService) maybeRefreshCodexWireTimezoneForRoute(ctx context.Context, account *Account, route openAIProxyRoute) {
+	if s == nil || account == nil {
+		return
+	}
+	if !route.IsFailover {
+		s.maybeRefreshCodexWireTimezone(ctx, account)
+		return
+	}
+	if s.accountRepo == nil || account.ID <= 0 {
+		return
+	}
+	if !codexWireTimezoneEnabled(account) {
+		return
+	}
+	if manual := strings.TrimSpace(account.GetExtraString(codexWireTimezoneExtraKey)); manual != "" {
+		if _, err := codexWireTimezoneLocation(manual); err == nil {
+			return
+		}
+	}
+	if route.EffectiveProxy == nil || route.EffectiveID <= 0 {
+		return
+	}
+	proxyURL := strings.TrimSpace(route.ProxyURL)
+	if proxyURL == "" || proxyURL == FailClosedProxyURL {
+		return
+	}
+	if s.openAIProxyRepo() == nil {
+		return
+	}
+	effectiveTag := codexWireRouteProxyTag(route)
+	if effectiveTag == "" {
+		return
+	}
+	if _, ok := getCodexWireProxyGeoCache(effectiveTag); ok {
+		return
+	}
+	if err := codexWireTimezoneInFlight.Add("proxy_geo|"+effectiveTag, true, gocache.DefaultExpiration); err != nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	effectiveID := route.EffectiveID
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), codexWireTimezoneRefreshTimeout)
+	go func() {
+		defer cancel()
+		defer func() { _ = recover() }()
+		exit, err := lookupCodexWireTimezone(bgCtx, proxyURL)
+		if err != nil {
+			slog.Warn("codex_wire_proxy_geo_lookup_failed",
+				"proxy_id", effectiveID, "error", redactCodexWireProxyError(err, proxyURL))
+			return
+		}
+		if _, err := codexWireTimezoneLocation(exit.timezone); err != nil {
+			slog.Warn("codex_wire_proxy_geo_lookup_invalid",
+				"proxy_id", effectiveID, "timezone", exit.timezone)
+			return
+		}
+		setCodexWireProxyGeoCache(effectiveTag, exit)
+		slog.Info("codex_wire_proxy_geo_resolved",
+			"proxy_id", effectiveID, "timezone", exit.timezone, "exit_ip", exit.ip,
+			"city", exit.city, "region", exit.region, "country", exit.country)
+	}()
+}
+
 // resolveCodexWireTimezoneOnce reloads the account, resolves its bound proxy
 // fail-closed, queries ipinfo, and persists the exit timezone and geo fields.
 func resolveCodexWireTimezoneOnce(ctx context.Context, accountRepo AccountRepository, proxyRepo ProxyRepository, accountID int64) {
@@ -163,6 +270,7 @@ func resolveCodexWireTimezoneOnce(ctx context.Context, accountRepo AccountReposi
 		slog.Warn("codex_wire_timezone_lookup_invalid", "account_id", accountID, "timezone", exit.timezone)
 		return
 	}
+	setCodexWireProxyGeoCache(proxyTag, exit)
 	if err := accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
 		slog.Warn("codex_wire_timezone_persist_failed", "account_id", accountID, "error", err)
 		return
@@ -213,6 +321,7 @@ func forceResolveCodexWireTimezone(
 			"account_id", account.ID, "timezone", exit.timezone)
 		return codexWireExit{}, "", nil, fmt.Errorf("%w: exit IP lookup returned an invalid timezone", ErrCodexWireGeoRefreshFailed)
 	}
+	setCodexWireProxyGeoCache(proxyTag, exit)
 	if err := accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
 		slog.Error("codex_wire_timezone_force_refresh_persist_failed",
 			"account_id", account.ID, "error", err)

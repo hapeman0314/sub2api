@@ -108,6 +108,56 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
 ) (*OpenAIForwardResult, error) {
+	triedProxyIDs := make(map[int64]struct{})
+	route := s.resolveOpenAIProxyRoute(ctx, account, triedProxyIDs)
+	for attempt := 0; attempt <= maxOpenAIProxyFailoverHops; attempt++ {
+		allowProxyRetry := attempt < maxOpenAIProxyFailoverHops
+		res, err := s.forwardAsChatCompletionsWithRoute(
+			ctx, c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated,
+			route, triedProxyIDs, allowProxyRetry,
+		)
+		var retrySig *openAIProxyFailoverRetrySignal
+		if errors.As(err, &retrySig) && retrySig != nil && !retrySig.nextRoute.Exhausted {
+			if retrySig.failedProxyID > 0 {
+				triedProxyIDs[retrySig.failedProxyID] = struct{}{}
+			}
+			route = retrySig.nextRoute
+			continue
+		}
+		return res, err
+	}
+	return nil, errors.New("openai chat completions proxy failover attempts exhausted")
+}
+
+func (s *OpenAIGatewayService) forwardAsChatCompletionsWithRoute(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	promptCacheKey string,
+	defaultMappedModel string,
+	compatPromptCacheTenantIsolated bool,
+	route openAIProxyRoute,
+	triedProxyIDs map[int64]struct{},
+	allowProxyRetry bool,
+) (*OpenAIForwardResult, error) {
+	effectiveAccount := route.accountView(account)
+	routeSettled := false
+	releaseProbeIfUnsettled := func() {
+		if !routeSettled {
+			s.releaseOpenAIProxyProbe(route)
+			routeSettled = true
+			route.IsProbe = false
+		}
+	}
+	defer releaseProbeIfUnsettled()
+	setOpenAIProxyFailoverAttempt(c, openAIProxyFailoverAttempt{
+		account:          account,
+		route:            route,
+		triedProxyIDs:    triedProxyIDs,
+		outputSizeBefore: OpenAICompactKeepaliveAdjustedWrittenSize(c),
+		allowProxyRetry:  allowProxyRetry,
+	})
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -118,7 +168,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
-	s.maybeRefreshCodexWireTimezone(ctx, account)
+	s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
 
 	restrictionResult := s.detectCodexClientRestriction(c, account, body)
 	logCodexCLIOnlyDetection(ctx, c, account, getAPIKeyIDFromContext(c), restrictionResult, body)
@@ -134,6 +184,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 
 	if account.Platform == PlatformGrok {
+		releaseProbeIfUnsettled()
 		if account.IsGrokOAuth() {
 			if eligible, reason := grokChatResponsesBridgeEligibility(body); eligible {
 				return s.forwardGrokChatCompletionsViaResponses(ctx, c, account, body, promptCacheKey, defaultMappedModel)
@@ -168,12 +219,14 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	switch s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel) {
 	case APIProtocolAnthropic:
+		releaseProbeIfUnsettled()
 		if convertResponsesShape {
 			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
 		}
 		// CC 入站经 CC→Responses→Anthropic 转换链直通供应商原生 Anthropic 端点。
 		return s.forwardChatCompletionsViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
 	case APIProtocolChatCompletions:
+		releaseProbeIfUnsettled()
 		if convertResponsesShape {
 			chatBody, err := s.convertResponsesShapedChatBody(body)
 			if err != nil {
@@ -314,9 +367,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		// applyCodexOAuthTransformWithOptions strips
 		// internal_chat_message_metadata_passthrough.
 		if isResponsesShape {
-			responsesBody = rewriteCodexEnvironmentTimezone(account, responsesBody)
+			responsesBody = rewriteCodexEnvironmentTimezoneForRoute(account, route, responsesBody)
 		}
-		responsesBody = rewriteCodexWebSearchUserLocation(account, responsesBody)
+		responsesBody = rewriteCodexWebSearchUserLocationForRoute(account, route, responsesBody)
 		var reqBody map[string]any
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -443,11 +496,35 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 
 	// 7. Send request
-	proxyURL := AccountProxyURLFailClosed(account)
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+	setOpenAIProxyFailoverAttempt(c, openAIProxyFailoverAttempt{
+		account:          account,
+		route:            route,
+		triedProxyIDs:    triedProxyIDs,
+		outputSizeBefore: attemptOutputSizeBefore,
+		allowProxyRetry:  allowProxyRetry,
+	})
+	resp, err := s.doOpenAIUpstreamOnRoute(ctx, upstreamReq, route, account)
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if shouldTriggerOpenAIProxyTransportFailover(ctx, err) {
+			retrySig := s.handleOpenAIProxyTransportFailure(
+				ctx, c, account, route, triedProxyIDs, attemptOutputSizeBefore, allowProxyRetry, err,
+			)
+			routeSettled = true
+			route.IsProbe = false
+			if retrySig != nil {
+				return nil, retrySig
+			}
+		} else {
+			releaseProbeIfUnsettled()
+		}
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, effectiveAccount, err, false)
 	}
+	routeSettled = true
+	route.IsProbe = false
 	defer func() {
 		cancelUpstream()
 		_ = resp.Body.Close()
@@ -501,9 +578,13 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	var result *OpenAIForwardResult
 	var handleErr error
 	if clientStream {
-		result, handleErr = s.handleChatStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body))
+		result, handleErr = s.handleChatStreamingResponse(resp, c, effectiveAccount, originalModel, billingModel, upstreamModel, startTime, len(body))
 	} else {
-		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, effectiveAccount, originalModel, billingModel, upstreamModel, startTime)
+	}
+	var proxyRetrySig *openAIProxyFailoverRetrySignal
+	if errors.As(handleErr, &proxyRetrySig) && proxyRetrySig != nil {
+		return nil, handleErr
 	}
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 
@@ -759,14 +840,30 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
+	var reqCtx context.Context
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
+	primaryAccount := getOpenAIProxyPrimaryAccount(c, account)
+	proxyRoute := getOpenAIProxyRoute(c, account)
+
 	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
 	if err != nil {
+		if retrySig := s.tryOpenAIProxyPreOutputStreamFailoverFromContext(reqCtx, c, primaryAccount, err, requestID); retrySig != nil {
+			return nil, retrySig
+		}
 		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
 	}
 
 	if finalResponse == nil {
+		if retrySig := s.tryOpenAIProxyPreOutputStreamFailoverFromContext(reqCtx, c, primaryAccount, ErrOpenAIUpstreamStreamTruncated, requestID); retrySig != nil {
+			return nil, retrySig
+		}
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
+	}
+	if strings.TrimSpace(finalResponse.Status) != "failed" {
+		s.clearOpenAIProxyStreamFailure(primaryAccount, proxyRoute)
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -1225,6 +1322,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if !clientDisconnected {
 			c.Writer.Flush()
 		}
+		s.clearOpenAIProxyStreamFailure(getOpenAIProxyPrimaryAccount(c, account), getOpenAIProxyRoute(c, account))
 		logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, &usage, terminalEventType, clientDisconnected)
 		return resultWithUsage(), nil
 	}
@@ -1237,7 +1335,44 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			)
 		}
 	}
+	handleStreamReadFailure := func(err error) (*OpenAIForwardResult, error) {
+		handleScanErr(err)
+		if !clientDisconnected {
+			var reqCtx context.Context
+			if c != nil && c.Request != nil {
+				reqCtx = c.Request.Context()
+			}
+			primaryAccount := getOpenAIProxyPrimaryAccount(c, account)
+			proxyRoute := getOpenAIProxyRoute(c, account)
+			if !clientOutputStarted {
+				if retrySig := s.tryOpenAIProxyPreOutputStreamFailoverFromContext(reqCtx, c, primaryAccount, err, requestID); retrySig != nil {
+					return resultWithUsage(), retrySig
+				}
+			} else {
+				s.recordOpenAIProxyStreamFailure(reqCtx, primaryAccount, proxyRoute, err, requestID)
+			}
+		}
+		if clientDisconnected || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
+		}
+		return resultWithUsage(), newOpenAIUpstreamStreamReadError(err)
+	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+		if !clientDisconnected {
+			var reqCtx context.Context
+			if c != nil && c.Request != nil {
+				reqCtx = c.Request.Context()
+			}
+			primaryAccount := getOpenAIProxyPrimaryAccount(c, account)
+			proxyRoute := getOpenAIProxyRoute(c, account)
+			if !clientOutputStarted {
+				if retrySig := s.tryOpenAIProxyPreOutputStreamFailoverFromContext(reqCtx, c, primaryAccount, ErrOpenAIUpstreamStreamTruncated, requestID); retrySig != nil {
+					return resultWithUsage(), retrySig
+				}
+			} else {
+				s.recordOpenAIProxyStreamFailure(reqCtx, primaryAccount, proxyRoute, ErrOpenAIUpstreamStreamTruncated, requestID)
+			}
+		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
@@ -1271,11 +1406,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			handleScanErr(err)
-			if clientDisconnected || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
-			}
-			return resultWithUsage(), newOpenAIUpstreamStreamReadError(err)
+			return handleStreamReadFailure(err)
 		}
 		if frame, ok := parser.Finish(); ok {
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
@@ -1354,11 +1485,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				return missingTerminalErr()
 			}
 			if ev.err != nil {
-				handleScanErr(ev.err)
-				if clientDisconnected || errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
-					return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)
-				}
-				return resultWithUsage(), newOpenAIUpstreamStreamReadError(ev.err)
+				return handleStreamReadFailure(ev.err)
 			}
 			lastDataAt = time.Now()
 			line := ev.line

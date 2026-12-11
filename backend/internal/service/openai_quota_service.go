@@ -128,6 +128,10 @@ type OpenAIQuotaResetResult struct {
 // rustls TLS fingerprint for ChatGPT Codex backend endpoints (e.g. /wham/usage).
 type CodexBackendClientFactory func(proxyURL string) (*req.Client, error)
 
+type openAIQuotaProxyRouteResolver interface {
+	ResolveOpenAIProxyAccountView(ctx context.Context, account *Account) (*Account, string)
+}
+
 // OpenAIQuotaService queries and consumes ChatGPT/Codex rate-limit reset credits
 // for OpenAI OAuth accounts. In production it uses codexClientFactory (non-browser
 // HTTP/2 + Codex rustls TLS fingerprint), falling back to privacyClientFactory
@@ -141,6 +145,7 @@ type OpenAIQuotaService struct {
 	referralClient       OpenAIReferralClient
 	agentIdentityTaskMu  sync.Mutex
 	agentIdentityWS      agentIdentityWSConnectionInvalidator
+	proxyRouteResolver   openAIQuotaProxyRouteResolver
 }
 
 // NewOpenAIQuotaService constructs a quota service. token provider is required —
@@ -545,19 +550,26 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 	// fall back to a direct connection if lookup fails or the proxy URL is empty/invalid.
 	if account.ProxyID != nil {
 		var rawProxyURL string
-		switch {
-		case account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == *account.ProxyID):
-			rawProxyURL = account.Proxy.URL()
-		case s.proxyRepo != nil:
-			proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-			if perr != nil || proxy == nil || (proxy.ID != 0 && proxy.ID != *account.ProxyID) {
-				slog.Warn("openai_quota_proxy_lookup_failed", "account_id", account.ID, "proxy_id", *account.ProxyID, "error", perr)
+		if s.proxyRouteResolver != nil {
+			if _, routedURL := s.proxyRouteResolver.ResolveOpenAIProxyAccountView(ctx, account); routedURL != "" && routedURL != FailClosedProxyURL {
+				rawProxyURL = routedURL
+			}
+		}
+		if rawProxyURL == "" {
+			switch {
+			case account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == *account.ProxyID):
+				rawProxyURL = account.Proxy.URL()
+			case s.proxyRepo != nil:
+				proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID)
+				if perr != nil || proxy == nil || (proxy.ID != 0 && proxy.ID != *account.ProxyID) {
+					slog.Warn("openai_quota_proxy_lookup_failed", "account_id", account.ID, "proxy_id", *account.ProxyID, "error", perr)
+					return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "account proxy is unavailable")
+				}
+				rawProxyURL = proxy.URL()
+			default:
+				slog.Warn("openai_quota_proxy_repo_missing", "account_id", account.ID, "proxy_id", *account.ProxyID)
 				return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "account proxy is unavailable")
 			}
-			rawProxyURL = proxy.URL()
-		default:
-			slog.Warn("openai_quota_proxy_repo_missing", "account_id", account.ID, "proxy_id", *account.ProxyID)
-			return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_PROXY_UNAVAILABLE", "account proxy is unavailable")
 		}
 		trimmedProxyURL, _, parseErr := proxyurl.Parse(rawProxyURL)
 		if parseErr != nil || trimmedProxyURL == "" {

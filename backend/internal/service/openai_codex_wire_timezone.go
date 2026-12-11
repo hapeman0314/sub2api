@@ -110,6 +110,44 @@ func codexWireTimezoneName(account *Account) string {
 	return codexWireTimezoneNameForProxyTag(account, codexWireTimezoneProxyTag(account))
 }
 
+func codexWireRouteProxyTag(route openAIProxyRoute) string {
+	if route.EffectiveID <= 0 {
+		return ""
+	}
+	id := route.EffectiveID
+	return codexWireTimezoneProxyTagFor(&id, route.ProxyURL)
+}
+
+// codexWireTimezoneNameForRoute returns the effective outbound IANA timezone
+// for the active proxy route. A valid manual override on account.Extra still
+// wins; on backup failover, auto-resolved timezone comes strictly from the
+// in-memory per-proxy geo cache (never leaking stale primary timezone).
+func codexWireTimezoneNameForRoute(account *Account, route openAIProxyRoute) string {
+	if !codexWireTimezoneEnabled(account) {
+		return ""
+	}
+	if manual := strings.TrimSpace(account.GetExtraString(codexWireTimezoneExtraKey)); manual != "" {
+		if _, err := codexWireTimezoneLocation(manual); err == nil {
+			return manual
+		}
+	}
+	if !route.IsFailover {
+		return codexWireTimezoneName(account)
+	}
+	exit, ok := getCodexWireProxyGeoCache(codexWireRouteProxyTag(route))
+	if !ok {
+		return ""
+	}
+	name := strings.TrimSpace(exit.timezone)
+	if name == "" {
+		return ""
+	}
+	if _, err := codexWireTimezoneLocation(name); err != nil {
+		return ""
+	}
+	return name
+}
+
 func codexWireTimezoneNameForProxyTag(account *Account, proxyTag string) string {
 	if !codexWireTimezoneEnabled(account) {
 		return ""
@@ -149,6 +187,13 @@ func rewriteCodexEnvironmentTimezone(account *Account, body []byte) []byte {
 		return body
 	}
 	return rewriteCodexEnvironmentTimezoneWithName(codexWireTimezoneName(account), body)
+}
+
+func rewriteCodexEnvironmentTimezoneForRoute(account *Account, route openAIProxyRoute, body []byte) []byte {
+	if len(body) == 0 || !codexWireTimezoneEnabled(account) {
+		return body
+	}
+	return rewriteCodexEnvironmentTimezoneWithName(codexWireTimezoneNameForRoute(account, route), body)
 }
 
 // rewriteCodexEnvironmentTimezoneWithName performs zero-remarshal projection on

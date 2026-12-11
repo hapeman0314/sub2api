@@ -199,22 +199,74 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		account.ProxyID != nil && account.Proxy != nil,
 	)
 
-	acquireCtx, acquireCancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
-	defer acquireCancel()
-
-	lease, err := s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
-		Account: account,
-		WSURL:   wsURL,
-		Headers: wsHeaders,
-		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
-			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
-		},
-		PreferredConnID: preferredConnID,
-		ForceNewConn:    forceNewConn,
-		ProxyURL: func() string {
-			return AccountProxyURLFailClosed(account)
-		}(),
-	})
+	triedProxyIDs := make(map[int64]struct{})
+	route := s.resolveOpenAIProxyRoute(ctx, account, triedProxyIDs)
+	routeSettled := false
+	releaseProbeIfUnsettled := func() {
+		if !routeSettled {
+			s.releaseOpenAIProxyProbe(route)
+			routeSettled = true
+			route.IsProbe = false
+		}
+	}
+	defer releaseProbeIfUnsettled()
+	var lease *openAIWSConnLease
+	for proxyAttempt := 0; proxyAttempt <= maxOpenAIProxyFailoverHops; proxyAttempt++ {
+		effectiveAccount := route.accountView(account)
+		reqPreferredConnID := preferredConnID
+		reqForceNewConn := forceNewConn
+		if proxyAttempt > 0 {
+			reqPreferredConnID = ""
+			reqForceNewConn = true
+		}
+		acquireCtx, acquireCancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
+		lease, err = s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
+			Account: effectiveAccount,
+			WSURL:   wsURL,
+			Headers: wsHeaders,
+			HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
+				return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
+			},
+			PreferredConnID: reqPreferredConnID,
+			ForceNewConn:    reqForceNewConn,
+			ProxyURL:        route.ProxyURL,
+		})
+		acquireCancel()
+		if err == nil {
+			s.recordOpenAIProxyTransportSuccess(route)
+			routeSettled = true
+			route.IsProbe = false
+			break
+		}
+		var wsDialErr *openAIWSDialError
+		reachedUpstreamHTTP := errors.As(err, &wsDialErr) && wsDialErr != nil && wsDialErr.StatusCode != 0
+		isTransportDialErr := !reachedUpstreamHTTP &&
+			!errors.Is(err, errOpenAIWSPreferredConnUnavailable) &&
+			!errors.Is(err, errOpenAIWSConnQueueFull)
+		if isTransportDialErr && shouldTriggerOpenAIProxyTransportFailover(ctx, err) {
+			s.recordOpenAIProxyTransportFailure(account, route, err)
+			routeSettled = true
+			route.IsProbe = false
+			if proxyAttempt < maxOpenAIProxyFailoverHops {
+				nextRoute := s.resolveNextOpenAIProxyRoute(ctx, account, triedProxyIDs, route.EffectiveID)
+				if !nextRoute.Exhausted && nextRoute.EffectiveID > 0 && nextRoute.EffectiveID != route.EffectiveID {
+					if route.EffectiveID > 0 {
+						triedProxyIDs[route.EffectiveID] = struct{}{}
+					}
+					route = nextRoute
+					routeSettled = false
+					continue
+				}
+			}
+		} else if reachedUpstreamHTTP {
+			s.recordOpenAIProxyTransportSuccess(route)
+			routeSettled = true
+			route.IsProbe = false
+		} else {
+			releaseProbeIfUnsettled()
+		}
+		break
+	}
 	if err != nil {
 		var agentDialErr *openAIWSDialError
 		if s.isAgentIdentityAccount(ctx, account) && errors.As(err, &agentDialErr) && isAgentIdentityTaskInvalidWSDialError(agentDialErr) && agentTaskRecoveryTried != nil && !*agentTaskRecoveryTried {
@@ -341,6 +393,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	if err := lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
+		if shouldTriggerOpenAIProxyStreamFailover(ctx, err) {
+			s.recordOpenAIProxyStreamFailure(ctx, account, route, err, "")
+		}
 		logOpenAIWSModeInfo(
 			"write_request_fail account_id=%d conn_id=%s cause=%s payload_bytes=%d",
 			account.ID,
@@ -598,6 +653,9 @@ readLoop:
 					continue
 				}
 				break
+			}
+			if !IsOpenAIWSUpstreamNormalClose(readErr) && shouldTriggerOpenAIProxyStreamFailover(ctx, readErr) {
+				s.recordOpenAIProxyStreamFailure(ctx, account, route, readErr, "")
 			}
 			if !wroteDownstream {
 				return nil, wrapOpenAIWSFallback(classifyOpenAIWSReadFallbackReason(readErr), readErr)

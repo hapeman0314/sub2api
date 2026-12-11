@@ -1,0 +1,1283 @@
+package service
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
+	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+)
+
+const (
+	defaultOpenAIProxyFailoverTransportThreshold = 1
+	defaultOpenAIProxyFailoverStreamThreshold    = 1
+	defaultOpenAIProxyFailoverFailureWindow      = time.Minute
+	defaultOpenAIProxyFailoverTTL                = 5 * time.Minute
+	defaultOpenAIProxyFailoverMaxTTL             = 30 * time.Minute
+	defaultOpenAIProxyFailoverProbeLease         = 30 * time.Second
+	defaultOpenAIProxyFailoverMaxEntries         = 4096
+	defaultOpenAIProxyFailoverStreamCollapse     = 3 * time.Second
+	defaultOpenAIProxyFailoverLookupTTL          = 30 * time.Second
+	defaultOpenAIProxyFailoverLookupMaxEntries   = 4096
+	openAIProxyFailoverLookupTimeout             = 3 * time.Second
+	maxOpenAIProxyFailoverHops                   = 4
+
+	openAIProxyRouteContextKey           = "openai_proxy_route"
+	openAIProxyFailoverAttemptContextKey = "openai_proxy_failover_attempt"
+)
+
+type openAIProxyFailureKind uint8
+
+const (
+	openAIProxyFailureKindTransport openAIProxyFailureKind = iota
+	openAIProxyFailureKindStream
+)
+
+type openAIProxyPrimaryState uint8
+
+const (
+	openAIProxyPrimaryClosed openAIProxyPrimaryState = iota
+	openAIProxyPrimaryOpen
+	openAIProxyPrimaryProbe
+)
+
+type openAIProxyFailoverSettings struct {
+	disabled                  bool
+	transportFailureThreshold int
+	streamFailureThreshold    int
+	failureWindow             time.Duration
+	failoverTTL               time.Duration
+	maxFailoverTTL            time.Duration
+	probeLease                time.Duration
+	streamCollapseInterval    time.Duration
+	maxEntries                int
+	lookupTTL                 time.Duration
+}
+
+type openAIProxyFailoverEntry struct {
+	transportFailures int
+	streamFailures    int
+	windowStart       time.Time
+	lastStreamFailAt  time.Time
+	failoverUntil     time.Time
+	consecutiveTrips  int
+	probing           bool
+	probeLeaseUntil   time.Time
+	lastTouched       time.Time
+}
+
+type openAIProxyCacheEntry struct {
+	proxy     *Proxy
+	found     bool
+	expiresAt time.Time
+}
+
+// openAIProxyRoute describes the resolved proxy path for a single upstream
+// attempt. ProxyURL is always fail-closed (never "" when account.ProxyID != nil).
+type openAIProxyRoute struct {
+	PrimaryProxyID int64
+	EffectiveProxy *Proxy
+	EffectiveID    int64
+	ProxyURL       string
+	IsFailover     bool
+	IsProbe        bool
+	ProbeProxyID   int64
+	Exhausted      bool
+}
+
+// accountView returns a shallow clone of account pointing at the effective
+// proxy when failover occurred (or when account.Proxy was not preloaded), so
+// callers never mutate shared *Account pointers.
+func (r openAIProxyRoute) accountView(account *Account) *Account {
+	if account == nil || r.EffectiveProxy == nil || r.EffectiveID <= 0 {
+		return account
+	}
+	if !r.IsFailover && account.ProxyID != nil && *account.ProxyID == r.EffectiveID &&
+		account.Proxy != nil && account.Proxy.ID == r.EffectiveID {
+		return account
+	}
+	clone := *account
+	id := r.EffectiveID
+	clone.ProxyID = &id
+	clone.Proxy = r.EffectiveProxy
+	return &clone
+}
+
+// openAIProxyFailoverRetrySignal instructs an outer request loop to retry the
+// current request on nextRoute while zero output bytes have been written to the
+// downstream client.
+type openAIProxyFailoverRetrySignal struct {
+	failedProxyID int64
+	nextRoute     openAIProxyRoute
+	cause         error
+}
+
+func (e *openAIProxyFailoverRetrySignal) Error() string {
+	if e == nil || e.cause == nil {
+		return "openai proxy failover retry"
+	}
+	return e.cause.Error()
+}
+
+func (e *openAIProxyFailoverRetrySignal) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+// openAIProxyFailoverRouter is a bounded, in-process, proxyID-keyed failover
+// state machine with a short-TTL proxy metadata cache.
+type openAIProxyFailoverRouter struct {
+	mu       sync.Mutex
+	settings openAIProxyFailoverSettings
+	entries  map[int64]openAIProxyFailoverEntry
+
+	cacheMu    sync.Mutex
+	proxyCache map[int64]openAIProxyCacheEntry
+}
+
+func resolveOpenAIProxyFailoverSettings(s *OpenAIGatewayService) openAIProxyFailoverSettings {
+	settings := openAIProxyFailoverSettings{
+		transportFailureThreshold: defaultOpenAIProxyFailoverTransportThreshold,
+		streamFailureThreshold:    defaultOpenAIProxyFailoverStreamThreshold,
+		failureWindow:             defaultOpenAIProxyFailoverFailureWindow,
+		failoverTTL:               defaultOpenAIProxyFailoverTTL,
+		maxFailoverTTL:            defaultOpenAIProxyFailoverMaxTTL,
+		probeLease:                defaultOpenAIProxyFailoverProbeLease,
+		streamCollapseInterval:    defaultOpenAIProxyFailoverStreamCollapse,
+		maxEntries:                defaultOpenAIProxyFailoverMaxEntries,
+		lookupTTL:                 defaultOpenAIProxyFailoverLookupTTL,
+	}
+	if s == nil || s.cfg == nil {
+		return settings
+	}
+	cfg := s.cfg.Gateway.OpenAIProxyFailover
+	settings.disabled = cfg.Disabled
+	if cfg.TransportFailureThreshold > 0 {
+		settings.transportFailureThreshold = cfg.TransportFailureThreshold
+	}
+	if cfg.StreamFailureThreshold > 0 {
+		settings.streamFailureThreshold = cfg.StreamFailureThreshold
+	}
+	if cfg.FailureWindowSeconds > 0 {
+		settings.failureWindow = time.Duration(cfg.FailureWindowSeconds) * time.Second
+	}
+	if cfg.FailoverTTLSeconds > 0 {
+		settings.failoverTTL = time.Duration(cfg.FailoverTTLSeconds) * time.Second
+	}
+	if cfg.MaxFailoverTTLSeconds > 0 {
+		settings.maxFailoverTTL = time.Duration(cfg.MaxFailoverTTLSeconds) * time.Second
+	}
+	if cfg.ProbeLeaseSeconds > 0 {
+		settings.probeLease = time.Duration(cfg.ProbeLeaseSeconds) * time.Second
+	}
+	if settings.maxFailoverTTL < settings.failoverTTL {
+		settings.maxFailoverTTL = settings.failoverTTL
+	}
+	return settings
+}
+
+func newOpenAIProxyFailoverRouter(settings openAIProxyFailoverSettings) *openAIProxyFailoverRouter {
+	if settings.transportFailureThreshold <= 0 {
+		settings.transportFailureThreshold = defaultOpenAIProxyFailoverTransportThreshold
+	}
+	if settings.streamFailureThreshold <= 0 {
+		settings.streamFailureThreshold = defaultOpenAIProxyFailoverStreamThreshold
+	}
+	if settings.failureWindow <= 0 {
+		settings.failureWindow = defaultOpenAIProxyFailoverFailureWindow
+	}
+	if settings.failoverTTL <= 0 {
+		settings.failoverTTL = defaultOpenAIProxyFailoverTTL
+	}
+	if settings.maxFailoverTTL <= 0 {
+		settings.maxFailoverTTL = defaultOpenAIProxyFailoverMaxTTL
+	}
+	if settings.maxFailoverTTL < settings.failoverTTL {
+		settings.maxFailoverTTL = settings.failoverTTL
+	}
+	if settings.probeLease <= 0 {
+		settings.probeLease = defaultOpenAIProxyFailoverProbeLease
+	}
+	if settings.streamCollapseInterval < 0 {
+		settings.streamCollapseInterval = 0
+	}
+	if settings.maxEntries <= 0 {
+		settings.maxEntries = defaultOpenAIProxyFailoverMaxEntries
+	}
+	if settings.lookupTTL <= 0 {
+		settings.lookupTTL = defaultOpenAIProxyFailoverLookupTTL
+	}
+	return &openAIProxyFailoverRouter{
+		settings:   settings,
+		entries:    make(map[int64]openAIProxyFailoverEntry),
+		proxyCache: make(map[int64]openAIProxyCacheEntry),
+	}
+}
+
+func (s *OpenAIGatewayService) getOpenAIProxyFailoverRouter() *openAIProxyFailoverRouter {
+	if s == nil {
+		return nil
+	}
+	s.openaiProxyFailoverOnce.Do(func() {
+		if s.openaiProxyFailover == nil {
+			s.openaiProxyFailover = newOpenAIProxyFailoverRouter(resolveOpenAIProxyFailoverSettings(s))
+		}
+	})
+	return s.openaiProxyFailover
+}
+
+func defaultOpenAIProxyRoute(account *Account) openAIProxyRoute {
+	if account == nil || account.ProxyID == nil || *account.ProxyID <= 0 {
+		return openAIProxyRoute{ProxyURL: AccountProxyURLFailClosed(account)}
+	}
+	primaryID := *account.ProxyID
+	var primaryProxy *Proxy
+	if account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == primaryID) {
+		primaryProxy = account.Proxy
+	}
+	return openAIProxyRoute{
+		PrimaryProxyID: primaryID,
+		EffectiveProxy: primaryProxy,
+		EffectiveID:    primaryID,
+		ProxyURL:       AccountProxyURLFailClosed(account),
+	}
+}
+
+func cloneProxyShallow(p *Proxy) *Proxy {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.BackupProxyID != nil {
+		id := *p.BackupProxyID
+		cp.BackupProxyID = &id
+	}
+	if p.ExpiresAt != nil {
+		exp := *p.ExpiresAt
+		cp.ExpiresAt = &exp
+	}
+	return &cp
+}
+
+func usableFailoverProxyURL(p *Proxy, now time.Time) (string, bool) {
+	if p == nil || p.ID <= 0 {
+		return "", false
+	}
+	if !p.IsActive() || p.IsExpired(now) {
+		return "", false
+	}
+	if strings.TrimSpace(p.Host) == "" {
+		return "", false
+	}
+	rawURL := strings.TrimSpace(p.URL())
+	if rawURL == "" {
+		return "", false
+	}
+	parsedURL, _, err := proxyurl.Parse(rawURL)
+	if err != nil || parsedURL == "" {
+		return "", false
+	}
+	return rawURL, true
+}
+
+func hasTriedProxyID(tried map[int64]struct{}, id int64) bool {
+	if len(tried) == 0 || id <= 0 {
+		return false
+	}
+	_, ok := tried[id]
+	return ok
+}
+
+func (r *openAIProxyFailoverRouter) lookupProxy(ctx context.Context, repo ProxyRepository, proxyID int64, now time.Time) (*Proxy, bool) {
+	if r == nil || proxyID <= 0 {
+		return nil, false
+	}
+	r.cacheMu.Lock()
+	if cached, ok := r.proxyCache[proxyID]; ok && now.Before(cached.expiresAt) {
+		r.cacheMu.Unlock()
+		return cloneProxyShallow(cached.proxy), cached.found
+	}
+	r.cacheMu.Unlock()
+
+	if repo == nil {
+		return nil, false
+	}
+
+	baseCtx := ctx
+	if baseCtx == nil || baseCtx.Err() != nil {
+		baseCtx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(baseCtx, openAIProxyFailoverLookupTimeout)
+	defer cancel()
+
+	p, err := repo.GetByID(lookupCtx, proxyID)
+	if err != nil {
+		if errors.Is(err, ErrProxyNotFound) {
+			r.storeProxyCache(proxyID, nil, false, now)
+		}
+		return nil, false
+	}
+	if p == nil {
+		r.storeProxyCache(proxyID, nil, false, now)
+		return nil, false
+	}
+	cp := cloneProxyShallow(p)
+	r.storeProxyCache(proxyID, cp, true, now)
+	return cloneProxyShallow(cp), true
+}
+
+func (r *openAIProxyFailoverRouter) storeProxyCache(proxyID int64, proxy *Proxy, found bool, now time.Time) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+
+	if len(r.proxyCache) >= defaultOpenAIProxyFailoverLookupMaxEntries {
+		for id, entry := range r.proxyCache {
+			if !now.Before(entry.expiresAt) {
+				delete(r.proxyCache, id)
+			}
+		}
+		if len(r.proxyCache) >= defaultOpenAIProxyFailoverLookupMaxEntries {
+			var oldestID int64
+			var oldestExp time.Time
+			hasOldest := false
+			for id, entry := range r.proxyCache {
+				if !hasOldest || entry.expiresAt.Before(oldestExp) {
+					oldestID = id
+					oldestExp = entry.expiresAt
+					hasOldest = true
+				}
+			}
+			if hasOldest {
+				delete(r.proxyCache, oldestID)
+			}
+		}
+	}
+	r.proxyCache[proxyID] = openAIProxyCacheEntry{
+		proxy:     cloneProxyShallow(proxy),
+		found:     found,
+		expiresAt: now.Add(r.settings.lookupTTL),
+	}
+}
+
+func (r *openAIProxyFailoverRouter) computeBackoffTTL(consecutiveTrips int) time.Duration {
+	ttl := r.settings.failoverTTL
+	for i := 1; i < consecutiveTrips && ttl < r.settings.maxFailoverTTL; i++ {
+		if ttl > r.settings.maxFailoverTTL/2 {
+			ttl = r.settings.maxFailoverTTL
+			break
+		}
+		ttl *= 2
+	}
+	if ttl > r.settings.maxFailoverTTL {
+		ttl = r.settings.maxFailoverTTL
+	}
+	return ttl
+}
+
+func (r *openAIProxyFailoverRouter) isProxyTripped(proxyID int64, now time.Time) bool {
+	if r == nil || r.settings.disabled || proxyID <= 0 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.entries[proxyID]
+	if !ok || entry.failoverUntil.IsZero() {
+		return false
+	}
+	return now.Before(entry.failoverUntil)
+}
+
+func (r *openAIProxyFailoverRouter) inspectPrimaryReadOnly(proxyID int64) openAIProxyPrimaryState {
+	if r == nil || r.settings.disabled || proxyID <= 0 {
+		return openAIProxyPrimaryClosed
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	entry, ok := r.entries[proxyID]
+	if !ok || entry.failoverUntil.IsZero() {
+		return openAIProxyPrimaryClosed
+	}
+	// While primary is Open or unrecovered Half-Open, read-only callers stay on
+	// healthy backup without claiming the single-flight probe lease.
+	return openAIProxyPrimaryOpen
+}
+
+func (r *openAIProxyFailoverRouter) inspectOrClaimPrimary(proxyID int64, now time.Time) openAIProxyPrimaryState {
+	if r == nil || r.settings.disabled || proxyID <= 0 {
+		return openAIProxyPrimaryClosed
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	entry, ok := r.entries[proxyID]
+	if !ok || entry.failoverUntil.IsZero() {
+		return openAIProxyPrimaryClosed
+	}
+	if now.Before(entry.failoverUntil) {
+		return openAIProxyPrimaryOpen
+	}
+	// Half-open: grant single-flight probe lease to at most one caller.
+	if entry.probing && now.Before(entry.probeLeaseUntil) {
+		return openAIProxyPrimaryOpen
+	}
+	entry.probing = true
+	entry.probeLeaseUntil = now.Add(r.settings.probeLease)
+	entry.lastTouched = now
+	r.entries[proxyID] = entry
+	return openAIProxyPrimaryProbe
+}
+
+func (r *openAIProxyFailoverRouter) recordFailure(
+	proxyID int64,
+	kind openAIProxyFailureKind,
+	isProbe bool,
+	now time.Time,
+) (bool, time.Time) {
+	if r == nil || r.settings.disabled || proxyID <= 0 {
+		return false, time.Time{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	entry, exists := r.entries[proxyID]
+	if !exists {
+		r.ensureCapacityLocked(now)
+	}
+
+	if isProbe {
+		entry.consecutiveTrips++
+		ttl := r.computeBackoffTTL(entry.consecutiveTrips)
+		entry.failoverUntil = now.Add(ttl)
+		entry.probing = false
+		entry.probeLeaseUntil = time.Time{}
+		entry.transportFailures = 0
+		entry.streamFailures = 0
+		entry.windowStart = now
+		entry.lastTouched = now
+		r.entries[proxyID] = entry
+		return true, entry.failoverUntil
+	}
+
+	if exists && !entry.failoverUntil.IsZero() && now.Before(entry.failoverUntil) {
+		entry.lastTouched = now
+		r.entries[proxyID] = entry
+		return false, entry.failoverUntil
+	}
+
+	if entry.windowStart.IsZero() || now.Before(entry.windowStart) || now.Sub(entry.windowStart) > r.settings.failureWindow {
+		entry.transportFailures = 0
+		entry.streamFailures = 0
+		entry.windowStart = now
+	}
+
+	if kind == openAIProxyFailureKindStream {
+		if r.settings.streamFailureThreshold > 1 && r.settings.streamCollapseInterval > 0 &&
+			!entry.lastStreamFailAt.IsZero() &&
+			now.Sub(entry.lastStreamFailAt) >= 0 &&
+			now.Sub(entry.lastStreamFailAt) < r.settings.streamCollapseInterval {
+			entry.lastTouched = now
+			r.entries[proxyID] = entry
+			return false, time.Time{}
+		}
+		entry.streamFailures++
+		entry.lastStreamFailAt = now
+	} else {
+		entry.transportFailures++
+	}
+
+	tripped := (kind == openAIProxyFailureKindTransport && entry.transportFailures >= r.settings.transportFailureThreshold) ||
+		(kind == openAIProxyFailureKindStream && entry.streamFailures >= r.settings.streamFailureThreshold)
+	if tripped {
+		entry.consecutiveTrips++
+		ttl := r.computeBackoffTTL(entry.consecutiveTrips)
+		entry.failoverUntil = now.Add(ttl)
+		entry.probing = false
+		entry.probeLeaseUntil = time.Time{}
+		entry.transportFailures = 0
+		entry.streamFailures = 0
+	}
+	entry.lastTouched = now
+	r.entries[proxyID] = entry
+	return tripped, entry.failoverUntil
+}
+
+func (r *openAIProxyFailoverRouter) recordSuccess(proxyID int64) bool {
+	if r == nil || proxyID <= 0 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.entries[proxyID]
+	if !ok {
+		return false
+	}
+	wasTripped := !entry.failoverUntil.IsZero() || entry.probing
+	delete(r.entries, proxyID)
+	return wasTripped
+}
+
+func (r *openAIProxyFailoverRouter) releaseProbe(proxyID int64) {
+	if r == nil || proxyID <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.entries[proxyID]
+	if !ok || !entry.probing {
+		return
+	}
+	entry.probing = false
+	entry.probeLeaseUntil = time.Time{}
+	r.entries[proxyID] = entry
+}
+
+func (r *openAIProxyFailoverRouter) ensureCapacityLocked(now time.Time) {
+	if len(r.entries) < r.settings.maxEntries {
+		return
+	}
+	for id, entry := range r.entries {
+		staleObservation := entry.failoverUntil.IsZero() && now.Sub(entry.lastTouched) > r.settings.failureWindow
+		expiredIdle := !entry.failoverUntil.IsZero() && !entry.probing && !now.Before(entry.failoverUntil) && now.Sub(entry.failoverUntil) > r.settings.maxFailoverTTL
+		if staleObservation || expiredIdle {
+			delete(r.entries, id)
+		}
+	}
+	if len(r.entries) < r.settings.maxEntries {
+		return
+	}
+	var oldestID int64
+	var oldest time.Time
+	found := false
+	for id, entry := range r.entries {
+		if !found || entry.lastTouched.Before(oldest) {
+			oldestID = id
+			oldest = entry.lastTouched
+			found = true
+		}
+	}
+	if found {
+		delete(r.entries, oldestID)
+	}
+}
+
+func (r *openAIProxyFailoverRouter) resolveBackupProxy(
+	ctx context.Context,
+	repo ProxyRepository,
+	primaryID int64,
+	preloadedPrimary *Proxy,
+	triedProxyIDs map[int64]struct{},
+	now time.Time,
+) (*Proxy, string, bool) {
+	if r == nil || r.settings.disabled || primaryID <= 0 {
+		return nil, "", false
+	}
+
+	primary := preloadedPrimary
+	if fresh, ok := r.lookupProxy(ctx, repo, primaryID, now); ok && fresh != nil {
+		primary = fresh
+	}
+	if primary == nil || primary.FallbackMode != FallbackModeProxy || primary.BackupProxyID == nil || *primary.BackupProxyID <= 0 {
+		return nil, "", false
+	}
+
+	visited := map[int64]struct{}{primaryID: {}}
+	curID := *primary.BackupProxyID
+
+	for hop := 0; hop < maxOpenAIProxyFailoverHops; hop++ {
+		if curID <= 0 {
+			break
+		}
+		if _, seen := visited[curID]; seen {
+			break
+		}
+		visited[curID] = struct{}{}
+
+		candidate, ok := r.lookupProxy(ctx, repo, curID, now)
+		if !ok || candidate == nil {
+			break
+		}
+
+		urlStr, validURL := usableFailoverProxyURL(candidate, now)
+		if validURL && !hasTriedProxyID(triedProxyIDs, candidate.ID) && !r.isProxyTripped(candidate.ID, now) {
+			return candidate, urlStr, true
+		}
+
+		// Candidate is unusable, already tried, or tripped: follow its proxy
+		// backup chain only when explicitly configured with FallbackModeProxy.
+		// FallbackModeDirect strictly stops here (fail-closed, never direct).
+		if candidate.FallbackMode == FallbackModeProxy && candidate.BackupProxyID != nil && *candidate.BackupProxyID > 0 {
+			curID = *candidate.BackupProxyID
+			continue
+		}
+		break
+	}
+	return nil, "", false
+}
+
+func (r *openAIProxyFailoverRouter) resolveRoute(
+	ctx context.Context,
+	repo ProxyRepository,
+	account *Account,
+	triedProxyIDs map[int64]struct{},
+	now time.Time,
+) openAIProxyRoute {
+	return r.resolveRouteWithMode(ctx, repo, account, triedProxyIDs, now, true)
+}
+
+func (r *openAIProxyFailoverRouter) resolveRouteReadOnly(
+	ctx context.Context,
+	repo ProxyRepository,
+	account *Account,
+	triedProxyIDs map[int64]struct{},
+	now time.Time,
+) openAIProxyRoute {
+	return r.resolveRouteWithMode(ctx, repo, account, triedProxyIDs, now, false)
+}
+
+func (r *openAIProxyFailoverRouter) resolveRouteWithMode(
+	ctx context.Context,
+	repo ProxyRepository,
+	account *Account,
+	triedProxyIDs map[int64]struct{},
+	now time.Time,
+	allowProbeClaim bool,
+) openAIProxyRoute {
+	base := defaultOpenAIProxyRoute(account)
+	if base.PrimaryProxyID <= 0 {
+		return base
+	}
+	if r == nil || r.settings.disabled {
+		if hasTriedProxyID(triedProxyIDs, base.PrimaryProxyID) {
+			base.Exhausted = true
+		}
+		return base
+	}
+
+	// Primary was already tried in this request: strictly search untried healthy backups.
+	if hasTriedProxyID(triedProxyIDs, base.PrimaryProxyID) {
+		if backup, backupURL, ok := r.resolveBackupProxy(ctx, repo, base.PrimaryProxyID, base.EffectiveProxy, triedProxyIDs, now); ok {
+			return openAIProxyRoute{
+				PrimaryProxyID: base.PrimaryProxyID,
+				EffectiveProxy: backup,
+				EffectiveID:    backup.ID,
+				ProxyURL:       backupURL,
+				IsFailover:     true,
+			}
+		}
+		base.Exhausted = true
+		return base
+	}
+
+	var state openAIProxyPrimaryState
+	if allowProbeClaim {
+		state = r.inspectOrClaimPrimary(base.PrimaryProxyID, now)
+	} else {
+		state = r.inspectPrimaryReadOnly(base.PrimaryProxyID)
+	}
+	switch state {
+	case openAIProxyPrimaryClosed:
+		return base
+	case openAIProxyPrimaryProbe:
+		base.IsProbe = true
+		base.ProbeProxyID = base.PrimaryProxyID
+		return base
+	default: // openAIProxyPrimaryOpen
+		if backup, backupURL, ok := r.resolveBackupProxy(ctx, repo, base.PrimaryProxyID, base.EffectiveProxy, triedProxyIDs, now); ok {
+			return openAIProxyRoute{
+				PrimaryProxyID: base.PrimaryProxyID,
+				EffectiveProxy: backup,
+				EffectiveID:    backup.ID,
+				ProxyURL:       backupURL,
+				IsFailover:     true,
+			}
+		}
+		if len(triedProxyIDs) > 0 {
+			// Already attempted at least one backup in this request and no
+			// further healthy backup exists; do not fall back to an open primary.
+			base.Exhausted = true
+			return base
+		}
+		// All-failed degradation on first attempt: keep primary's fail-closed URL
+		// (never direct "") so normal transport error handling + account failover run.
+		return base
+	}
+}
+
+func (r *openAIProxyFailoverRouter) hasHealthyBackupProxy(
+	ctx context.Context,
+	repo ProxyRepository,
+	account *Account,
+	excludeProxyIDs map[int64]struct{},
+	now time.Time,
+) bool {
+	if r == nil || r.settings.disabled || account == nil || account.ProxyID == nil || *account.ProxyID <= 0 {
+		return false
+	}
+	primaryID := *account.ProxyID
+	var preloaded *Proxy
+	if account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == primaryID) {
+		preloaded = account.Proxy
+	}
+	_, _, ok := r.resolveBackupProxy(ctx, repo, primaryID, preloaded, excludeProxyIDs, now)
+	return ok
+}
+
+// isLocalUpstreamHostValidationError reports errors returned locally by
+// validateRequestHost / urlvalidator / redirect limit before any proxy network
+// problem occurred. Switching proxies cannot fix these local validation failures.
+func isLocalUpstreamHostValidationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(err.Error()))
+	if lower == "" {
+		return false
+	}
+	localMarkers := []string{
+		"request url is nil",
+		"request host is empty",
+		"host is not allowed",
+		"is not allowed",
+		"allowlist is not configured",
+		"invalid url:",
+		"invalid url scheme:",
+		"invalid host",
+		"invalid port",
+		"stopped after 10 redirects",
+	}
+	for _, marker := range localMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldTriggerOpenAIProxyTransportFailover classifies pre-output transport
+// errors that indicate proxy/dial/TLS/egress failure rather than client
+// cancellation, caller deadline, plugin hand-off, or local SSRF validation.
+func shouldTriggerOpenAIProxyTransportFailover(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) {
+		return false
+	}
+	if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+		return false
+	}
+	if isLocalUpstreamHostValidationError(err) {
+		return false
+	}
+
+	if classifyUpstreamTransportError(err) != upstreamTransportTransient {
+		return true
+	}
+	if isOpenAIUpstreamConnectionResetError(err) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	// Dial / TLS handshake timeout when the caller context itself has not timed out
+	// (e.g. tlsfingerprint/dialer.go "TLS handshake failed: context deadline exceeded").
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+
+	lower := strings.ToLower(strings.TrimSpace(err.Error()))
+	if lower == "" {
+		return false
+	}
+	transportMarkers := []string{
+		"proxyconnect",
+		"socks",
+		"tls handshake",
+		"remote error: tls",
+		"i/o timeout",
+		"client.timeout",
+		"timeout awaiting response headers",
+		"unexpected eof",
+	}
+	for _, marker := range transportMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "context deadline exceeded") && (ctx == nil || ctx.Err() == nil) {
+		return true
+	}
+	return false
+}
+
+// shouldTriggerOpenAIProxyStreamFailover classifies upstream stream read or
+// truncation failures caused by proxy/egress instability, excluding client
+// cancellation, caller deadline, response-size/scanner limits, and reader panics.
+func shouldTriggerOpenAIProxyStreamFailover(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, bufio.ErrTooLong) ||
+		errors.Is(err, ErrUpstreamResponseBodyTooLarge) ||
+		errors.Is(err, errOpenAISSEPanic) ||
+		errors.Is(err, errOpenAIFirstOutputScannerLimit) ||
+		errors.Is(err, errSSETransportLimit) {
+		return false
+	}
+	var failoverErr *UpstreamFailoverError
+	if errors.As(err, &failoverErr) {
+		return false
+	}
+	if _, ok := asOpenAICompactFallbackSignal(err); ok {
+		return false
+	}
+	if isLocalUpstreamHostValidationError(err) {
+		return false
+	}
+
+	if errors.Is(err, ErrOpenAIUpstreamStreamTruncated) ||
+		isOpenAIUpstreamConnectionResetError(err) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var streamReadErr *openAIUpstreamStreamReadError
+	if errors.As(err, &streamReadErr) {
+		return true
+	}
+
+	lower := strings.ToLower(strings.TrimSpace(err.Error()))
+	if lower == "" {
+		return false
+	}
+	streamMarkers := []string{
+		"stream error: stream id",
+		"missing terminal event",
+		"ended before terminal event",
+		"ended before a terminal event",
+		"unexpected eof",
+		"connection reset",
+		"broken pipe",
+		"i/o timeout",
+		"http2:",
+		"proxyconnect",
+		"socks",
+	}
+	for _, marker := range streamMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func openAIProxyFailoverRetryAllowed(c *gin.Context, ctx context.Context, outputSizeBefore int) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if c == nil || c.Writer == nil {
+		return true
+	}
+	if IsResponseCommitted(c) {
+		return false
+	}
+	return OpenAICompactKeepaliveAdjustedWrittenSize(c) == outputSizeBefore
+}
+
+type openAIProxyFailoverAttempt struct {
+	account          *Account
+	route            openAIProxyRoute
+	triedProxyIDs    map[int64]struct{}
+	outputSizeBefore int
+	allowProxyRetry  bool
+}
+
+func setOpenAIProxyRoute(c *gin.Context, route openAIProxyRoute) {
+	if c == nil {
+		return
+	}
+	c.Set(openAIProxyRouteContextKey, route)
+}
+
+func setOpenAIProxyFailoverAttempt(c *gin.Context, attempt openAIProxyFailoverAttempt) {
+	if c == nil {
+		return
+	}
+	c.Set(openAIProxyRouteContextKey, attempt.route)
+	c.Set(openAIProxyFailoverAttemptContextKey, attempt)
+}
+
+func getOpenAIProxyFailoverAttempt(c *gin.Context) (openAIProxyFailoverAttempt, bool) {
+	if c == nil {
+		return openAIProxyFailoverAttempt{}, false
+	}
+	raw, ok := c.Get(openAIProxyFailoverAttemptContextKey)
+	if !ok {
+		return openAIProxyFailoverAttempt{}, false
+	}
+	attempt, valid := raw.(openAIProxyFailoverAttempt)
+	return attempt, valid
+}
+
+func getOpenAIProxyRoute(c *gin.Context, account *Account) openAIProxyRoute {
+	if c != nil {
+		if raw, ok := c.Get(openAIProxyRouteContextKey); ok {
+			if route, valid := raw.(openAIProxyRoute); valid && (route.EffectiveID > 0 || route.PrimaryProxyID > 0) {
+				return route
+			}
+		}
+	}
+	return defaultOpenAIProxyRoute(account)
+}
+
+func getOpenAIProxyPrimaryAccount(c *gin.Context, fallback *Account) *Account {
+	if attempt, ok := getOpenAIProxyFailoverAttempt(c); ok && attempt.account != nil {
+		return attempt.account
+	}
+	return fallback
+}
+
+func (s *OpenAIGatewayService) resolveOpenAIProxyRoute(
+	ctx context.Context,
+	account *Account,
+	triedProxyIDs map[int64]struct{},
+) openAIProxyRoute {
+	if s == nil {
+		return defaultOpenAIProxyRoute(account)
+	}
+	router := s.getOpenAIProxyFailoverRouter()
+	if router == nil {
+		return defaultOpenAIProxyRoute(account)
+	}
+	return router.resolveRoute(ctx, s.openAIProxyRepo(), account, triedProxyIDs, time.Now())
+}
+
+func (s *OpenAIGatewayService) resolveOpenAIProxyRouteReadOnly(
+	ctx context.Context,
+	account *Account,
+	triedProxyIDs map[int64]struct{},
+) openAIProxyRoute {
+	if s == nil {
+		return defaultOpenAIProxyRoute(account)
+	}
+	router := s.getOpenAIProxyFailoverRouter()
+	if router == nil {
+		return defaultOpenAIProxyRoute(account)
+	}
+	return router.resolveRouteReadOnly(ctx, s.openAIProxyRepo(), account, triedProxyIDs, time.Now())
+}
+
+func (s *OpenAIGatewayService) resolveNextOpenAIProxyRoute(
+	ctx context.Context,
+	account *Account,
+	triedProxyIDs map[int64]struct{},
+	failedProxyID int64,
+) openAIProxyRoute {
+	nextTried := make(map[int64]struct{}, len(triedProxyIDs)+1)
+	for id := range triedProxyIDs {
+		nextTried[id] = struct{}{}
+	}
+	if failedProxyID > 0 {
+		nextTried[failedProxyID] = struct{}{}
+	}
+	return s.resolveOpenAIProxyRoute(ctx, account, nextTried)
+}
+
+// ResolveOpenAIProxyAccountView resolves the current runtime failover proxy
+// route for account without claiming Half-Open probe leases and returns
+// (effectiveAccount, proxyURL). Used by auxiliary OpenAI callers such as quota
+// probes so they follow active backup failovers without stealing probe leases.
+func (s *OpenAIGatewayService) ResolveOpenAIProxyAccountView(ctx context.Context, account *Account) (*Account, string) {
+	route := s.resolveOpenAIProxyRouteReadOnly(ctx, account, nil)
+	return route.accountView(account), route.ProxyURL
+}
+
+func (s *OpenAIGatewayService) recordOpenAIProxyTransportSuccess(route openAIProxyRoute) {
+	if s == nil || route.EffectiveID <= 0 {
+		return
+	}
+	router := s.getOpenAIProxyFailoverRouter()
+	if router == nil {
+		return
+	}
+	if recovered := router.recordSuccess(route.EffectiveID); recovered {
+		logger.L().With(zap.String("component", "service.openai_gateway")).Info(
+			"openai.proxy_failover_recovered",
+			zap.Int64("proxy_id", route.EffectiveID),
+			zap.Int64("primary_proxy_id", route.PrimaryProxyID),
+			zap.Bool("was_probe", route.IsProbe),
+		)
+	}
+}
+
+func (s *OpenAIGatewayService) releaseOpenAIProxyProbe(route openAIProxyRoute) {
+	if s == nil || !route.IsProbe || route.ProbeProxyID <= 0 {
+		return
+	}
+	if router := s.getOpenAIProxyFailoverRouter(); router != nil {
+		router.releaseProbe(route.ProbeProxyID)
+	}
+}
+
+func (s *OpenAIGatewayService) recordOpenAIProxyTransportFailure(account *Account, route openAIProxyRoute, err error) bool {
+	if s == nil || route.EffectiveID <= 0 || err == nil {
+		return false
+	}
+	router := s.getOpenAIProxyFailoverRouter()
+	if router == nil {
+		return false
+	}
+	tripped, until := router.recordFailure(route.EffectiveID, openAIProxyFailureKindTransport, route.IsProbe, time.Now())
+	if tripped {
+		var accountID int64
+		if account != nil {
+			accountID = account.ID
+		}
+		logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
+			"openai.proxy_failover_tripped",
+			zap.Int64("proxy_id", route.EffectiveID),
+			zap.Int64("primary_proxy_id", route.PrimaryProxyID),
+			zap.Int64("account_id", accountID),
+			zap.String("reason", "transport"),
+			zap.Bool("was_probe", route.IsProbe),
+			zap.Time("until", until),
+			zap.String("error", sanitizeUpstreamErrorMessage(err.Error())),
+		)
+	}
+	return tripped
+}
+
+func (s *OpenAIGatewayService) handleOpenAIProxyTransportFailure(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	route openAIProxyRoute,
+	triedProxyIDs map[int64]struct{},
+	outputSizeBefore int,
+	allowProxyRetry bool,
+	err error,
+) *openAIProxyFailoverRetrySignal {
+	if s == nil || account == nil || route.EffectiveID <= 0 || !shouldTriggerOpenAIProxyTransportFailover(ctx, err) {
+		return nil
+	}
+	s.recordOpenAIProxyTransportFailure(account, route, err)
+	if !allowProxyRetry || !openAIProxyFailoverRetryAllowed(c, ctx, outputSizeBefore) {
+		return nil
+	}
+	nextRoute := s.resolveNextOpenAIProxyRoute(ctx, account, triedProxyIDs, route.EffectiveID)
+	if nextRoute.Exhausted || nextRoute.EffectiveID <= 0 || nextRoute.EffectiveID == route.EffectiveID {
+		return nil
+	}
+	logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
+		"openai.proxy_failover_retry",
+		zap.Int64("account_id", account.ID),
+		zap.Int64("from_proxy_id", route.EffectiveID),
+		zap.Int64("to_proxy_id", nextRoute.EffectiveID),
+		zap.Int64("primary_proxy_id", route.PrimaryProxyID),
+		zap.String("reason", "transport"),
+		zap.String("error", sanitizeUpstreamErrorMessage(err.Error())),
+	)
+	return &openAIProxyFailoverRetrySignal{
+		failedProxyID: route.EffectiveID,
+		nextRoute:     nextRoute,
+		cause:         err,
+	}
+}
+
+func (s *OpenAIGatewayService) recordOpenAIProxyStreamFailure(
+	ctx context.Context,
+	account *Account,
+	route openAIProxyRoute,
+	streamErr error,
+	upstreamRequestID string,
+) {
+	if s == nil || account == nil || streamErr == nil {
+		return
+	}
+	now := time.Now()
+	effectiveAccount := route.accountView(account)
+	router := s.getOpenAIProxyFailoverRouter()
+	if shouldTriggerOpenAIProxyStreamFailover(ctx, streamErr) && router != nil && !router.settings.disabled && route.EffectiveID > 0 {
+		tripped, until := router.recordFailure(route.EffectiveID, openAIProxyFailureKindStream, route.IsProbe, now)
+		if tripped {
+			logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
+				"openai.proxy_failover_tripped",
+				zap.Int64("proxy_id", route.EffectiveID),
+				zap.Int64("primary_proxy_id", route.PrimaryProxyID),
+				zap.Int64("account_id", account.ID),
+				zap.String("reason", "stream"),
+				zap.Bool("was_probe", route.IsProbe),
+				zap.Time("until", until),
+				zap.String("upstream_request_id", upstreamRequestID),
+				zap.String("error", sanitizeUpstreamErrorMessage(streamErr.Error())),
+			)
+		}
+		exclude := map[int64]struct{}{route.EffectiveID: {}}
+		if router.hasHealthyBackupProxy(ctx, s.openAIProxyRepo(), account, exclude, now) {
+			// Healthy backup proxy is available: skip account-level stream
+			// quarantine so single-account pools stay schedulable via backup.
+			return
+		}
+	}
+
+	if errors.Is(streamErr, bufio.ErrTooLong) ||
+		errors.Is(streamErr, ErrUpstreamResponseBodyTooLarge) ||
+		errors.Is(streamErr, errOpenAISSEPanic) ||
+		errors.Is(streamErr, errOpenAIFirstOutputScannerLimit) ||
+		errors.Is(streamErr, errSSETransportLimit) {
+		return
+	}
+	s.recordOpenAIProxyStreamDisconnect(effectiveAccount, streamErr, upstreamRequestID)
+	if route.IsFailover && account.ProxyID != nil && *account.ProxyID > 0 && *account.ProxyID != route.EffectiveID {
+		s.recordOpenAIProxyStreamDisconnect(account, streamErr, upstreamRequestID)
+	}
+}
+
+func (s *OpenAIGatewayService) recordOpenAIProxyStreamRouterFailure(
+	ctx context.Context,
+	account *Account,
+	route openAIProxyRoute,
+	streamErr error,
+	reason string,
+	upstreamRequestID string,
+) bool {
+	if s == nil || account == nil || route.EffectiveID <= 0 || !shouldTriggerOpenAIProxyStreamFailover(ctx, streamErr) {
+		return false
+	}
+	router := s.getOpenAIProxyFailoverRouter()
+	if router == nil || router.settings.disabled {
+		return false
+	}
+	tripped, until := router.recordFailure(route.EffectiveID, openAIProxyFailureKindStream, route.IsProbe, time.Now())
+	if tripped {
+		logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
+			"openai.proxy_failover_tripped",
+			zap.Int64("proxy_id", route.EffectiveID),
+			zap.Int64("primary_proxy_id", route.PrimaryProxyID),
+			zap.Int64("account_id", account.ID),
+			zap.String("reason", reason),
+			zap.Bool("was_probe", route.IsProbe),
+			zap.Time("until", until),
+			zap.String("upstream_request_id", upstreamRequestID),
+			zap.String("error", sanitizeUpstreamErrorMessage(streamErr.Error())),
+		)
+	}
+	return tripped
+}
+
+func (s *OpenAIGatewayService) handleOpenAIProxyPreOutputStreamFailure(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	route openAIProxyRoute,
+	triedProxyIDs map[int64]struct{},
+	outputSizeBefore int,
+	allowProxyRetry bool,
+	streamErr error,
+	upstreamRequestID string,
+) *openAIProxyFailoverRetrySignal {
+	if s == nil || account == nil || route.EffectiveID <= 0 || !shouldTriggerOpenAIProxyStreamFailover(ctx, streamErr) {
+		return nil
+	}
+	s.recordOpenAIProxyStreamRouterFailure(ctx, account, route, streamErr, "stream_pre_output", upstreamRequestID)
+	if !allowProxyRetry || !openAIProxyFailoverRetryAllowed(c, ctx, outputSizeBefore) {
+		return nil
+	}
+	nextRoute := s.resolveNextOpenAIProxyRoute(ctx, account, triedProxyIDs, route.EffectiveID)
+	if nextRoute.Exhausted || nextRoute.EffectiveID <= 0 || nextRoute.EffectiveID == route.EffectiveID {
+		return nil
+	}
+	logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
+		"openai.proxy_failover_retry",
+		zap.Int64("account_id", account.ID),
+		zap.Int64("from_proxy_id", route.EffectiveID),
+		zap.Int64("to_proxy_id", nextRoute.EffectiveID),
+		zap.Int64("primary_proxy_id", route.PrimaryProxyID),
+		zap.String("reason", "stream_pre_output"),
+		zap.String("upstream_request_id", upstreamRequestID),
+		zap.String("error", sanitizeUpstreamErrorMessage(streamErr.Error())),
+	)
+	return &openAIProxyFailoverRetrySignal{
+		failedProxyID: route.EffectiveID,
+		nextRoute:     nextRoute,
+		cause:         streamErr,
+	}
+}
+
+func (s *OpenAIGatewayService) tryOpenAIProxyPreOutputStreamFailoverFromContext(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	streamErr error,
+	upstreamRequestID string,
+) *openAIProxyFailoverRetrySignal {
+	attempt, ok := getOpenAIProxyFailoverAttempt(c)
+	if !ok {
+		return nil
+	}
+	primaryAccount := attempt.account
+	if primaryAccount == nil {
+		primaryAccount = account
+	}
+	return s.handleOpenAIProxyPreOutputStreamFailure(
+		ctx,
+		c,
+		primaryAccount,
+		attempt.route,
+		attempt.triedProxyIDs,
+		attempt.outputSizeBefore,
+		attempt.allowProxyRetry,
+		streamErr,
+		upstreamRequestID,
+	)
+}
+
+func (s *OpenAIGatewayService) clearOpenAIProxyStreamFailure(account *Account, route openAIProxyRoute) {
+	if s == nil || account == nil {
+		return
+	}
+	s.recordOpenAIProxyTransportSuccess(route)
+	effectiveAccount := route.accountView(account)
+	s.clearOpenAIProxyStreamDisconnect(effectiveAccount)
+	if route.IsFailover && account.ProxyID != nil && *account.ProxyID > 0 && *account.ProxyID != route.EffectiveID {
+		s.clearOpenAIProxyStreamDisconnect(account)
+	}
+}

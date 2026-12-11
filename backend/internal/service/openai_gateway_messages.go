@@ -451,9 +451,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				return nil, fmt.Errorf("build grok retry request: %w", err)
 			}
 		}
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		var route openAIProxyRoute
+		resp, route, err = s.doOpenAIUpstreamForGin(c, upstreamReq, proxyURL, account)
 		if err != nil {
-			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, route.accountView(account), err, false)
 		}
 		if account.Platform != PlatformGrok || attempt > 0 || resp.StatusCode != http.StatusBadRequest {
 			break
@@ -1293,12 +1294,20 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				c.Writer.Flush()
 			}
 		}
+		s.clearOpenAIProxyStreamFailure(account, getOpenAIProxyRoute(c, account))
 		logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, &usage, terminalEventType, clientDisconnected)
 		return resultWithUsage(), nil
 	}
 
 	// handleScanErr logs scanner errors if meaningful.
 	handleScanErr := func(err error) {
+		if err != nil && !clientDisconnected {
+			var reqCtx context.Context
+			if c != nil && c.Request != nil {
+				reqCtx = c.Request.Context()
+			}
+			s.recordOpenAIProxyStreamFailure(reqCtx, account, getOpenAIProxyRoute(c, account), err, requestID)
+		}
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai messages stream: read error",
 				zap.Error(err),
@@ -1316,8 +1325,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 		message := "OpenAI messages stream ended before a terminal event"
 		if !clientOutputStarted {
+			s.recordOpenAIProxyStreamRouterFailure(c.Request.Context(), account, getOpenAIProxyRoute(c, account), ErrOpenAIUpstreamStreamTruncated, "stream_pre_output", requestID)
 			return result, s.newOpenAIStreamFailoverError(c, account, false, requestID, nil, message)
 		}
+		s.recordOpenAIProxyStreamFailure(c.Request.Context(), account, getOpenAIProxyRoute(c, account), ErrOpenAIUpstreamStreamTruncated, requestID)
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)
 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 	}

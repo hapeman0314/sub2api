@@ -258,6 +258,7 @@ func ProvideOpenAIQuotaService(
 	service := NewOpenAIQuotaService(accountRepo, proxyRepo, tokenProvider, privacyClientFactory, referralClient)
 	service.SetCodexClientFactory(codexClientFactory)
 	service.agentIdentityWS = openAIGatewayService
+	service.proxyRouteResolver = openAIGatewayService
 	return service
 }
 

@@ -1147,6 +1147,8 @@ type GatewayConfig struct {
 	OpenAIHTTP2 GatewayOpenAIHTTP2Config `mapstructure:"openai_http2"`
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
+	// OpenAIProxyFailover: OpenAI 运行时备用代理故障转移策略。
+	OpenAIProxyFailover GatewayOpenAIProxyFailoverConfig `mapstructure:"openai_proxy_failover"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
 	ImageConcurrency ImageConcurrencyConfig `mapstructure:"image_concurrency"`
 
@@ -1323,6 +1325,25 @@ type GatewayOpenAIProxyStreamCircuitConfig struct {
 	WindowSeconds int `mapstructure:"window_seconds"`
 	// TTLSeconds: 熔断项隔离持续时间（秒）。
 	TTLSeconds int `mapstructure:"ttl_seconds"`
+}
+
+// GatewayOpenAIProxyFailoverConfig controls runtime backup proxy failover for
+// OpenAI gateway requests when a proxy experiences transport or stream failures.
+type GatewayOpenAIProxyFailoverConfig struct {
+	// Disabled: 完全关闭运行时备用代理故障转移（默认开启）。
+	Disabled bool `mapstructure:"disabled"`
+	// TransportFailureThreshold: 统计窗口内多少次建连/TLS/代理传输失败后切换到备用代理。
+	TransportFailureThreshold int `mapstructure:"transport_failure_threshold"`
+	// StreamFailureThreshold: 统计窗口内多少次上游断流后切换到备用代理。
+	StreamFailureThreshold int `mapstructure:"stream_failure_threshold"`
+	// FailureWindowSeconds: 失败计数统计窗口（秒）。
+	FailureWindowSeconds int `mapstructure:"failure_window_seconds"`
+	// FailoverTTLSeconds: 切换到备用代理后的基础冷却时间（秒）。
+	FailoverTTLSeconds int `mapstructure:"failover_ttl_seconds"`
+	// MaxFailoverTTLSeconds: 连续探活失败时的最大指数退避冷却时间（秒）。
+	MaxFailoverTTLSeconds int `mapstructure:"max_failover_ttl_seconds"`
+	// ProbeLeaseSeconds: 半开状态下单个探活请求的租约时间（秒）。
+	ProbeLeaseSeconds int `mapstructure:"probe_lease_seconds"`
 }
 
 // UserMessageQueueConfig 用户消息串行队列配置
@@ -2650,6 +2671,13 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.failure_threshold", 2)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.window_seconds", 60)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.ttl_seconds", 600)
+	viper.SetDefault("gateway.openai_proxy_failover.disabled", false)
+	viper.SetDefault("gateway.openai_proxy_failover.transport_failure_threshold", 1)
+	viper.SetDefault("gateway.openai_proxy_failover.stream_failure_threshold", 1)
+	viper.SetDefault("gateway.openai_proxy_failover.failure_window_seconds", 60)
+	viper.SetDefault("gateway.openai_proxy_failover.failover_ttl_seconds", 300)
+	viper.SetDefault("gateway.openai_proxy_failover.max_failover_ttl_seconds", 1800)
+	viper.SetDefault("gateway.openai_proxy_failover.probe_lease_seconds", 30)
 	// Grok free-tier local soft gate (scheduler-only; admin QueryQuota does not use this).
 	// Enabled by default because free detection requires an explicit free tier marker.
 	viper.SetDefault("gateway.grok.free_quota_soft_gate_enabled", true)
@@ -3770,6 +3798,24 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIProxyStreamCircuit.TTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_proxy_stream_circuit.ttl_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIProxyFailover.TransportFailureThreshold < 0 {
+		return fmt.Errorf("gateway.openai_proxy_failover.transport_failure_threshold must be non-negative")
+	}
+	if c.Gateway.OpenAIProxyFailover.StreamFailureThreshold < 0 {
+		return fmt.Errorf("gateway.openai_proxy_failover.stream_failure_threshold must be non-negative")
+	}
+	if c.Gateway.OpenAIProxyFailover.FailureWindowSeconds < 0 {
+		return fmt.Errorf("gateway.openai_proxy_failover.failure_window_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIProxyFailover.FailoverTTLSeconds < 0 {
+		return fmt.Errorf("gateway.openai_proxy_failover.failover_ttl_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIProxyFailover.MaxFailoverTTLSeconds < 0 {
+		return fmt.Errorf("gateway.openai_proxy_failover.max_failover_ttl_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIProxyFailover.ProbeLeaseSeconds < 0 {
+		return fmt.Errorf("gateway.openai_proxy_failover.probe_lease_seconds must be non-negative")
 	}
 	weights := c.Gateway.OpenAIWS.SchedulerScoreWeights
 	for _, weight := range []float64{
