@@ -242,6 +242,7 @@ func TestNewDialTLSContext_LocalTLSHandshakeCapturesRustlsClientHello(t *testing
 		t.Fatalf("expected returned conn %T to implement crypto/tls ConnectionState + Handshake/HandshakeContext", conn)
 	}
 	state := adapted.ConnectionState()
+	//nolint:staticcheck // SA1019: verifies compatibility with x/net/http2 and imroc/req/v3 ALPN checks
 	if !state.HandshakeComplete || state.NegotiatedProtocol != "h2" || !state.NegotiatedProtocolIsMutual {
 		_ = conn.Close()
 		t.Fatalf("unexpected adapted ConnectionState: %+v", state)

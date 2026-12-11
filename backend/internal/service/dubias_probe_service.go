@@ -845,7 +845,7 @@ func parseDubiasSSEResponse(r io.Reader, protocol dubias.API, started time.Time)
 		case dubias.APIResponses:
 			switch root.Get("type").String() {
 			case "response.output_text.delta":
-				textBuf.WriteString(root.Get("delta").String())
+				_, _ = textBuf.WriteString(root.Get("delta").String())
 			case "response.completed", "response.done", "response.incomplete":
 				if ft := extractResponsesFinalText(root.Get("response")); ft != "" {
 					fallbackText = ft
@@ -853,7 +853,7 @@ func parseDubiasSSEResponse(r io.Reader, protocol dubias.API, started time.Time)
 			}
 		case dubias.APIChatCompletions:
 			if delta := root.Get("choices.0.delta.content").String(); delta != "" {
-				textBuf.WriteString(delta)
+				_, _ = textBuf.WriteString(delta)
 			} else if msg := root.Get("choices.0.message.content").String(); msg != "" {
 				fallbackText = msg
 			}
@@ -861,7 +861,7 @@ func parseDubiasSSEResponse(r io.Reader, protocol dubias.API, started time.Time)
 			switch root.Get("type").String() {
 			case "content_block_delta":
 				if root.Get("delta.type").String() == "text_delta" {
-					textBuf.WriteString(root.Get("delta.text").String())
+					_, _ = textBuf.WriteString(root.Get("delta.text").String())
 				}
 			}
 		}
@@ -899,7 +899,7 @@ func acceptDubiasJSONPayload(out *dubiasParsedCall, payload []byte, protocol dub
 		var b strings.Builder
 		root.Get("content").ForEach(func(_, block gjson.Result) bool {
 			if block.Get("type").String() == "text" {
-				b.WriteString(block.Get("text").String())
+				_, _ = b.WriteString(block.Get("text").String())
 			}
 			return true
 		})
@@ -915,7 +915,7 @@ func extractResponsesFinalText(resp gjson.Result) string {
 		}
 		item.Get("content").ForEach(func(_, part gjson.Result) bool {
 			if t := part.Get("type").String(); t == "output_text" || t == "text" {
-				b.WriteString(part.Get("text").String())
+				_, _ = b.WriteString(part.Get("text").String())
 			}
 			return true
 		})

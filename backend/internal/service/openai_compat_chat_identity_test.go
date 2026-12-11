@@ -228,7 +228,9 @@ func TestForwardAsChatCompletions_SynthesizesCoherentCodexSessionAcrossTurnsAndI
 	require.NotContains(t, m0, "sandbox_mode")
 	require.NotContains(t, m0, "thread_source")
 	turn0ID, _ := m0["turn_id"].(string)
-	turn0Started, err := m0["turn_started_at_unix_ms"].(json.Number).Int64()
+	turn0Num, ok := m0["turn_started_at_unix_ms"].(json.Number)
+	require.True(t, ok)
+	turn0Started, err := turn0Num.Int64()
 	require.NoError(t, err)
 	turn0Ts, ok := codexUUIDv7TimestampMs(turn0ID)
 	require.True(t, ok)
@@ -372,7 +374,8 @@ func TestCompatChatCodexSessionStore_HashesHugeClientKeysToFixedLength(t *testin
 	defer store.mu.Unlock()
 	require.Equal(t, 4, len(store.entries))
 	for storedKey, elem := range store.entries {
-		node := elem.Value.(*compatChatCodexSessionNode)
+		node, ok := elem.Value.(*compatChatCodexSessionNode)
+		require.True(t, ok)
 		require.Len(t, storedKey, 64, "stored map key must be fixed-length SHA-256 hex")
 		require.Len(t, node.key, 64, "stored LRU node key must be fixed-length SHA-256 hex")
 	}

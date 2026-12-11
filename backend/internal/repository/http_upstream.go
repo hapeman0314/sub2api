@@ -1638,6 +1638,7 @@ func (t *tlsFingerprintH2RoundTripper) RoundTrip(req *http.Request) (*http.Respo
 		h2Req.Body = holder
 	}
 
+	//nolint:staticcheck // SA1019: custom uTLS DialTLSContext requires x/net/http2.Transport
 	resp, err := t.h2.RoundTrip(h2Req)
 	if err == nil {
 		headersReceived.Store(true)
@@ -1687,6 +1688,7 @@ func (t *tlsFingerprintH2RoundTripper) CloseIdleConnections() {
 		return
 	}
 	if t.h2 != nil {
+		//nolint:staticcheck // SA1019: custom uTLS DialTLSContext requires x/net/http2.Transport
 		t.h2.CloseIdleConnections()
 	}
 	if t.h1 != nil {

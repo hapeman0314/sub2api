@@ -267,6 +267,7 @@ func TestTLSUpstream_H2ResponseHeaderTimeoutAndStreamingBody(t *testing.T) {
 	require.NoError(t, err)
 	h2rt, ok := rt.(*tlsFingerprintH2RoundTripper)
 	require.True(t, ok)
+	//nolint:staticcheck // SA1019: verifies IdleConnTimeout on custom uTLS x/net/http2.Transport
 	require.Equal(t, 45*time.Second, h2rt.h2.IdleConnTimeout)
 	defer h2rt.CloseIdleConnections()
 

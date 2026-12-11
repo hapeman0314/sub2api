@@ -390,7 +390,8 @@ func buildDeb(t *testing.T, asar, core []byte, filler int) []byte {
 	var tarBuf bytes.Buffer
 	tw := tar.NewWriter(&tarBuf)
 	noise := make([]byte, filler)
-	rand.New(rand.NewSource(1)).Read(noise)
+	_, err := rand.New(rand.NewSource(1)).Read(noise)
+	require.NoError(t, err)
 	for _, file := range []struct {
 		name string
 		data []byte

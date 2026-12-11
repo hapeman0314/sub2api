@@ -238,11 +238,12 @@ type utlsConnAdapter struct {
 func (c *utlsConnAdapter) ConnectionState() tls.ConnectionState {
 	s := c.UConn.ConnectionState()
 	return tls.ConnectionState{
-		Version:                     s.Version,
-		HandshakeComplete:           s.HandshakeComplete,
-		DidResume:                   s.DidResume,
-		CipherSuite:                 s.CipherSuite,
-		NegotiatedProtocol:          s.NegotiatedProtocol,
+		Version:            s.Version,
+		HandshakeComplete:  s.HandshakeComplete,
+		DidResume:          s.DidResume,
+		CipherSuite:        s.CipherSuite,
+		NegotiatedProtocol: s.NegotiatedProtocol,
+		//nolint:staticcheck // SA1019: required by x/net/http2 and imroc/req/v3 ALPN checks
 		NegotiatedProtocolIsMutual:  s.NegotiatedProtocolIsMutual || s.NegotiatedProtocol != "",
 		ServerName:                  s.ServerName,
 		PeerCertificates:            s.PeerCertificates,

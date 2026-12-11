@@ -99,8 +99,8 @@ func (s *compatChatCodexSessionStore) getOrCreate(key string) (compatChatCodexSe
 	defer s.mu.Unlock()
 
 	if elem, ok := s.entries[key]; ok {
-		node := elem.Value.(*compatChatCodexSessionNode)
-		if !node.session.ExpiresAt.IsZero() && now.After(node.session.ExpiresAt) {
+		node, ok := elem.Value.(*compatChatCodexSessionNode)
+		if !ok || (!node.session.ExpiresAt.IsZero() && now.After(node.session.ExpiresAt)) {
 			s.order.Remove(elem)
 			delete(s.entries, key)
 		} else {
@@ -116,9 +116,10 @@ func (s *compatChatCodexSessionStore) getOrCreate(key string) (compatChatCodexSe
 		if oldest == nil {
 			break
 		}
-		node := oldest.Value.(*compatChatCodexSessionNode)
 		s.order.Remove(oldest)
-		delete(s.entries, node.key)
+		if node, ok := oldest.Value.(*compatChatCodexSessionNode); ok {
+			delete(s.entries, node.key)
+		}
 	}
 
 	session := compatChatCodexSession{
@@ -140,7 +141,11 @@ func (s *compatChatCodexSessionStore) evictExpiredLocked(now time.Time) {
 		if back == nil {
 			return
 		}
-		node := back.Value.(*compatChatCodexSessionNode)
+		node, ok := back.Value.(*compatChatCodexSessionNode)
+		if !ok {
+			s.order.Remove(back)
+			continue
+		}
 		if node.session.ExpiresAt.IsZero() || !now.After(node.session.ExpiresAt) {
 			return
 		}

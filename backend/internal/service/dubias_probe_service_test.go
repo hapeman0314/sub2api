@@ -189,7 +189,6 @@ func (r *dubiasStubAccountRepo) GetByID(_ context.Context, id int64) (*Account, 
 }
 
 type dubiasStubHTTPUpstream struct {
-	mu      sync.Mutex
 	handler func(req *http.Request, proxyURL string, accountID int64, profile *tlsfingerprint.Profile) (*http.Response, error)
 }
 
