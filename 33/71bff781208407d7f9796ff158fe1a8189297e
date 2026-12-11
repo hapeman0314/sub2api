@@ -1,0 +1,36 @@
+backend/internal/pkg/codexrelease/codexrelease_test.go
+  h_fd85d35ad73d3a 393-394
+backend/internal/pkg/dubias/features.go
+  h_fd85d35ad73d3a 98,100,228
+backend/internal/pkg/tlsfingerprint/codex_profile_test.go
+  h_fd85d35ad73d3a 245
+backend/internal/pkg/tlsfingerprint/dialer.go
+  h_fd85d35ad73d3a 241-246
+backend/internal/repository/http_upstream.go
+  h_fd85d35ad73d3a 1641,1691
+backend/internal/repository/http_upstream_tls_h2_test.go
+  h_fd85d35ad73d3a 270
+backend/internal/service/dubias_probe_service.go
+  h_fd85d35ad73d3a 848,856,864,902,918
+backend/internal/service/openai_agent_identity_compat_test.go
+  h_fd85d35ad73d3a 486-490
+backend/internal/service/openai_codex_turn_metadata.go
+  h_fd85d35ad73d3a 111,116-118,121-122,125-126,129-130,134-135,140-141,155,162,165,168,184
+backend/internal/service/openai_codex_wire_timezone_resolver_test.go
+  h_fd85d35ad73d3a 134-136,139-140
+backend/internal/service/openai_compat_chat_identity.go
+  h_fd85d35ad73d3a 102-103,120-122,144-148
+backend/internal/service/openai_compat_chat_identity_test.go
+  h_fd85d35ad73d3a 231-233,377-378
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3371bff781208407d7f9796ff158fe1a8189297e",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
