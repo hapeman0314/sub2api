@@ -306,12 +306,16 @@ func (s *OpenAIQuotaService) CachePostResetSnapshot(ctx context.Context, account
 		updates = make(map[string]any)
 	}
 	updates[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt}
-	return s.cacheResetCreditsSnapshot(
+	if err := s.cacheResetCreditsSnapshot(
 		ctx,
 		accountID,
 		usage.RateLimitResetCredits,
 		updates,
-	)
+	); err != nil {
+		return err
+	}
+	notifySubscriptionOfficialReset(accountID)
+	return nil
 }
 
 func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits, updates map[string]any) error {

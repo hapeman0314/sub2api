@@ -1033,8 +1033,11 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 		if err := scopedAccountIDAccess(updateCtx, s.accountRepo, accountID, "accounts.usage.read", true); err != nil {
 			return
 		}
-		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil && adminaccess.RestrictedFromContext(ctx) == nil {
-			notifyOpenAIAutoReset(accountID)
+		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil {
+			notifySubscriptionOfficialReset(accountID)
+			if adminaccess.RestrictedFromContext(ctx) == nil {
+				notifyOpenAIAutoReset(accountID)
+			}
 		}
 	}()
 }

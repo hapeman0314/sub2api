@@ -1180,6 +1180,21 @@ export default {
         keepHiddenAutoModes: '保留上游隐藏的 Codex 自动模式',
         keepHiddenAutoModesHint: '保留 codex-auto-review 等上游已在模型选择器中隐藏的自动模式，不再移除。Codex 将使用专用审查模型完成自动审批；上游清单没有其他改动时可沿用上游 ETag。默认关闭。'
       },
+      officialResetSync: {
+        title: '跟随官方 Codex 7天周期重置',
+        hint: '当分组内绑定的 OpenAI OAuth 账号官方 7 天 Codex 周期刷新时，自动重置本分组下活跃用户的订阅用量窗口。',
+        enable: '跟随官方 Codex 7天周期重置',
+        triggerMode: '触发模式',
+        triggerModeAny: '任一绑定账号重置即触发',
+        triggerModeAll: '全部绑定账号重置后触发',
+        triggerModeHint: '“任一”在首个确认账号刷新后立即触发（24 小时组级去重）；“全部”需等待分组内所有活跃 OpenAI OAuth 账号均确认刷新后才触发。',
+        resetWindows: '同步重置的用量窗口',
+        resetDaily: '日额度',
+        resetWeekly: '周额度',
+        resetMonthly: '月额度',
+        selectAtLeastOne: '开启跟随官方重置后至少选择一个用量窗口',
+        lastSynced: '最近同步：{time}（已重置 {count} 个订阅）'
+      },
       compositeRoutes: {
         action: '路由',
         title: 'Composite 路由',

@@ -198,6 +198,8 @@ type AdminGroup struct {
 	ModelAllowlist              service.GroupModelAllowlist              `json:"model_allowlist"`
 	// 固定账号获取 Codex Model Manifest 配置（仅 openai 平台使用）。
 	CodexModelsManifestConfig domain.GroupCodexModelsManifestConfig `json:"codex_models_manifest_config"`
+	// 订阅分组跟随官方 Codex 7d 重置配置与最近同步态（仅 openai 订阅分组；仅管理端可见）。
+	OfficialResetSync *service.GroupOfficialResetSyncConfig `json:"official_reset_sync,omitempty"`
 
 	// 支持的模型系列（仅 antigravity 平台使用）
 	SupportedModelScopes    []string       `json:"supported_model_scopes"`

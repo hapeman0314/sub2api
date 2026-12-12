@@ -1,0 +1,994 @@
+package service
+
+import (
+	"context"
+	"maps"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/stretchr/testify/require"
+)
+
+// --- Self-contained test doubles (no //go:build unit dependency) ---
+
+type officialResetSettingRepoStub struct {
+	mu     sync.Mutex
+	values map[string]string
+}
+
+func newOfficialResetSettingRepoStub() *officialResetSettingRepoStub {
+	return &officialResetSettingRepoStub{values: make(map[string]string)}
+}
+
+func (r *officialResetSettingRepoStub) Get(_ context.Context, key string) (*Setting, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, ok := r.values[key]
+	if !ok {
+		return nil, ErrSettingNotFound
+	}
+	return &Setting{Key: key, Value: v}, nil
+}
+
+func (r *officialResetSettingRepoStub) GetValue(ctx context.Context, key string) (string, error) {
+	s, err := r.Get(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	return s.Value, nil
+}
+
+func (r *officialResetSettingRepoStub) Set(_ context.Context, key, value string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.values[key] = value
+	return nil
+}
+
+func (r *officialResetSettingRepoStub) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := r.values[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func (r *officialResetSettingRepoStub) SetMultiple(_ context.Context, settings map[string]string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	maps.Copy(r.values, settings)
+	return nil
+}
+
+func (r *officialResetSettingRepoStub) GetAll(_ context.Context) (map[string]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]string, len(r.values))
+	maps.Copy(out, r.values)
+	return out, nil
+}
+
+func (r *officialResetSettingRepoStub) Delete(_ context.Context, key string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.values, key)
+	return nil
+}
+
+type officialResetAccountRepoStub struct {
+	AccountRepository
+	mu            sync.Mutex
+	accounts      map[int64]*Account
+	byGroup       map[int64][]int64
+	extraUpdates  map[int64][]map[string]any
+	updateExtraFn func(id int64, updates map[string]any) error
+}
+
+func newOfficialResetAccountRepoStub() *officialResetAccountRepoStub {
+	return &officialResetAccountRepoStub{
+		accounts:     make(map[int64]*Account),
+		byGroup:      make(map[int64][]int64),
+		extraUpdates: make(map[int64][]map[string]any),
+	}
+}
+
+func (r *officialResetAccountRepoStub) putAccount(acc *Account, groupIDs ...int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := *acc
+	if acc.Extra != nil {
+		cp.Extra = maps.Clone(acc.Extra)
+	}
+	cp.GroupIDs = append([]int64(nil), groupIDs...)
+	r.accounts[acc.ID] = &cp
+	for _, gid := range groupIDs {
+		r.byGroup[gid] = append(r.byGroup[gid], acc.ID)
+	}
+}
+
+func (r *officialResetAccountRepoStub) setGroupAccounts(groupID int64, ids []int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.byGroup[groupID] = append([]int64(nil), ids...)
+}
+
+func (r *officialResetAccountRepoStub) GetByID(_ context.Context, id int64) (*Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	acc, ok := r.accounts[id]
+	if !ok {
+		return nil, ErrAccountNotFound
+	}
+	cp := *acc
+	if acc.Extra != nil {
+		cp.Extra = maps.Clone(acc.Extra)
+	}
+	cp.GroupIDs = append([]int64(nil), acc.GroupIDs...)
+	return &cp, nil
+}
+
+func (r *officialResetAccountRepoStub) ListByGroup(_ context.Context, groupID int64) ([]Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := r.byGroup[groupID]
+	out := make([]Account, 0, len(ids))
+	for _, id := range ids {
+		acc, ok := r.accounts[id]
+		if !ok {
+			continue
+		}
+		cp := *acc
+		if acc.Extra != nil {
+			cp.Extra = maps.Clone(acc.Extra)
+		}
+		cp.GroupIDs = append([]int64(nil), acc.GroupIDs...)
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func (r *officialResetAccountRepoStub) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.updateExtraFn != nil {
+		if err := r.updateExtraFn(id, updates); err != nil {
+			return err
+		}
+	}
+	acc, ok := r.accounts[id]
+	if !ok {
+		return ErrAccountNotFound
+	}
+	if acc.Extra == nil {
+		acc.Extra = make(map[string]any)
+	}
+	maps.Copy(acc.Extra, updates)
+	r.extraUpdates[id] = append(r.extraUpdates[id], maps.Clone(updates))
+	return nil
+}
+
+type officialResetGroupReaderStub struct {
+	mu     sync.Mutex
+	groups map[int64]*Group
+}
+
+func (r *officialResetGroupReaderStub) GetByID(_ context.Context, id int64) (*Group, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, ok := r.groups[id]
+	if !ok {
+		return nil, ErrGroupNotFound
+	}
+	cp := *g
+	return &cp, nil
+}
+
+type officialResetQuotaProberStub struct {
+	mu        sync.Mutex
+	usages    map[int64]*OpenAIQuotaUsage
+	probeHits map[int64]int
+}
+
+func newOfficialResetQuotaProberStub() *officialResetQuotaProberStub {
+	return &officialResetQuotaProberStub{
+		usages:    make(map[int64]*OpenAIQuotaUsage),
+		probeHits: make(map[int64]int),
+	}
+}
+
+func (p *officialResetQuotaProberStub) QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+	if !isOpenAIAutoResetContext(ctx) {
+		return nil, infraerrors.Forbidden("MISSING_AUTO_RESET_CTX", "missing auto-reset context")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.probeHits[accountID]++
+	return p.usages[accountID], nil
+}
+
+type officialResetCall struct {
+	GroupID      int64
+	ResetDaily   bool
+	ResetWeekly  bool
+	ResetMonthly bool
+}
+
+type officialResetTargetStub struct {
+	mu        sync.Mutex
+	calls     []officialResetCall
+	returnCnt int
+	returnErr error
+}
+
+func (r *officialResetTargetStub) ResetActiveGroupSubscriptions(_ context.Context, groupID int64, resetDaily, resetWeekly, resetMonthly bool) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, officialResetCall{
+		GroupID:      groupID,
+		ResetDaily:   resetDaily,
+		ResetWeekly:  resetWeekly,
+		ResetMonthly: resetMonthly,
+	})
+	if r.returnErr != nil {
+		return 0, r.returnErr
+	}
+	return r.returnCnt, nil
+}
+
+type officialResetUserSubRepoStub struct {
+	UserSubscriptionRepository
+	mu             sync.Mutex
+	subs           []UserSubscription
+	resetCalls     []int64
+	resetWindows   map[int64][3]bool
+	getActiveCalls int
+}
+
+func (r *officialResetUserSubRepoStub) List(
+	_ context.Context,
+	params pagination.PaginationParams,
+	_ *int64,
+	groupID *int64,
+	status, _, _, _ string,
+) ([]UserSubscription, *pagination.PaginationResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var filtered []UserSubscription
+	for _, sub := range r.subs {
+		if groupID != nil && sub.GroupID != *groupID {
+			continue
+		}
+		if status != "" && sub.Status != status {
+			continue
+		}
+		filtered = append(filtered, sub)
+	}
+	total := int64(len(filtered))
+	pageSize := params.PageSize
+	if pageSize <= 0 {
+		pageSize = 200
+	}
+	start := (params.Page - 1) * pageSize
+	if start >= len(filtered) {
+		return []UserSubscription{}, &pagination.PaginationResult{Total: total, Page: params.Page, PageSize: pageSize, Pages: 1}, nil
+	}
+	end := min(start+pageSize, len(filtered))
+	pages := int((total + int64(pageSize) - 1) / int64(pageSize))
+	return filtered[start:end], &pagination.PaginationResult{Total: total, Page: params.Page, PageSize: pageSize, Pages: pages}, nil
+}
+
+func (r *officialResetUserSubRepoStub) GetActiveByUserIDAndGroupID(_ context.Context, userID, groupID int64) (*UserSubscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.getActiveCalls++
+	for i := range r.subs {
+		if r.subs[i].UserID == userID && r.subs[i].GroupID == groupID {
+			cp := r.subs[i]
+			return &cp, nil
+		}
+	}
+	return nil, ErrSubscriptionNotFound
+}
+
+func (r *officialResetUserSubRepoStub) ResetUsageWindows(_ context.Context, id int64, resetDaily, resetWeekly, resetMonthly bool, _, _ time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resetCalls = append(r.resetCalls, id)
+	if r.resetWindows == nil {
+		r.resetWindows = make(map[int64][3]bool)
+	}
+	r.resetWindows[id] = [3]bool{resetDaily, resetWeekly, resetMonthly}
+	return nil
+}
+
+type officialResetBillingCacheStub struct {
+	BillingCache
+	mu                 sync.Mutex
+	invalidatedPairs   [][2]int64
+	publishedCacheKeys []string
+}
+
+func (c *officialResetBillingCacheStub) InvalidateSubscriptionCache(_ context.Context, userID, groupID int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.invalidatedPairs = append(c.invalidatedPairs, [2]int64{userID, groupID})
+	return nil
+}
+
+func (c *officialResetBillingCacheStub) PublishSubscriptionCacheInvalidation(_ context.Context, cacheKey string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.publishedCacheKeys = append(c.publishedCacheKeys, cacheKey)
+	return nil
+}
+
+func (c *officialResetBillingCacheStub) SubscribeSubscriptionCacheInvalidation(_ context.Context, _ func(cacheKey string)) error {
+	return nil
+}
+
+type officialResetGroupRepoStub struct {
+	GroupRepository
+	mu            sync.Mutex
+	nextID        int64
+	groups        map[int64]*Group
+	deletedIDs    []int64
+	duplicateSrcs map[int64]int64
+}
+
+func newOfficialResetGroupRepoStub() *officialResetGroupRepoStub {
+	return &officialResetGroupRepoStub{
+		nextID:        100,
+		groups:        make(map[int64]*Group),
+		duplicateSrcs: make(map[int64]int64),
+	}
+}
+
+func (r *officialResetGroupRepoStub) Create(_ context.Context, g *Group) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nextID++
+	g.ID = r.nextID
+	cp := *g
+	r.groups[g.ID] = &cp
+	return nil
+}
+
+func (r *officialResetGroupRepoStub) GetByID(_ context.Context, id int64) (*Group, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g, ok := r.groups[id]
+	if !ok {
+		return nil, ErrGroupNotFound
+	}
+	cp := *g
+	return &cp, nil
+}
+
+func (r *officialResetGroupRepoStub) GetByIDLite(ctx context.Context, id int64) (*Group, error) {
+	return r.GetByID(ctx, id)
+}
+
+func (r *officialResetGroupRepoStub) Update(_ context.Context, g *Group) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := *g
+	r.groups[g.ID] = &cp
+	return nil
+}
+
+func (r *officialResetGroupRepoStub) DeleteCascade(_ context.Context, id int64) ([]int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.groups, id)
+	r.deletedIDs = append(r.deletedIDs, id)
+	return nil, nil
+}
+
+func (r *officialResetGroupRepoStub) ListWithFilters(_ context.Context, _ pagination.PaginationParams, _, _, _ string, _ *bool) ([]Group, *pagination.PaginationResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Group, 0, len(r.groups))
+	for _, g := range r.groups {
+		out = append(out, *g)
+	}
+	return out, &pagination.PaginationResult{Total: int64(len(out)), Page: 1, PageSize: 20, Pages: 1}, nil
+}
+
+func (r *officialResetGroupRepoStub) ListActive(ctx context.Context) ([]Group, error) {
+	groups, _, err := r.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 100}, "", "", "", nil)
+	return groups, err
+}
+
+func (r *officialResetGroupRepoStub) ListActiveByPlatform(ctx context.Context, _ string) ([]Group, error) {
+	return r.ListActive(ctx)
+}
+
+func (r *officialResetGroupRepoStub) FindByDuplicateOperationID(_ context.Context, _ string) (*Group, error) {
+	return nil, nil
+}
+
+func (r *officialResetGroupRepoStub) CreateFromSource(_ context.Context, g *Group, sourceGroupID int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nextID++
+	g.ID = r.nextID
+	cp := *g
+	r.groups[g.ID] = &cp
+	r.duplicateSrcs[g.ID] = sourceGroupID
+	return nil
+}
+
+// --- Test Group 1: First observation, jitter <24h, rollover >=24h ---
+
+func TestOfficialResetSync_FirstObservationJitterAndRollover(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 3}
+
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	groupID := int64(5001)
+	accountID := int64(11)
+
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, nil, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	baseline := now.Add(5 * 24 * time.Hour)
+
+	// 1. First observation: stores baseline only, must NOT trigger reset.
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, baseline, []int64{accountID}))
+	require.Empty(t, target.calls)
+	state, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, baseline.Format(time.RFC3339), state.ObservedResetAt["11"])
+
+	// 2. Small positive jitter (+45m, <24h): ignored AND baseline must NOT drift.
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, baseline.Add(45*time.Minute), []int64{accountID}))
+	require.Empty(t, target.calls)
+	state, err = loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, baseline.Format(time.RFC3339), state.ObservedResetAt["11"], "jitter must not advance baseline")
+
+	// 3. Another jitter (+23h59m, still <24h): still ignored, no drift.
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, baseline.Add(23*time.Hour+59*time.Minute), []int64{accountID}))
+	require.Empty(t, target.calls)
+
+	// 4. Genuine 7d rollover (+7d >= 24h): triggers group reset and records state.
+	rolledOver := baseline.Add(7 * 24 * time.Hour)
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, rolledOver, []int64{accountID}))
+	require.Len(t, target.calls, 1)
+	require.Equal(t, officialResetCall{GroupID: groupID, ResetWeekly: true}, target.calls[0])
+
+	state, err = loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, rolledOver.Format(time.RFC3339), state.ObservedResetAt["11"])
+	require.Equal(t, now.Format(time.RFC3339), state.LastSyncedAt)
+	require.Equal(t, 3, state.LastSyncedCount)
+	require.Equal(t, accountID, state.LastTriggerAccountID)
+}
+
+// --- Test Group 2: trigger_mode="any" with 24h dedupe cooldown ---
+
+func TestOfficialResetSync_AnyModeDedupesSecondAccountWithinCooldown(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 5}
+
+	now := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	groupID := int64(5002)
+
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, nil, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetDaily:  true,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	t0 := now.Add(2 * 24 * time.Hour)
+	// Seed baselines for account 21 and account 22 via first observation.
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, 21, t0, []int64{21, 22}))
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, 22, t0.Add(15*time.Minute), []int64{21, 22}))
+	require.Empty(t, target.calls)
+
+	// Account 21 rolls over first -> triggers group reset.
+	t1Acc21 := t0.Add(7 * 24 * time.Hour)
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, 21, t1Acc21, []int64{21, 22}))
+	require.Len(t, target.calls, 1)
+	require.Equal(t, officialResetCall{GroupID: groupID, ResetDaily: true, ResetWeekly: true}, target.calls[0])
+
+	// 17 minutes later, Account 22 rolls over -> advances its baseline, but skipped due to 24h cooldown!
+	now = now.Add(17 * time.Minute)
+	t1Acc22 := t0.Add(15*time.Minute + 7*24*time.Hour)
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, 22, t1Acc22, []int64{21, 22}))
+	require.Len(t, target.calls, 1, "2nd account within 24h cooldown must be deduped")
+
+	state, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, t1Acc22.Format(time.RFC3339), state.ObservedResetAt["22"], "2nd account baseline should still advance")
+}
+
+// --- Test Group 3: trigger_mode="all" persistence across restart & pruning ---
+
+func TestOfficialResetSync_AllModePersistsPendingAndPrunesIneligible(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 4}
+
+	now := time.Date(2026, 5, 15, 8, 0, 0, 0, time.UTC)
+	groupID := int64(5003)
+
+	parentID := int64(31)
+	accountRepo.putAccount(&Account{ID: 31, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive}, groupID)
+	accountRepo.putAccount(&Account{ID: 32, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive}, groupID)
+	// Shadow account and inactive account bound to the group must be ignored as ineligible.
+	accountRepo.putAccount(&Account{ID: 33, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, ParentAccountID: &parentID}, groupID)
+	accountRepo.putAccount(&Account{ID: 34, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusDisabled}, groupID)
+
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, nil, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:      true,
+		TriggerMode:  OfficialResetTriggerModeAll,
+		ResetWeekly:  true,
+		ResetMonthly: true,
+	}, now)
+	require.NoError(t, err)
+
+	syncer1 := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer1.resetter = target
+	syncer1.now = func() time.Time { return now }
+
+	t0 := now.Add(24 * time.Hour)
+	require.NoError(t, syncer1.evaluateObservation(ctx, groupID, 31, t0, nil))
+	require.NoError(t, syncer1.evaluateObservation(ctx, groupID, 32, t0, nil))
+
+	// Account 31 rolls over -> only 1 of 2 eligible confirmed, persisted in PendingResetAccountIDs.
+	t1 := t0.Add(7 * 24 * time.Hour)
+	require.NoError(t, syncer1.evaluateObservation(ctx, groupID, 31, t1, nil))
+	require.Empty(t, target.calls)
+
+	state, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{31}, state.PendingResetAccountIDs)
+
+	// Simulate container restart by creating a brand new syncer instance backed by same settingRepo.
+	syncer2 := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer2.resetter = target
+	syncer2.now = func() time.Time { return now.Add(10 * time.Minute) }
+
+	// Account 32 rolls over -> both eligible accounts (31 & 32) confirmed (shadow 33 & disabled 34 excluded) -> fires!
+	require.NoError(t, syncer2.evaluateObservation(ctx, groupID, 32, t1, nil))
+	require.Len(t, target.calls, 1)
+	require.Equal(t, officialResetCall{GroupID: groupID, ResetWeekly: true, ResetMonthly: true}, target.calls[0])
+
+	state, err = loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Empty(t, state.PendingResetAccountIDs)
+
+	// Second cycle (after 24h cooldown): Acc 31 confirms, then Acc 32 is unbound from the group -> tick prunes & fires!
+	now = now.Add(8 * 24 * time.Hour)
+	syncer2.now = func() time.Time { return now }
+	t2 := t1.Add(7 * 24 * time.Hour)
+	require.NoError(t, syncer2.evaluateObservation(ctx, groupID, 31, t2, nil))
+	require.Len(t, target.calls, 1)
+
+	accountRepo.setGroupAccounts(groupID, []int64{31, 33, 34})
+	require.NoError(t, syncer2.reconcileGroupStateOnTick(ctx, groupID, []int64{31}))
+	require.Len(t, target.calls, 2, "removing unconfirmed account in all-mode should trigger once remaining eligible are all confirmed")
+}
+
+// --- Test Group 4: Active probing ticker ($500-cap blackout), cooldown, filtering ---
+
+func TestOfficialResetSync_ActiveProbingTickerAndCooldown(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	prober := newOfficialResetQuotaProberStub()
+	target := &officialResetTargetStub{returnCnt: 2}
+
+	now := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+	groupID := int64(5004)
+	groupReader := &officialResetGroupReaderStub{
+		groups: map[int64]*Group{
+			groupID: {
+				ID:               groupID,
+				Platform:         PlatformOpenAI,
+				SubscriptionType: SubscriptionTypeSubscription,
+				Status:           StatusActive,
+			},
+		},
+	}
+
+	pastReset := now.Add(-5 * time.Minute)
+	parentID := int64(41)
+	// Eligible account with expired codex_7d_reset_at <= now (blackout scenario).
+	accountRepo.putAccount(&Account{
+		ID:       41,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+		Extra:    map[string]any{"codex_7d_reset_at": pastReset.Format(time.RFC3339)},
+	}, groupID)
+	// Eligible account with nil codex_7d_reset_at (never observed yet).
+	accountRepo.putAccount(&Account{
+		ID:       42,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+		Extra:    map[string]any{},
+	}, groupID)
+	// Ineligible accounts: shadow, inactive, apikey -> must NEVER be probed.
+	accountRepo.putAccount(&Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, ParentAccountID: &parentID}, groupID)
+	accountRepo.putAccount(&Account{ID: 44, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusDisabled}, groupID)
+	accountRepo.putAccount(&Account{ID: 45, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive}, groupID)
+
+	// Enable policy and seed historical baseline for account 41 (pastReset).
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, nil, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+	require.NoError(t, saveSubscriptionOfficialResetState(ctx, settingRepo, groupID, &SubscriptionOfficialResetState{
+		ObservedResetAt: map[string]string{"41": pastReset.Format(time.RFC3339)},
+	}))
+
+	// Upstream returns rolled-over 7d window (+7 days) for acc 41 and initial window for acc 42.
+	prober.usages[41] = &OpenAIQuotaUsage{
+		FetchedAt: now.Unix(),
+		RateLimit: &OpenAIRateLimit{
+			SecondaryWindow: &OpenAIRateLimitWindow{
+				UsedPercent:        0,
+				LimitWindowSeconds: 7 * 24 * 3600,
+				ResetAfterSeconds:  7 * 24 * 3600,
+			},
+		},
+	}
+	prober.usages[42] = &OpenAIQuotaUsage{
+		FetchedAt: now.Unix(),
+		RateLimit: &OpenAIRateLimit{
+			SecondaryWindow: &OpenAIRateLimitWindow{
+				UsedPercent:        12,
+				LimitWindowSeconds: 7 * 24 * 3600,
+				ResetAfterSeconds:  3 * 24 * 3600,
+			},
+		},
+	}
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, groupReader, prober, nil, nil)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	// Run active tick: should probe 41 & 42, persist updates, skip 43/44/45, and trigger group reset for 41!
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 1, prober.probeHits[41])
+	require.Equal(t, 1, prober.probeHits[42])
+	require.Equal(t, 0, prober.probeHits[43], "shadow account must not be probed")
+	require.Equal(t, 0, prober.probeHits[44], "inactive account must not be probed")
+	require.Equal(t, 0, prober.probeHits[45], "apikey account must not be probed")
+	require.NotEmpty(t, accountRepo.extraUpdates[41], "fresh snapshot must be persisted via UpdateExtra")
+	require.Len(t, target.calls, 1)
+
+	// Put acc 42 back to expired to verify 10-minute probe cooldown prevents re-probing at +3m.
+	require.NoError(t, accountRepo.UpdateExtra(ctx, 42, map[string]any{"codex_7d_reset_at": now.Add(-time.Minute).Format(time.RFC3339)}))
+	now = now.Add(3 * time.Minute)
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 1, prober.probeHits[42], "10m probe cooldown must suppress re-probe at +3m")
+
+	// After 10 minutes pass (+11m total), cooldown expires and acc 42 can be probed again.
+	now = now.Add(8 * time.Minute)
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 2, prober.probeHits[42], "probe should resume after 10m cooldown")
+
+	// Start/Stop lifecycle smoke test: zero leaked goroutines.
+	t.Cleanup(syncer.Stop)
+	syncer.Start()
+	require.True(t, syncer.hasEnabledGroups.Load())
+	syncer.Stop()
+}
+
+// --- Test Group 5: Disable -> re-enable clears stale baselines; enable seeds future baselines ---
+
+func TestOfficialResetSync_DisableClearsBaselinesAndEnableSeedsFutureBaselines(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+
+	now := time.Date(2026, 6, 10, 9, 0, 0, 0, time.UTC)
+	groupID := int64(5005)
+	futureReset := now.Add(4 * 24 * time.Hour)
+	pastReset := now.Add(-2 * time.Hour)
+	parentID := int64(51)
+
+	accountRepo.putAccount(&Account{
+		ID:       51,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+		Extra:    map[string]any{"codex_7d_reset_at": futureReset.Format(time.RFC3339)},
+	}, groupID)
+	accountRepo.putAccount(&Account{
+		ID:       52,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+		Extra:    map[string]any{"codex_7d_reset_at": pastReset.Format(time.RFC3339)},
+	}, groupID)
+	accountRepo.putAccount(&Account{
+		ID:              53,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		Status:          StatusActive,
+		ParentAccountID: &parentID,
+		Extra:           map[string]any{"codex_7d_reset_at": futureReset.Format(time.RFC3339)},
+	}, groupID)
+
+	// Pre-populate stale runtime state with a previous sync record.
+	require.NoError(t, saveSubscriptionOfficialResetState(ctx, settingRepo, groupID, &SubscriptionOfficialResetState{
+		ObservedResetAt:        map[string]string{"999": now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)},
+		PendingResetAccountIDs: []int64{999},
+		LastSyncedAt:           now.Add(-14 * 24 * time.Hour).Format(time.RFC3339),
+		LastSyncedCount:        7,
+	}))
+	// First enable -> disable -> verify baselines/pending cleared while LastSynced* preserved.
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, accountRepo, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     false,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+
+	disabledState, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Empty(t, disabledState.ObservedResetAt)
+	require.Empty(t, disabledState.PendingResetAccountIDs)
+	require.Equal(t, 7, disabledState.LastSyncedCount)
+	require.NotEmpty(t, disabledState.LastSyncedAt)
+
+	// Re-enable (false -> true): should seed acc 51 (future > now) only, skipping acc 52 (past) & acc 53 (shadow).
+	cfg, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, accountRepo, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+	require.True(t, cfg.Enabled)
+	require.Equal(t, 7, cfg.LastSyncedCount)
+
+	enabledState, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"51": futureReset.Format(time.RFC3339)}, enabledState.ObservedResetAt)
+	require.Empty(t, enabledState.PendingResetAccountIDs)
+}
+
+// --- Test Group 6: ResetActiveGroupSubscriptions & cache invalidation ---
+
+func TestSubscriptionService_ResetActiveGroupSubscriptions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	windowStart := now.Add(-48 * time.Hour)
+	groupID := int64(5006)
+
+	subRepo := &officialResetUserSubRepoStub{
+		subs: []UserSubscription{
+			// Active, activated with usage -> MUST reset.
+			{
+				ID:                101,
+				UserID:            1001,
+				GroupID:           groupID,
+				Status:            SubscriptionStatusActive,
+				ExpiresAt:         now.Add(10 * 24 * time.Hour),
+				WeeklyWindowStart: &windowStart,
+				WeeklyUsageUSD:    45.5,
+			},
+			// Active, unactivated zero-usage -> MUST skip (lazy-activation guard).
+			{
+				ID:        102,
+				UserID:    1002,
+				GroupID:   groupID,
+				Status:    SubscriptionStatusActive,
+				ExpiresAt: now.Add(10 * 24 * time.Hour),
+			},
+			// Active, expired timestamp defensively skipped.
+			{
+				ID:                103,
+				UserID:            1003,
+				GroupID:           groupID,
+				Status:            SubscriptionStatusActive,
+				ExpiresAt:         now.Add(-time.Minute),
+				WeeklyWindowStart: &windowStart,
+				WeeklyUsageUSD:    12.0,
+			},
+			// Another group -> excluded.
+			{
+				ID:                104,
+				UserID:            1004,
+				GroupID:           groupID + 1,
+				Status:            SubscriptionStatusActive,
+				ExpiresAt:         now.Add(10 * 24 * time.Hour),
+				WeeklyWindowStart: &windowStart,
+				WeeklyUsageUSD:    8.0,
+			},
+		},
+	}
+
+	billingCacheStub := &officialResetBillingCacheStub{}
+	billingCacheSvc := &BillingCacheService{cache: billingCacheStub}
+	svc := NewSubscriptionService(nil, subRepo, billingCacheSvc, nil, &config.Config{
+		SubscriptionCache: config.SubscriptionCacheConfig{
+			L1Size:       32,
+			L1TTLSeconds: 60,
+		},
+	})
+	svc.now = func() time.Time { return now }
+	t.Cleanup(svc.Stop)
+
+	// Warm L1 cache for user 1001.
+	_, err := svc.GetActiveSubscription(ctx, 1001, groupID)
+	require.NoError(t, err)
+	svc.subCacheL1.Wait()
+	require.Equal(t, 1, subRepo.getActiveCalls)
+
+	count, err := svc.ResetActiveGroupSubscriptions(ctx, groupID, false, true, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.Equal(t, []int64{101}, subRepo.resetCalls)
+	require.Equal(t, [3]bool{false, true, false}, subRepo.resetWindows[101])
+
+	// Verify L1 cache invalidated synchronously (next read hits repo again).
+	_, err = svc.GetActiveSubscription(ctx, 1001, groupID)
+	require.NoError(t, err)
+	require.Equal(t, 2, subRepo.getActiveCalls)
+
+	// Verify Redis billing cache + cross-instance Pub/Sub invalidation called.
+	require.Equal(t, [][2]int64{{1001, groupID}}, billingCacheStub.invalidatedPairs)
+	require.Equal(t, []string{subCacheKey(1001, groupID)}, billingCacheStub.publishedCacheKeys)
+}
+
+// --- Test Group 7: Admin CRUD validation, partial PUT, duplicate, delete ---
+
+func TestAdminGroupOfficialResetSync_CRUDValidationAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	settingSvc := NewSettingService(settingRepo, &config.Config{})
+	groupRepo := newOfficialResetGroupRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+
+	adminSvc := &adminServiceImpl{
+		groupRepo:          groupRepo,
+		groupDuplicateRepo: groupRepo,
+		accountRepo:        accountRepo,
+		settingService:     settingSvc,
+	}
+
+	// 1. Validation rejects non-OpenAI platform when enabled.
+	_, err := adminSvc.CreateGroup(ctx, &CreateGroupInput{
+		Name:             "anthropic-sub",
+		Platform:         PlatformAnthropic,
+		RateMultiplier:   1.0,
+		SubscriptionType: SubscriptionTypeSubscription,
+		OfficialResetSync: &GroupOfficialResetSyncConfig{
+			Enabled:     true,
+			TriggerMode: OfficialResetTriggerModeAny,
+			ResetWeekly: true,
+		},
+	})
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+
+	// 2. Validation rejects standard group when enabled.
+	_, err = adminSvc.CreateGroup(ctx, &CreateGroupInput{
+		Name:             "openai-std",
+		Platform:         PlatformOpenAI,
+		RateMultiplier:   1.0,
+		SubscriptionType: SubscriptionTypeStandard,
+		OfficialResetSync: &GroupOfficialResetSyncConfig{
+			Enabled:     true,
+			TriggerMode: OfficialResetTriggerModeAny,
+			ResetWeekly: true,
+		},
+	})
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+
+	// 3. Validation rejects enabled with zero windows selected.
+	_, err = adminSvc.CreateGroup(ctx, &CreateGroupInput{
+		Name:             "openai-sub-nowindow",
+		Platform:         PlatformOpenAI,
+		RateMultiplier:   1.0,
+		SubscriptionType: SubscriptionTypeSubscription,
+		OfficialResetSync: &GroupOfficialResetSyncConfig{
+			Enabled:     true,
+			TriggerMode: OfficialResetTriggerModeAny,
+		},
+	})
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+
+	// 4. Valid creation persists policy and hydrates on GetGroup.
+	created, err := adminSvc.CreateGroup(ctx, &CreateGroupInput{
+		Name:             "openai-sub-sync",
+		Platform:         PlatformOpenAI,
+		RateMultiplier:   1.0,
+		SubscriptionType: SubscriptionTypeSubscription,
+		OfficialResetSync: &GroupOfficialResetSyncConfig{
+			Enabled:     true,
+			TriggerMode: OfficialResetTriggerModeAll,
+			ResetWeekly: true,
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, created.OfficialResetSync)
+	require.True(t, created.OfficialResetSync.Enabled)
+	require.Equal(t, OfficialResetTriggerModeAll, created.OfficialResetSync.TriggerMode)
+
+	fetched, err := adminSvc.GetGroup(ctx, created.ID)
+	require.NoError(t, err)
+	require.NotNil(t, fetched.OfficialResetSync)
+	require.True(t, fetched.OfficialResetSync.Enabled)
+	require.Equal(t, OfficialResetTriggerModeAll, fetched.OfficialResetSync.TriggerMode)
+
+	// 5. Partial PUT (OfficialResetSync == nil) preserves existing policy.
+	updated, err := adminSvc.UpdateGroup(ctx, created.ID, &UpdateGroupInput{
+		Name: "openai-sub-sync-renamed",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, updated.OfficialResetSync)
+	require.True(t, updated.OfficialResetSync.Enabled)
+	require.Equal(t, OfficialResetTriggerModeAll, updated.OfficialResetSync.TriggerMode)
+
+	// 6. DuplicateGroup copies policy with clean state.
+	require.NoError(t, saveSubscriptionOfficialResetState(ctx, settingRepo, created.ID, &SubscriptionOfficialResetState{
+		ObservedResetAt: map[string]string{"11": time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339)},
+		LastSyncedAt:    time.Now().UTC().Format(time.RFC3339),
+		LastSyncedCount: 9,
+	}))
+	dup, err := adminSvc.DuplicateGroup(ctx, created.ID, "admin:1", "op-dup-1")
+	require.NoError(t, err)
+	require.NotNil(t, dup.OfficialResetSync)
+	require.True(t, dup.OfficialResetSync.Enabled)
+	require.Equal(t, OfficialResetTriggerModeAll, dup.OfficialResetSync.TriggerMode)
+	require.Empty(t, dup.OfficialResetSync.LastSyncedAt)
+	require.Zero(t, dup.OfficialResetSync.LastSyncedCount)
+
+	// 7. Switching subscription_type to standard silently disables policy & clears baselines.
+	switched, err := adminSvc.UpdateGroup(ctx, created.ID, &UpdateGroupInput{
+		SubscriptionType: SubscriptionTypeStandard,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, switched.OfficialResetSync)
+	require.False(t, switched.OfficialResetSync.Enabled)
+	switchedState, err := loadSubscriptionOfficialResetState(ctx, settingRepo, created.ID)
+	require.NoError(t, err)
+	require.Empty(t, switchedState.ObservedResetAt)
+
+	// 8. DeleteGroup removes policy entry and state setting key.
+	require.NoError(t, adminSvc.DeleteGroup(ctx, created.ID))
+	_, exists, err := getGroupOfficialResetPolicy(ctx, settingRepo, created.ID)
+	require.NoError(t, err)
+	require.False(t, exists)
+	_, err = settingRepo.GetValue(ctx, subscriptionOfficialResetStateKey(created.ID))
+	require.ErrorIs(t, err, ErrSettingNotFound)
+}

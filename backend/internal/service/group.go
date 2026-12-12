@@ -114,6 +114,9 @@ type Group struct {
 	// 固定账号列表拉取并合并，不经过调度器（仅 openai 平台）。
 	CodexModelsManifestConfig GroupCodexModelsManifestConfig
 
+	// OfficialResetSync 订阅分组跟随官方 Codex 7d 重置配置与最近同步态（仅 openai 订阅分组；仅管理端可见）。
+	OfficialResetSync *GroupOfficialResetSyncConfig
+
 	// RPMLimit 分组级每分钟请求数上限（0 = 不限制）。
 	// 一旦设置即接管该分组用户的限流（覆盖用户级 rpm_limit），可被 user-group rpm_override 进一步覆盖。
 	RPMLimit int

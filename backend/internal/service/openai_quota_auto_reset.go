@@ -97,6 +97,8 @@ type OpenAIQuotaAutoResetService struct {
 	settings    *SettingService
 	leaderLock  LeaderLockCache
 
+	officialResetSyncer *SubscriptionOfficialResetSyncer
+
 	ctx     context.Context
 	cancel  context.CancelFunc
 	queue   chan int64
@@ -153,6 +155,9 @@ func (s *OpenAIQuotaAutoResetService) Stop() {
 	}
 	s.stop.Do(func() {
 		clearOpenAIAutoResetNotifier(s)
+		if s.officialResetSyncer != nil {
+			s.officialResetSyncer.Stop()
+		}
 		s.cancel()
 		s.wg.Wait()
 	})
@@ -623,6 +628,7 @@ func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, acc
 		if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
 			return err
 		}
+		notifySubscriptionOfficialReset(accountID)
 	}
 	return s.quota.CacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits)
 }

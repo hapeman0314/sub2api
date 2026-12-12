@@ -744,6 +744,11 @@
                 :placeholder="t('admin.groups.subscription.noLimit')"
               />
             </div>
+            <OfficialResetSyncFields
+              v-if="createForm.platform === 'openai'"
+              ref="createOfficialResetSyncRef"
+              v-model="createOfficialResetSyncConfig"
+            />
           </div>
         </div>
 
@@ -2340,6 +2345,11 @@
                 :placeholder="t('admin.groups.subscription.noLimit')"
               />
             </div>
+            <OfficialResetSyncFields
+              v-if="editForm.platform === 'openai'"
+              ref="editOfficialResetSyncRef"
+              v-model="editOfficialResetSyncConfig"
+            />
           </div>
         </div>
 
@@ -4207,6 +4217,7 @@ import type {
   CompositeRouteEndpoint,
   CompositeRouteMatchType,
   GroupI18n,
+  GroupOfficialResetSyncConfig,
   GroupPlatform,
   SubscriptionType,
 } from "@/types";
@@ -4234,6 +4245,7 @@ import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesMo
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
+import OfficialResetSyncFields from "@/components/admin/group/OfficialResetSyncFields.vue";
 import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
 import type { PricingFormEntry } from "@/components/admin/channel/types";
 import {
@@ -4837,6 +4849,46 @@ const createCodexManifestDefaults = (): CodexModelsManifestConfig => ({
 });
 const editCodexManifestConfig = ref<CodexModelsManifestConfig>(createCodexManifestDefaults());
 const editCodexManifestAccountNames = ref<Record<number, string>>({});
+// 订阅分组跟随官方 Codex 7d 重置配置（仅 openai 订阅分组）
+type OfficialResetSyncFieldsExpose = {
+  validate: () => boolean;
+  resetValidation: () => void;
+};
+const createOfficialResetSyncRef = ref<OfficialResetSyncFieldsExpose | null>(null);
+const editOfficialResetSyncRef = ref<OfficialResetSyncFieldsExpose | null>(null);
+const createOfficialResetSyncDefaults = (): GroupOfficialResetSyncConfig => ({
+  enabled: false,
+  trigger_mode: "any",
+  reset_daily: false,
+  reset_weekly: true,
+  reset_monthly: false,
+});
+const createOfficialResetSyncConfig = ref<GroupOfficialResetSyncConfig>(
+  createOfficialResetSyncDefaults(),
+);
+const editOfficialResetSyncConfig = ref<GroupOfficialResetSyncConfig>(
+  createOfficialResetSyncDefaults(),
+);
+const isOfficialResetSyncSupported = (
+  platform: GroupPlatform,
+  subscriptionType: SubscriptionType,
+): boolean => platform === "openai" && subscriptionType === "subscription";
+const buildOfficialResetSyncPayload = (
+  platform: GroupPlatform,
+  subscriptionType: SubscriptionType,
+  cfg: GroupOfficialResetSyncConfig,
+): GroupOfficialResetSyncConfig | undefined => {
+  if (!isOfficialResetSyncSupported(platform, subscriptionType)) {
+    return undefined;
+  }
+  return {
+    enabled: cfg.enabled,
+    trigger_mode: cfg.trigger_mode === "all" ? "all" : "any",
+    reset_daily: cfg.reset_daily,
+    reset_weekly: cfg.reset_weekly,
+    reset_monthly: cfg.reset_monthly,
+  };
+};
 const modelAllowlistCandidatesTracker = createModelAllowlistCandidatesTracker();
 const createModelAllowlistSelectedCount = computed(
   () => createModelAllowlistState.items.filter((item) => item.selected).length,
@@ -5777,6 +5829,8 @@ const closeCreateModal = () => {
   createForm.max_reasoning_effort_over_limit = reasoningEffortOverLimitDowngrade;
   createForm.reasoning_effort_mappings = [];
   createReasoningEffortPolicyRef.value?.resetValidation();
+  createOfficialResetSyncConfig.value = createOfficialResetSyncDefaults();
+  createOfficialResetSyncRef.value?.resetValidation?.();
   resetModelAllowlistState(createModelAllowlistState);
   createModelRoutingRules.value = [];
 };
@@ -5858,6 +5912,20 @@ const handleCreateGroup = async () => {
     appStore.showError(t("admin.groups.modelAllowlist.emptySelectionError"));
     return;
   }
+  if (
+    isOfficialResetSyncSupported(
+      createForm.platform,
+      createForm.subscription_type,
+    ) &&
+    createOfficialResetSyncConfig.value.enabled &&
+    !createOfficialResetSyncConfig.value.reset_daily &&
+    !createOfficialResetSyncConfig.value.reset_weekly &&
+    !createOfficialResetSyncConfig.value.reset_monthly
+  ) {
+    appStore.showError(t("admin.groups.officialResetSync.selectAtLeastOne"));
+    createOfficialResetSyncRef.value?.validate();
+    return;
+  }
   submitting.value = true;
   try {
     const {
@@ -5904,6 +5972,11 @@ const handleCreateGroup = async () => {
       model_allowlist: buildModelAllowlistConfig(createModelAllowlistState),
       // 创建时固定账号 manifest 固定发送关闭状态（后端创建路径禁止开启）
       codex_models_manifest_config: createCodexManifestDefaults(),
+      official_reset_sync: buildOfficialResetSyncPayload(
+        createForm.platform,
+        createForm.subscription_type,
+        createOfficialResetSyncConfig.value,
+      ),
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         createForm.platform,
         createForm.supported_model_scopes,
@@ -6114,6 +6187,18 @@ const handleEdit = async (group: AdminGroup) => {
     fallback_to_scheduler: savedCodexManifestConfig.fallback_to_scheduler ?? false,
     keep_hidden_auto_modes: savedCodexManifestConfig.keep_hidden_auto_modes ?? false,
   };
+  const savedOfficialResetSync =
+    group.official_reset_sync ?? createOfficialResetSyncDefaults();
+  editOfficialResetSyncConfig.value = {
+    enabled: savedOfficialResetSync.enabled ?? false,
+    trigger_mode: savedOfficialResetSync.trigger_mode === "all" ? "all" : "any",
+    reset_daily: savedOfficialResetSync.reset_daily ?? false,
+    reset_weekly: savedOfficialResetSync.reset_weekly ?? true,
+    reset_monthly: savedOfficialResetSync.reset_monthly ?? false,
+    last_synced_at: savedOfficialResetSync.last_synced_at,
+    last_synced_count: savedOfficialResetSync.last_synced_count,
+  };
+  editOfficialResetSyncRef.value?.resetValidation?.();
   editCodexManifestAccountNames.value = {};
   for (const id of editCodexManifestConfig.value.account_ids) {
     adminAPI.accounts
@@ -6178,6 +6263,8 @@ const closeEditModal = () => {
   editCodexManifestConfig.value = createCodexManifestDefaults();
   editCodexManifestAccountNames.value = {};
   editCodexManifestRef.value?.resetValidation?.();
+  editOfficialResetSyncConfig.value = createOfficialResetSyncDefaults();
+  editOfficialResetSyncRef.value?.resetValidation?.();
 };
 
 const handleUpdateGroup = async () => {
@@ -6213,6 +6300,20 @@ const handleUpdateGroup = async () => {
   ) {
     appStore.showError(t("admin.groups.codexModelsManifest.selectAtLeastOne"));
     editCodexManifestRef.value?.validate();
+    return;
+  }
+  if (
+    isOfficialResetSyncSupported(
+      editForm.platform,
+      editForm.subscription_type,
+    ) &&
+    editOfficialResetSyncConfig.value.enabled &&
+    !editOfficialResetSyncConfig.value.reset_daily &&
+    !editOfficialResetSyncConfig.value.reset_weekly &&
+    !editOfficialResetSyncConfig.value.reset_monthly
+  ) {
+    appStore.showError(t("admin.groups.officialResetSync.selectAtLeastOne"));
+    editOfficialResetSyncRef.value?.validate();
     return;
   }
 
@@ -6269,6 +6370,11 @@ const handleUpdateGroup = async () => {
               keep_hidden_auto_modes: editCodexManifestConfig.value.keep_hidden_auto_modes ?? false,
             }
           : createCodexManifestDefaults(),
+      official_reset_sync: buildOfficialResetSyncPayload(
+        editForm.platform,
+        editForm.subscription_type,
+        editOfficialResetSyncConfig.value,
+      ),
       supported_model_scopes: normalizeSupportedModelScopesForPlatform(
         editForm.platform,
         editForm.supported_model_scopes,
@@ -6642,6 +6748,8 @@ watch(
       createForm.peak_start = "";
       createForm.peak_end = "";
       createForm.peak_rate_multiplier = 1.0;
+      createOfficialResetSyncConfig.value.enabled = false;
+      createOfficialResetSyncRef.value?.resetValidation?.();
     }
   },
 );
@@ -6655,6 +6763,8 @@ watch(
       editForm.peak_start = "";
       editForm.peak_end = "";
       editForm.peak_rate_multiplier = 1.0;
+      editOfficialResetSyncConfig.value.enabled = false;
+      editOfficialResetSyncRef.value?.resetValidation?.();
     }
   },
 );
@@ -6695,6 +6805,10 @@ watch(
     if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
       createForm.require_oauth_only = false;
       createForm.require_privacy_set = false;
+    }
+    if (newVal !== "openai") {
+      createOfficialResetSyncConfig.value.enabled = false;
+      createOfficialResetSyncRef.value?.resetValidation?.();
     }
     createForm.allow_image_generation = defaultAllowImageGenerationForPlatform(newVal);
     resetDisabledBatchImagePricing(createForm);
@@ -6753,6 +6867,10 @@ watch(
     if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
       editForm.require_oauth_only = false;
       editForm.require_privacy_set = false;
+    }
+    if (newVal !== "openai") {
+      editOfficialResetSyncConfig.value.enabled = false;
+      editOfficialResetSyncRef.value?.resetValidation?.();
     }
     resetDisabledBatchImagePricing(editForm);
     if (editingGroup.value) {

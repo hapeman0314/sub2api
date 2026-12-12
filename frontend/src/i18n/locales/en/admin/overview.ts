@@ -1183,6 +1183,21 @@ export default {
         keepHiddenAutoModes: 'Keep upstream-hidden Codex automatic modes',
         keepHiddenAutoModesHint: 'Keep automatic modes such as codex-auto-review that upstream already hides from the model picker instead of removing them. Codex then reviews approvals with its dedicated reviewer model, and an otherwise unchanged upstream manifest keeps its ETag. Off by default.'
       },
+      officialResetSync: {
+        title: 'Sync with Official Codex 7d Reset',
+        hint: 'Automatically resets active user subscriptions in this group when bound OpenAI OAuth accounts roll over their official 7-day Codex window.',
+        enable: 'Follow official Codex 7d reset',
+        triggerMode: 'Trigger Mode',
+        triggerModeAny: 'Any bound account resets',
+        triggerModeAll: 'All bound accounts reset',
+        triggerModeHint: '"Any" triggers on the first confirmed account rollover (24h group dedupe); "All" waits until every active OpenAI OAuth account in the group confirms rollover.',
+        resetWindows: 'Usage Windows to Reset',
+        resetDaily: 'Daily quota',
+        resetWeekly: 'Weekly quota',
+        resetMonthly: 'Monthly quota',
+        selectAtLeastOne: 'Select at least one usage window when official reset sync is enabled',
+        lastSynced: 'Last synced: {time} ({count} subscriptions reset)'
+      },
       compositeRoutes: {
         action: 'Routes',
         title: 'Composite Routes',

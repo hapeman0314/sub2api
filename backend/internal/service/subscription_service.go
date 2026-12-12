@@ -71,6 +71,7 @@ func NewSubscriptionService(groupRepo GroupRepository, userSubRepo UserSubscript
 	svc.initSubCache(cfg)
 	svc.initMaintenanceQueue(cfg)
 	svc.StartSubCacheInvalidationSubscriber(context.Background())
+	setSubscriptionOfficialResetTarget(svc)
 	return svc
 }
 
@@ -90,6 +91,7 @@ func (s *SubscriptionService) Stop() {
 	if s == nil {
 		return
 	}
+	clearSubscriptionOfficialResetTarget(s)
 	if s.maintenanceQueue != nil {
 		s.maintenanceQueue.Stop()
 	}
@@ -907,6 +909,85 @@ func (s *SubscriptionService) AdminResetQuota(ctx context.Context, subscriptionI
 	}
 	// Return the refreshed subscription from DB
 	return s.userSubRepo.GetByID(ctx, subscriptionID)
+}
+
+// ResetActiveGroupSubscriptions resets the selected usage windows for all active,
+// already-activated user subscriptions belonging to groupID and invalidates all
+// subscription cache layers (L1 Ristretto, Redis billing cache, and cross-instance Pub/Sub).
+func (s *SubscriptionService) ResetActiveGroupSubscriptions(
+	ctx context.Context,
+	groupID int64,
+	resetDaily, resetWeekly, resetMonthly bool,
+) (int, error) {
+	if s == nil || s.userSubRepo == nil {
+		return 0, fmt.Errorf("subscription repository is not configured")
+	}
+	if groupID <= 0 {
+		return 0, nil
+	}
+	if !resetDaily && !resetWeekly && !resetMonthly {
+		return 0, ErrInvalidInput
+	}
+
+	const pageSize = 200
+	now := s.now()
+	dailyStart := timezone.StartOfDay(now)
+	seen := make(map[int64]struct{})
+	resetCount := 0
+
+	for page := 1; ; page++ {
+		subs, pageInfo, err := s.userSubRepo.List(
+			ctx,
+			pagination.PaginationParams{Page: page, PageSize: pageSize},
+			nil,
+			&groupID,
+			SubscriptionStatusActive,
+			"",
+			"expires_at",
+			"asc",
+		)
+		if err != nil {
+			return resetCount, fmt.Errorf("list active subscriptions for group %d (page %d): %w", groupID, page, err)
+		}
+
+		for i := range subs {
+			sub := &subs[i]
+			if _, dup := seen[sub.ID]; dup {
+				continue
+			}
+			seen[sub.ID] = struct{}{}
+
+			if !sub.ExpiresAt.IsZero() && !now.Before(sub.ExpiresAt) {
+				continue
+			}
+
+			// Lazy-activation guard: skip unactivated zero-usage rows so idle
+			// subscriptions do not prematurely start their rolling windows.
+			if !sub.IsWindowActivated() &&
+				sub.DailyUsageUSD == 0 &&
+				sub.WeeklyUsageUSD == 0 &&
+				sub.MonthlyUsageUSD == 0 {
+				continue
+			}
+
+			if err := s.userSubRepo.ResetUsageWindows(ctx, sub.ID, resetDaily, resetWeekly, resetMonthly, dailyStart, now); err != nil {
+				log.Printf("Warning: official reset sync failed for subscription %d (group %d): %v", sub.ID, groupID, err)
+				continue
+			}
+			if err := s.invalidateSubscriptionCaches(sub.UserID, groupID); err != nil {
+				log.Printf("Warning: official reset sync cache invalidation failed for user %d group %d: %v", sub.UserID, groupID, err)
+			}
+			resetCount++
+		}
+
+		if len(subs) < pageSize || pageInfo == nil ||
+			(pageInfo.Pages > 0 && page >= pageInfo.Pages) ||
+			(pageInfo.Pages == 0 && int64(page*pageSize) >= pageInfo.Total) {
+			break
+		}
+	}
+
+	return resetCount, nil
 }
 
 // CheckAndResetWindows 检查并重置过期的窗口

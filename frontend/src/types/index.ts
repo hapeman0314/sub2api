@@ -672,6 +672,7 @@ export interface AdminGroup extends Group {
   messages_dispatch_model_config?: OpenAIMessagesDispatchModelConfig
   model_allowlist?: ModelAllowlist
   codex_models_manifest_config?: CodexModelsManifestConfig
+  official_reset_sync?: GroupOfficialResetSyncConfig
 
   // 分组排序
   sort_order: number
@@ -689,6 +690,19 @@ export interface CodexModelsManifestConfig {
   fallback_to_scheduler: boolean
   // Keep upstream-hidden Codex automatic modes (codex-auto-*) in the manifest.
   keep_hidden_auto_modes?: boolean
+}
+
+export type OfficialResetSyncTriggerMode = 'any' | 'all'
+
+// 订阅分组跟随官方 Codex 7d 重置配置（仅 openai 订阅分组，仅管理端可见）
+export interface GroupOfficialResetSyncConfig {
+  enabled: boolean
+  trigger_mode: OfficialResetSyncTriggerMode
+  reset_daily: boolean
+  reset_weekly: boolean
+  reset_monthly: boolean
+  last_synced_at?: string
+  last_synced_count?: number
 }
 
 export type CompositeRouteMatchType = 'exact' | 'prefix'
@@ -861,6 +875,7 @@ export interface CreateGroupRequest {
   supported_model_scopes?: string[]
   model_allowlist?: ModelAllowlist
   codex_models_manifest_config?: CodexModelsManifestConfig
+  official_reset_sync?: GroupOfficialResetSyncConfig
   allow_messages_dispatch?: boolean
   allow_live?: boolean
   default_mapped_model?: string
@@ -930,6 +945,7 @@ export interface UpdateGroupRequest {
   supported_model_scopes?: string[]
   model_allowlist?: ModelAllowlist
   codex_models_manifest_config?: CodexModelsManifestConfig
+  official_reset_sync?: GroupOfficialResetSyncConfig
   allow_messages_dispatch?: boolean
   allow_live?: boolean
   default_mapped_model?: string

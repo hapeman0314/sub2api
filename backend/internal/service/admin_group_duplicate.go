@@ -190,6 +190,7 @@ func (s *adminServiceImpl) RecoverDuplicateGroup(ctx context.Context, id int64, 
 	if err != nil {
 		return nil, fmt.Errorf("load recovered duplicate group: %w", err)
 	}
+	hydrateGroupOfficialResetSync(ctx, s.officialResetSettingRepo(), hydrated)
 	return hydrated, nil
 }
 
@@ -228,6 +229,10 @@ func (s *adminServiceImpl) DuplicateGroup(ctx context.Context, id int64, actorSc
 			if loadErr != nil {
 				return nil, fmt.Errorf("load duplicate group: %w", loadErr)
 			}
+			if hydrated.Platform == PlatformOpenAI && hydrated.SubscriptionType == SubscriptionTypeSubscription {
+				copyGroupOfficialResetPolicy(ctx, s.officialResetSettingRepo(), source.ID, hydrated.ID)
+			}
+			hydrateGroupOfficialResetSync(ctx, s.officialResetSettingRepo(), hydrated)
 			return hydrated, nil
 		} else if !errors.Is(err, ErrGroupExists) {
 			return nil, fmt.Errorf("create duplicate group: %w", err)

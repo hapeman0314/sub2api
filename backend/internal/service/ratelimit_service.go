@@ -1885,6 +1885,7 @@ func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, accou
 		return
 	}
 	notifyOpenAIAutoReset(account.ID)
+	notifySubscriptionOfficialReset(account.ID)
 }
 
 // parseOpenAIRateLimitResetTime 解析 OpenAI 兼容格式的 429 响应，返回重置时间的 Unix 时间戳

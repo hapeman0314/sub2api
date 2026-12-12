@@ -27,6 +27,13 @@ func (s *adminServiceImpl) ValidateSimpleModeGroupOperation(operation AdminGroup
 	return ValidateSimpleModeGroupOperation(s.cfg, operation)
 }
 
+func (s *adminServiceImpl) officialResetSettingRepo() SettingRepository {
+	if s == nil || s.settingService == nil {
+		return nil
+	}
+	return s.settingService.settingRepo
+}
+
 func (s *adminServiceImpl) ListGroups(ctx context.Context, page, pageSize int, platform, status, search string, isExclusive *bool, sortBy, sortOrder string) ([]Group, int64, error) {
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
 	var groups []Group
@@ -46,22 +53,37 @@ func (s *adminServiceImpl) ListGroups(ctx context.Context, page, pageSize int, p
 	if err != nil {
 		return nil, 0, err
 	}
+	hydrateGroupsOfficialResetSync(ctx, s.officialResetSettingRepo(), groups)
 	return groups, result.Total, nil
 }
 
 func (s *adminServiceImpl) GetAllGroups(ctx context.Context) ([]Group, error) {
-	return s.groupRepo.ListActive(ctx)
+	groups, err := s.groupRepo.ListActive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hydrateGroupsOfficialResetSync(ctx, s.officialResetSettingRepo(), groups)
+	return groups, nil
 }
 
 func (s *adminServiceImpl) GetAllGroupsByPlatform(ctx context.Context, platform string) ([]Group, error) {
-	return s.groupRepo.ListActiveByPlatform(ctx, platform)
+	groups, err := s.groupRepo.ListActiveByPlatform(ctx, platform)
+	if err != nil {
+		return nil, err
+	}
+	hydrateGroupsOfficialResetSync(ctx, s.officialResetSettingRepo(), groups)
+	return groups, nil
 }
 
 func (s *adminServiceImpl) GetAllGroupsIncludingInactive(ctx context.Context) ([]Group, error) {
 	// ListWithFilters with empty status = no status filter, so active + disabled groups are returned.
 	// PageSize 10000 is intentionally large; group count is O(dozens) in practice.
 	groups, _, err := s.groupRepo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 10000}, "", "", "", nil)
-	return groups, err
+	if err != nil {
+		return nil, err
+	}
+	hydrateGroupsOfficialResetSync(ctx, s.officialResetSettingRepo(), groups)
+	return groups, nil
 }
 
 func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, error) {
@@ -72,6 +94,7 @@ func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, erro
 	if err := s.validateSimpleModeGroupAccess(group); err != nil {
 		return nil, err
 	}
+	hydrateGroupOfficialResetSync(ctx, s.officialResetSettingRepo(), group)
 	return group, nil
 }
 
@@ -511,6 +534,9 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if err := ValidateProfitControlConfig(platform, profitControlEnabled, profitMinMargin, profitSafetyBuffer); err != nil {
 		return nil, err
 	}
+	if err := ValidateGroupOfficialResetSyncConfig(platform, subscriptionType, input.OfficialResetSync); err != nil {
+		return nil, err
+	}
 
 	// 校验降级分组
 	if input.FallbackGroupID != nil {
@@ -681,6 +707,15 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 			return nil, fmt.Errorf("failed to bind accounts to new group: %w", err)
 		}
 		group.AccountCount = int64(len(accountIDsToCopy))
+	}
+
+	if input.OfficialResetSync != nil {
+		policy := NormalizeGroupOfficialResetSyncConfig(group.Platform, group.SubscriptionType, input.OfficialResetSync)
+		cfg, syncErr := upsertGroupOfficialResetPolicy(ctx, s.officialResetSettingRepo(), s.accountRepo, group.ID, policy, time.Now().UTC())
+		if syncErr != nil {
+			return nil, fmt.Errorf("failed to persist official reset sync policy: %w", syncErr)
+		}
+		group.OfficialResetSync = cfg
 	}
 
 	return group, nil
@@ -1090,6 +1125,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			return nil, err
 		}
 	}
+	if input.OfficialResetSync != nil {
+		if err := ValidateGroupOfficialResetSyncConfig(group.Platform, group.SubscriptionType, input.OfficialResetSync); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := s.groupRepo.Update(ctx, group); err != nil {
 		return nil, err
@@ -1174,6 +1214,29 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 	}
 
+	settingRepo := s.officialResetSettingRepo()
+	if input.OfficialResetSync != nil {
+		policy := NormalizeGroupOfficialResetSyncConfig(group.Platform, group.SubscriptionType, input.OfficialResetSync)
+		cfg, syncErr := upsertGroupOfficialResetPolicy(ctx, settingRepo, s.accountRepo, group.ID, policy, time.Now().UTC())
+		if syncErr != nil {
+			return nil, fmt.Errorf("failed to persist official reset sync policy: %w", syncErr)
+		}
+		group.OfficialResetSync = cfg
+	} else if settingRepo != nil {
+		if _, hasExisting, policyErr := getGroupOfficialResetPolicy(ctx, settingRepo, group.ID); policyErr == nil && hasExisting {
+			if group.Platform != PlatformOpenAI || group.SubscriptionType != SubscriptionTypeSubscription {
+				disabledPolicy := NormalizeGroupOfficialResetSyncConfig(group.Platform, group.SubscriptionType, nil)
+				cfg, syncErr := upsertGroupOfficialResetPolicy(ctx, settingRepo, s.accountRepo, group.ID, disabledPolicy, time.Now().UTC())
+				if syncErr != nil {
+					return nil, fmt.Errorf("failed to disable official reset sync policy: %w", syncErr)
+				}
+				group.OfficialResetSync = cfg
+			} else {
+				hydrateGroupOfficialResetSync(ctx, settingRepo, group)
+			}
+		}
+	}
+
 	return group, nil
 }
 
@@ -1246,6 +1309,7 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 		return err
 	}
 	// 注意：user_group_rate_multipliers 表通过外键 ON DELETE CASCADE 自动清理
+	deleteGroupOfficialResetConfig(ctx, s.officialResetSettingRepo(), id)
 
 	// 事务成功后，异步失效受影响用户的订阅缓存
 	if len(affectedUserIDs) > 0 && s.billingCacheService != nil {

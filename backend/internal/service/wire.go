@@ -281,6 +281,18 @@ func ProvideOpenAIQuotaAutoResetService(
 		settingService,
 		leaderLock,
 	)
+	if settingService != nil && settingService.settingRepo != nil {
+		syncer := NewSubscriptionOfficialResetSyncer(
+			accountRepo,
+			settingService.settingRepo,
+			settingService.defaultSubGroupReader,
+			quotaService,
+			audit,
+			leaderLock,
+		)
+		service.officialResetSyncer = syncer
+		syncer.Start()
+	}
 	service.Start()
 	return service
 }

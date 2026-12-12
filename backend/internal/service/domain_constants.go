@@ -261,6 +261,10 @@ const (
 	SettingKeyLoginAgreementUpdatedAt             = "login_agreement_updated_at"       // 条款更新日期（展示用）
 	SettingKeyLoginAgreementDocuments             = "login_agreement_documents"        // 条款文档列表（JSON，Markdown 内容）
 
+	// 订阅分组官方 Codex 7d 重置同步设置
+	SettingKeySubGroupOfficialResetPolicies    = "subscription_group_official_reset_policies" // 策略表（JSON map[groupID]policy）
+	SettingKeySubGroupOfficialResetStatePrefix = "subscription_group_official_reset_state:"   // 按 groupID 拆分的运行态 key 前缀
+
 	// 邮件服务设置
 	SettingKeySMTPHost     = "smtp_host"      // SMTP服务器地址
 	SettingKeySMTPPort     = "smtp_port"      // SMTP端口
