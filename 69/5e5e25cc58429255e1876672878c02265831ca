@@ -1,0 +1,20 @@
+frontend/src/components/admin/account/BatchDubiasProbeModal.vue
+  h_fd85d35ad73d3a 12,14-44,47-58,61-65,67-103,106,109-143,145-147,194-209,234,259,389,675,678,680-681,712,714-715,718,733,735,744,750-889,907-908,911,914-922,924,930-956,971-975,1027
+frontend/src/components/admin/account/__tests__/BatchDubiasProbeModal.spec.ts
+  h_fd85d35ad73d3a 7-8,15,98-102,111-115,134,150-223,239,293,307-330
+frontend/src/i18n/locales/en/admin/accounts.ts
+  h_fd85d35ad73d3a 2027-2028
+frontend/src/i18n/locales/zh/admin/accounts.ts
+  h_fd85d35ad73d3a 1997-1998
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "695e5e25cc58429255e1876672878c02265831ca",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
