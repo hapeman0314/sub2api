@@ -4,13 +4,15 @@ import BatchDubiasProbeModal from '../BatchDubiasProbeModal.vue'
 import type { DubiasProbeResult } from '@/api/admin/accounts'
 import type { AccountListItem } from '@/types'
 
-const { runDubiasProbe } = vi.hoisted(() => ({
+const { getAvailableModels, runDubiasProbe } = vi.hoisted(() => ({
+  getAvailableModels: vi.fn(),
   runDubiasProbe: vi.fn()
 }))
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
+      getAvailableModels,
       runDubiasProbe
     }
   }
@@ -93,6 +95,11 @@ const dialogStubs = {
     props: ['show', 'title', 'width'],
     template: `<div v-if="show" class="base-dialog"><slot /><div class="dialog-footer"><slot name="footer" /></div></div>`
   },
+  Select: {
+    props: ['modelValue', 'options', 'disabled', 'placeholder', 'searchable'],
+    emits: ['update:modelValue'],
+    template: `<select :value="modelValue" :disabled="disabled" @change="$emit('update:modelValue', $event.target.value)"><option value="">{{ placeholder }}</option><option v-for="opt in options" :key="opt.value" :value="opt.value">{{ opt.label }}</option></select>`
+  },
   Icon: {
     props: ['name', 'size'],
     template: `<span :data-icon="name" />`
@@ -101,6 +108,11 @@ const dialogStubs = {
 
 describe('BatchDubiasProbeModal', () => {
   beforeEach(() => {
+    getAvailableModels.mockReset()
+    getAvailableModels.mockResolvedValue([
+      { id: 'gpt-5.4', display_name: 'GPT-5.4' },
+      { id: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra' }
+    ])
     runDubiasProbe.mockReset()
   })
 
@@ -119,6 +131,7 @@ describe('BatchDubiasProbeModal', () => {
       props: { show: true, accounts },
       global: { stubs: dialogStubs }
     })
+    await flushPromises()
 
     expect(wrapper.find('[data-testid="batch-dubias-row-1"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="batch-dubias-row-2"]').exists()).toBe(false)
@@ -132,6 +145,80 @@ describe('BatchDubiasProbeModal', () => {
     expect(wrapper.find('[data-testid="batch-dubias-row-1"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="batch-dubias-row-2"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="batch-dubias-row-3"]').exists()).toBe(false)
+  })
+
+  it('supports multi-selecting platforms and picking model from available models dropdown', async () => {
+    getAvailableModels.mockImplementation(async (accountId: number) => {
+      if (accountId === 1) {
+        return [{ id: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra' }]
+      }
+      if (accountId === 2) {
+        return [{ id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' }]
+      }
+      if (accountId === 3) {
+        return [{ id: 'gemini-3-pro', display_name: 'Gemini 3 Pro' }]
+      }
+      return []
+    })
+    runDubiasProbe
+      .mockResolvedValueOnce(makeResult(2, { platform: 'anthropic', requested_model: 'claude-opus-4-6' }))
+      .mockResolvedValueOnce(makeResult(3, { platform: 'gemini', requested_model: 'claude-opus-4-6' }))
+
+    const accounts: AccountListItem[] = [
+      makeAccount({ id: 1, name: 'OpenAI #1', platform: 'openai', type: 'oauth' }),
+      makeAccount({ id: 2, name: 'Claude #1', platform: 'anthropic', type: 'oauth' }),
+      makeAccount({ id: 3, name: 'Gemini #1', platform: 'gemini', type: 'apikey' })
+    ]
+
+    const wrapper = mount(BatchDubiasProbeModal, {
+      props: { show: true, accounts },
+      global: { stubs: dialogStubs }
+    })
+    await flushPromises()
+
+    // Platform filter should appear when multiple platforms are present
+    expect(wrapper.find('[data-testid="batch-dubias-platform-filter"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="batch-dubias-row-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="batch-dubias-row-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="batch-dubias-row-3"]').exists()).toBe(true)
+
+    // Multi-select anthropic + gemini (exclude openai)
+    await wrapper.find('[data-testid="batch-dubias-platform-anthropic"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="batch-dubias-row-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="batch-dubias-row-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="batch-dubias-row-3"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="batch-dubias-platform-gemini"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="batch-dubias-row-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="batch-dubias-row-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="batch-dubias-row-3"]').exists()).toBe(true)
+
+    // Model dropdown should list models from the selected platforms
+    const modelSelect = wrapper.find('[data-testid="batch-dubias-model-select"]')
+    expect(modelSelect.exists()).toBe(true)
+    expect(modelSelect.text()).toContain('Claude Opus 4.6')
+    expect(modelSelect.text()).toContain('Gemini 3 Pro')
+    await modelSelect.setValue('claude-opus-4-6')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="batch-dubias-start"]').trigger('click')
+    await flushPromises()
+
+    expect(runDubiasProbe).toHaveBeenCalledTimes(2)
+    expect(runDubiasProbe).toHaveBeenNthCalledWith(
+      1,
+      2,
+      expect.objectContaining({ model: 'claude-opus-4-6', protocol: 'auto' }),
+      expect.any(AbortSignal)
+    )
+    expect(runDubiasProbe).toHaveBeenNthCalledWith(
+      2,
+      3,
+      expect.objectContaining({ model: 'claude-opus-4-6', protocol: 'auto' }),
+      expect.any(AbortSignal)
+    )
   })
 
   it('runs probes for all eligible accounts and allows retrying failed rows only', async () => {
@@ -149,6 +236,7 @@ describe('BatchDubiasProbeModal', () => {
       props: { show: true, accounts },
       global: { stubs: dialogStubs }
     })
+    await flushPromises()
 
     await wrapper.find('[data-testid="batch-dubias-start"]').trigger('click')
     await flushPromises()
@@ -202,6 +290,7 @@ describe('BatchDubiasProbeModal', () => {
       props: { show: true, accounts },
       global: { stubs: dialogStubs }
     })
+    await flushPromises()
 
     await wrapper.find('[data-testid="batch-dubias-start"]').trigger('click')
     await flushPromises()
@@ -214,5 +303,29 @@ describe('BatchDubiasProbeModal', () => {
 
     expect(signals.every((s) => s.aborted)).toBe(true)
     expect(wrapper.find('[data-testid="batch-dubias-row-12"]').text()).toContain('admin.accounts.dubiasProbe.batchStatusCancelled')
+  })
+
+  it('resets progress state cleanly when closed and reopened', async () => {
+    const accounts: AccountListItem[] = [makeAccount({ id: 1, name: 'Acc 1' })]
+    runDubiasProbe.mockResolvedValue(makeResult(1))
+
+    const wrapper = mount(BatchDubiasProbeModal, {
+      props: { show: true, accounts },
+      global: { stubs: dialogStubs }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="batch-dubias-progress"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="batch-dubias-start"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="batch-dubias-progress"]').exists()).toBe(true)
+
+    await wrapper.setProps({ show: false })
+    await flushPromises()
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="batch-dubias-progress"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="batch-dubias-start"]').text()).toContain('admin.accounts.dubiasProbe.batchStartAll')
   })
 })

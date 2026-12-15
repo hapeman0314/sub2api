@@ -9,75 +9,142 @@
     <div class="space-y-4">
       <!-- Scope & Eligibility Banner -->
       <div
-        class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gradient-to-r from-gray-50 to-gray-100 px-4 py-3 dark:border-dark-600 dark:from-dark-700 dark:to-dark-700/60"
+        class="space-y-3 rounded-xl border border-gray-200 bg-gradient-to-r from-gray-50 to-gray-100 px-4 py-3 dark:border-dark-600 dark:from-dark-700 dark:to-dark-700/60"
       >
-        <div class="flex items-center gap-3">
-          <div
-            class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-500 to-primary-600"
-          >
-            <Icon name="beaker" size="md" class="text-white" :stroke-width="2" />
-          </div>
-          <div>
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="font-semibold text-gray-900 dark:text-gray-100">
-                {{ scopeLabel || t('admin.accounts.dubiasProbe.batchScopeAll') }}
-              </span>
-              <span
-                class="rounded-full bg-primary-100 px-2.5 py-0.5 text-xs font-semibold text-primary-700 dark:bg-primary-900/40 dark:text-primary-300"
-              >
-                {{ t('admin.accounts.dubiasProbe.batchEligibleCount', { count: rows.length }) }}
-              </span>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-3">
+            <div
+              class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-500 to-primary-600"
+            >
+              <Icon name="beaker" size="md" class="text-white" :stroke-width="2" />
             </div>
-            <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-              <template v-if="loadingAccounts">
-                {{ t('admin.accounts.dubiasProbe.batchLoadingAccounts') }}
-              </template>
-              <template v-else>
-                {{
-                  t('admin.accounts.dubiasProbe.batchSkippedSummary', {
-                    unsupported: skippedUnsupportedCount,
-                    inactive: skippedInactiveCount
-                  })
-                }}
-              </template>
-            </p>
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold text-gray-900 dark:text-gray-100">
+                  {{ scopeLabel || t('admin.accounts.dubiasProbe.batchScopeAll') }}
+                </span>
+                <span
+                  class="rounded-full bg-primary-100 px-2.5 py-0.5 text-xs font-semibold text-primary-700 dark:bg-primary-900/40 dark:text-primary-300"
+                >
+                  {{ t('admin.accounts.dubiasProbe.batchEligibleCount', { count: rows.length }) }}
+                </span>
+              </div>
+              <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                <template v-if="loadingAccounts">
+                  {{ t('admin.accounts.dubiasProbe.batchLoadingAccounts') }}
+                </template>
+                <template v-else>
+                  {{
+                    t('admin.accounts.dubiasProbe.batchSkippedSummary', {
+                      unsupported: skippedUnsupportedCount,
+                      inactive: skippedInactiveCount
+                    })
+                  }}
+                </template>
+              </p>
+            </div>
           </div>
+
+          <label
+            class="flex cursor-pointer items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 dark:border-dark-500 dark:bg-dark-800 dark:text-gray-200"
+          >
+            <input
+              v-model="onlyActive"
+              type="checkbox"
+              :disabled="isRunning || loadingAccounts"
+              class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+            <span>{{ t('admin.accounts.dubiasProbe.batchOnlyActive') }}</span>
+          </label>
         </div>
 
-        <label
-          class="flex cursor-pointer items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 dark:border-dark-500 dark:bg-dark-800 dark:text-gray-200"
+        <!-- Platform Multi-Select Filter Pills -->
+        <div
+          v-if="!loadingAccounts && platformTabs.length > 1"
+          data-testid="batch-dubias-platform-filter"
+          class="flex flex-wrap items-center gap-1.5 border-t border-gray-200/80 pt-2.5 dark:border-dark-600"
         >
-          <input
-            v-model="onlyActive"
-            type="checkbox"
-            :disabled="isRunning || loadingAccounts"
-            class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-          />
-          <span>{{ t('admin.accounts.dubiasProbe.batchOnlyActive') }}</span>
-        </label>
+          <span class="mr-1 text-xs font-medium text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.dubiasProbe.batchPlatformFilter') }}:
+          </span>
+          <button
+            type="button"
+            data-testid="batch-dubias-platform-all"
+            :disabled="isRunning"
+            :class="[
+              'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+              selectedPlatforms.length === 0
+                ? 'border-primary-500 bg-primary-600 text-white'
+                : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-dark-500 dark:bg-dark-800 dark:text-gray-200 dark:hover:bg-dark-700',
+              isRunning && 'cursor-not-allowed opacity-50'
+            ]"
+            @click="clearPlatformFilter"
+          >
+            {{ t('admin.accounts.dubiasProbe.batchPlatformAll', { count: activeFilteredSupportedAccounts.length }) }}
+          </button>
+          <button
+            v-for="tab in platformTabs"
+            :key="tab.platform"
+            type="button"
+            :data-testid="`batch-dubias-platform-${tab.platform}`"
+            :disabled="isRunning"
+            :class="[
+              'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium uppercase transition-colors',
+              isPlatformSelected(tab.platform)
+                ? 'border-primary-500 bg-primary-600 text-white'
+                : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-dark-500 dark:bg-dark-800 dark:text-gray-200 dark:hover:bg-dark-700',
+              isRunning && 'cursor-not-allowed opacity-50'
+            ]"
+            @click="togglePlatform(tab.platform)"
+          >
+            <Icon v-if="isPlatformSelected(tab.platform)" name="check" size="xs" />
+            <span>{{ tab.platform }} ({{ tab.count }})</span>
+          </button>
+        </div>
       </div>
 
-      <!-- Model Override & Advanced Options -->
+      <!-- Model Selection & Account Concurrency -->
       <div class="space-y-2.5">
         <div class="grid grid-cols-1 gap-3 md:grid-cols-12">
-          <div class="md:col-span-8">
-            <label
-              for="batch-dubias-model-input"
-              class="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-300"
-            >
-              {{ t('admin.accounts.dubiasProbe.batchModelOverrideLabel') }}
-            </label>
-            <input
-              id="batch-dubias-model-input"
-              v-model="modelInput"
-              type="text"
-              :disabled="isRunning"
-              :placeholder="t('admin.accounts.dubiasProbe.batchModelOverridePlaceholder')"
-              class="input w-full font-mono text-sm"
-            />
+          <div class="space-y-1 md:col-span-9">
+            <div class="flex items-center justify-between">
+              <label
+                for="batch-dubias-model-input"
+                class="block text-xs font-medium text-gray-700 dark:text-gray-300"
+              >
+                {{ t('admin.accounts.dubiasProbe.batchModelOverrideLabel') }}
+              </label>
+              <span v-if="loadingModels" class="text-[11px] text-gray-400 dark:text-gray-500">
+                {{ t('common.loading') }}
+              </span>
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <div :class="availableModelOptions.length > 0 ? 'sm:col-span-7' : 'sm:col-span-12'">
+                <input
+                  id="batch-dubias-model-input"
+                  v-model="modelInput"
+                  type="text"
+                  :disabled="isRunning"
+                  :placeholder="t('admin.accounts.dubiasProbe.batchModelOverridePlaceholder')"
+                  class="input w-full font-mono text-sm"
+                />
+              </div>
+              <div v-if="availableModelOptions.length > 0" class="sm:col-span-5">
+                <Select
+                  data-testid="batch-dubias-model-select"
+                  :model-value="selectedDropdownModel"
+                  :options="availableModelOptions"
+                  :disabled="isRunning"
+                  :searchable="true"
+                  :placeholder="t('admin.accounts.dubiasProbe.pickAvailableModel')"
+                  @update:model-value="handlePickAvailableModel"
+                />
+              </div>
+            </div>
           </div>
-          <div class="md:col-span-4">
-            <label class="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-300">
+
+          <div class="space-y-1 md:col-span-3">
+            <label class="block text-xs font-medium text-gray-700 dark:text-gray-300">
               {{ t('admin.accounts.dubiasProbe.batchConcurrencyLabel') }}
             </label>
             <div class="flex gap-1.5">
@@ -124,7 +191,22 @@
             v-if="showAdvanced"
             class="space-y-3 border-t border-gray-200 px-3.5 py-3 dark:border-dark-600"
           >
-            <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <!-- Protocol -->
+              <div class="space-y-1">
+                <label class="text-xs font-medium text-gray-600 dark:text-gray-300">
+                  {{ t('admin.accounts.dubiasProbe.protocol') }}
+                </label>
+                <Select
+                  data-testid="batch-dubias-protocol-select"
+                  :model-value="protocol"
+                  :options="protocolOptions"
+                  :disabled="isRunning"
+                  @update:model-value="handleProtocolChange"
+                />
+              </div>
+
+              <!-- Challenge Count -->
               <div class="space-y-1">
                 <label class="text-xs font-medium text-gray-600 dark:text-gray-300">
                   {{ t('admin.accounts.dubiasProbe.count') }}
@@ -149,6 +231,7 @@
                 </div>
               </div>
 
+              <!-- Parallelism -->
               <div class="space-y-1">
                 <label class="text-xs font-medium text-gray-600 dark:text-gray-300">
                   {{ t('admin.accounts.dubiasProbe.parallel') }}
@@ -173,6 +256,7 @@
                 </div>
               </div>
 
+              <!-- Reasoning Effort -->
               <div class="space-y-1">
                 <label
                   for="batch-dubias-effort"
@@ -302,7 +386,7 @@
       <!-- Results Table -->
       <div
         v-else
-        class="max-h-[52vh] overflow-auto rounded-xl border border-gray-200 bg-white dark:border-dark-600 dark:bg-dark-800"
+        class="max-h-[50vh] overflow-auto rounded-xl border border-gray-200 bg-white dark:border-dark-600 dark:bg-dark-800"
       >
         <table class="w-full text-left text-xs">
           <thead class="sticky top-0 z-10 border-b border-gray-200 bg-gray-50 text-[11px] uppercase text-gray-500 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-400">
@@ -588,12 +672,13 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import axios from 'axios'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import Select from '@/components/common/Select.vue'
 import { Icon } from '@/components/icons'
 import { adminAPI } from '@/api/admin'
-import type { DubiasProbeRequest, DubiasProbeResult } from '@/api/admin/accounts'
+import type { DubiasProbeProtocol, DubiasProbeRequest, DubiasProbeResult } from '@/api/admin/accounts'
 import { extractApiErrorMessage } from '@/utils/apiError'
-import { supportsDubiasProbe } from '@/utils/dubiasProbe'
-import type { AccountListItem } from '@/types'
+import { getAllowedDubiasProtocols, supportsDubiasProbe } from '@/utils/dubiasProbe'
+import type { AccountListItem, ClaudeModel } from '@/types'
 
 const { t } = useI18n()
 
@@ -624,9 +709,13 @@ interface BatchProbeRow {
 }
 
 const onlyActive = ref(true)
+const selectedPlatforms = ref<string[]>([])
 const modelInput = ref('')
+const availableModels = ref<ClaudeModel[]>([])
+const loadingModels = ref(false)
 const batchConcurrency = ref(2)
 const showAdvanced = ref(false)
+const protocol = ref<DubiasProbeProtocol>('auto')
 const count = ref(3)
 const parallel = ref(3)
 const effort = ref('')
@@ -641,7 +730,9 @@ const expandedIds = ref<Set<number>>(new Set())
 
 let stopRequested = false
 let runToken = 0
+let modelsLoadSeq = 0
 const activeControllers = new Set<AbortController>()
+const platformModelsCache = new Map<string, ClaudeModel[]>()
 let elapsedTimer: ReturnType<typeof setInterval> | null = null
 
 const supportedAccounts = computed(() => props.accounts.filter((acc) => supportsDubiasProbe(acc)))
@@ -650,11 +741,151 @@ const skippedInactiveCount = computed(() =>
   onlyActive.value ? supportedAccounts.value.filter((acc) => acc.status !== 'active').length : 0
 )
 
-const targetAccounts = computed(() =>
+const activeFilteredSupportedAccounts = computed(() =>
   onlyActive.value
     ? supportedAccounts.value.filter((acc) => acc.status === 'active')
     : supportedAccounts.value
 )
+
+const platformTabs = computed(() => {
+  const counts = new Map<string, number>()
+  for (const acc of activeFilteredSupportedAccounts.value) {
+    const key = (acc.platform || '').trim().toLowerCase()
+    if (!key) continue
+    counts.set(key, (counts.get(key) || 0) + 1)
+  }
+  return Array.from(counts.entries()).map(([platform, count]) => ({ platform, count }))
+})
+
+const isPlatformSelected = (platform: string): boolean => selectedPlatforms.value.includes(platform)
+
+const clearPlatformFilter = () => {
+  selectedPlatforms.value = []
+}
+
+const togglePlatform = (platform: string) => {
+  const current = selectedPlatforms.value
+  let next: string[]
+  if (current.includes(platform)) {
+    next = current.filter((p) => p !== platform)
+  } else {
+    next = [...current, platform]
+  }
+  if (next.length === 0 || next.length >= platformTabs.value.length) {
+    selectedPlatforms.value = []
+  } else {
+    selectedPlatforms.value = next
+  }
+}
+
+const targetAccounts = computed(() => {
+  const list = activeFilteredSupportedAccounts.value
+  if (selectedPlatforms.value.length === 0) return list
+  const allowed = new Set(selectedPlatforms.value)
+  return list.filter((acc) => allowed.has((acc.platform || '').trim().toLowerCase()))
+})
+
+const allowedProtocols = computed<DubiasProbeProtocol[]>(() => {
+  const list = targetAccounts.value
+  if (list.length === 0) return ['auto']
+  let intersection = getAllowedDubiasProtocols(list[0])
+  for (let i = 1; i < list.length; i++) {
+    const next = new Set(getAllowedDubiasProtocols(list[i]))
+    intersection = intersection.filter((p) => next.has(p))
+  }
+  if (!intersection.includes('auto')) {
+    intersection.unshift('auto')
+  }
+  return intersection
+})
+
+const protocolOptions = computed(() =>
+  allowedProtocols.value.map((value) => ({
+    value,
+    label: value === 'auto' ? t('admin.accounts.dubiasProbe.protocolAuto') : value
+  }))
+)
+
+const availableModelOptions = computed(() =>
+  availableModels.value.map((m) => ({
+    value: m.id,
+    label: m.display_name || m.id
+  }))
+)
+
+const selectedDropdownModel = computed(() => {
+  const trimmed = modelInput.value.trim()
+  return availableModels.value.some((m) => m.id === trimmed) ? trimmed : ''
+})
+
+const handlePickAvailableModel = (val: string | number | boolean | null) => {
+  if (typeof val === 'string' && val.trim()) {
+    modelInput.value = val.trim()
+  }
+}
+
+const handleProtocolChange = (val: string | number | boolean | null) => {
+  if (typeof val === 'string' && allowedProtocols.value.includes(val as DubiasProbeProtocol)) {
+    protocol.value = val as DubiasProbeProtocol
+  }
+}
+
+const loadAvailableModelsForTargets = async () => {
+  const targets = targetAccounts.value
+  const seq = ++modelsLoadSeq
+  if (!props.show || targets.length === 0) {
+    availableModels.value = []
+    loadingModels.value = false
+    return
+  }
+
+  // Pick one representative account per (platform, type) so we don't spam N requests.
+  const representatives: Array<{ cacheKey: string; account: AccountListItem }> = []
+  const seenKeys = new Set<string>()
+  for (const acc of targets) {
+    const cacheKey = `${(acc.platform || '').toLowerCase()}:${(acc.type || '').toLowerCase()}`
+    if (seenKeys.has(cacheKey)) continue
+    seenKeys.add(cacheKey)
+    representatives.push({ cacheKey, account: acc })
+  }
+
+  const allCached = representatives.every((r) => platformModelsCache.has(r.cacheKey))
+  if (!allCached) {
+    loadingModels.value = true
+  }
+
+  try {
+    const fetchedLists = await Promise.all(
+      representatives.map(async ({ cacheKey, account }) => {
+        const cached = platformModelsCache.get(cacheKey)
+        if (cached) return cached
+        try {
+          const models = await adminAPI.accounts.getAvailableModels(account.id)
+          const normalized = Array.isArray(models) ? models : []
+          platformModelsCache.set(cacheKey, normalized)
+          return normalized
+        } catch {
+          return [] as ClaudeModel[]
+        }
+      })
+    )
+    if (seq !== modelsLoadSeq) return
+
+    const dedup = new Map<string, ClaudeModel>()
+    for (const list of fetchedLists) {
+      for (const m of list) {
+        if (m?.id && !dedup.has(m.id)) {
+          dedup.set(m.id, m)
+        }
+      }
+    }
+    availableModels.value = Array.from(dedup.values())
+  } finally {
+    if (seq === modelsLoadSeq) {
+      loadingModels.value = false
+    }
+  }
+}
 
 const rebuildRows = () => {
   const prevById = new Map(rows.value.map((r) => [r.account.id, r]))
@@ -673,18 +904,55 @@ const rebuildRows = () => {
 }
 
 watch(
-  () => [props.show, props.accounts, onlyActive.value] as const,
-  ([visible]) => {
+  () => props.show,
+  (visible, wasVisible) => {
     if (!visible) {
       stopAllActive()
+      modelsLoadSeq += 1
       return
     }
-    if (!isRunning.value) {
+    if (!wasVisible) {
+      selectedPlatforms.value = []
+      modelInput.value = ''
+      protocol.value = 'auto'
+      hasStarted.value = false
+      elapsedSeconds.value = 0
+      expandedIds.value = new Set()
+      rows.value = []
+      platformModelsCache.clear()
       rebuildRows()
+      void loadAvailableModelsForTargets()
     }
   },
   { immediate: true }
 )
+
+watch(
+  () => [props.accounts, onlyActive.value, selectedPlatforms.value] as const,
+  () => {
+    if (!props.show || isRunning.value) return
+    if (selectedPlatforms.value.length > 0) {
+      const valid = new Set(platformTabs.value.map((tab) => tab.platform))
+      const pruned = selectedPlatforms.value.filter((p) => valid.has(p))
+      if (pruned.length !== selectedPlatforms.value.length) {
+        selectedPlatforms.value = pruned.length >= platformTabs.value.length ? [] : pruned
+        return
+      }
+    }
+    rebuildRows()
+    if (!rows.value.some((r) => r.state !== 'pending')) {
+      hasStarted.value = false
+      elapsedSeconds.value = 0
+    }
+    void loadAvailableModelsForTargets()
+  }
+)
+
+watch(allowedProtocols, (allowed) => {
+  if (!allowed.includes(protocol.value)) {
+    protocol.value = 'auto'
+  }
+})
 
 watch(strict, (val) => {
   if (val) {
@@ -700,7 +968,11 @@ const setCount = (n: number) => {
 }
 
 const advancedSummary = computed(() => {
-  const parts = [`${count.value}x`, `p=${parallel.value}`]
+  const parts = [
+    protocol.value === 'auto' ? t('admin.accounts.dubiasProbe.protocolAuto') : protocol.value,
+    `${count.value}x`,
+    `p=${parallel.value}`
+  ]
   if (strict.value) parts.push(t('admin.accounts.dubiasProbe.strictShort'))
   if (tokenizerProbe.value) parts.push(t('admin.accounts.dubiasProbe.tokenizerShort'))
   if (effort.value.trim()) parts.push(effort.value.trim())
@@ -752,7 +1024,7 @@ const canStart = computed(() => !props.loadingAccounts && !isRunning.value && ro
 
 const buildRequestPayload = (): DubiasProbeRequest => {
   const payload: DubiasProbeRequest = {
-    protocol: 'auto',
+    protocol: protocol.value,
     count: count.value,
     parallel: parallel.value,
     strict: strict.value,

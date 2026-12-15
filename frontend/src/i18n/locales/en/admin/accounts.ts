@@ -2024,6 +2024,8 @@ export default {
         batchLoadingAccounts: 'Loading accounts...',
         batchSkippedSummary: 'Skipped {unsupported} unsupported and {inactive} inactive accounts',
         batchOnlyActive: 'Active accounts only',
+        batchPlatformFilter: 'Filter by Platform',
+        batchPlatformAll: 'All Platforms ({count})',
         batchModelOverrideLabel: 'Override Model (optional)',
         batchModelOverridePlaceholder: 'Leave blank to use each platform default model',
         batchConcurrencyLabel: 'Account Concurrency',

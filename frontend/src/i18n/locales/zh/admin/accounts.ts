@@ -1994,6 +1994,8 @@ export default {
         batchLoadingAccounts: '正在加载账号列表...',
         batchSkippedSummary: '已跳过 {unsupported} 个不支持指纹检测的账号、{inactive} 个非活跃账号',
         batchOnlyActive: '仅检测活跃 (active) 账号',
+        batchPlatformFilter: '按平台筛选',
+        batchPlatformAll: '全部平台 ({count})',
         batchModelOverrideLabel: '统一指定模型（可选）',
         batchModelOverridePlaceholder: '留空则按各账号平台自动使用默认模型',
         batchConcurrencyLabel: '账号并发数',
