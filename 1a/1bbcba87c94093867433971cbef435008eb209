@@ -1,0 +1,34 @@
+backend/internal/service/openai_gateway_usage.go
+  h_fd85d35ad73d3a 7,11,21,1321-1444
+backend/internal/service/openai_ws_codex_rate_limits_test.go
+  h_fd85d35ad73d3a 1-152
+backend/internal/service/openai_ws_forwarder_ingress.go
+  h_fd85d35ad73d3a 543
+backend/internal/service/openai_ws_forwarder_v2.go
+  h_fd85d35ad73d3a 674
+backend/internal/service/openai_ws_v2_passthrough_adapter.go
+  h_fd85d35ad73d3a 1421
+frontend/src/components/admin/account/AccountBulkActionsBar.vue
+  h_fd85d35ad73d3a 51,83-84
+frontend/src/components/admin/account/BatchDubiasProbeModal.vue
+  h_fd85d35ad73d3a 1-984
+frontend/src/components/admin/account/__tests__/BatchDubiasProbeModal.spec.ts
+  h_fd85d35ad73d3a 1-218
+frontend/src/i18n/locales/en/admin/accounts.ts
+  h_fd85d35ad73d3a 2016-2044
+frontend/src/i18n/locales/zh/admin/accounts.ts
+  h_fd85d35ad73d3a 1986-2014
+frontend/src/views/admin/AccountsView.vue
+  h_fd85d35ad73d3a 20-30,198,496-502,563,657-661,1500,2466-2554
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1a1bbcba87c94093867433971cbef435008eb209",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
