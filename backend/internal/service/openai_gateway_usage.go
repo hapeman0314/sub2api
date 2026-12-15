@@ -4,9 +4,11 @@ package service
 // Codex 用量快照。仅做代码搬迁，无任何行为变更。
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -1312,6 +1315,130 @@ func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.C
 	}
 	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
 		s.updateCodexUsageSnapshot(ctx, accountID, snapshot)
+	}
+}
+
+var codexRateLimitsWSEventMarker = []byte("codex.rate_limits")
+
+// ParseCodexRateLimitWSEvent parses an upstream Codex WebSocket v2
+// `codex.rate_limits` frame into the canonical OpenAICodexUsageSnapshot.
+// Non-default feature limit buckets (e.g. codex_bengalfox, imagegen_premium)
+// are ignored so they never pollute the primary codex 5h/7d snapshot.
+func ParseCodexRateLimitWSEvent(payload []byte, now time.Time) *OpenAICodexUsageSnapshot {
+	if len(payload) == 0 || !bytes.Contains(payload, codexRateLimitsWSEventMarker) {
+		return nil
+	}
+	if gjson.GetBytes(payload, "type").String() != "codex.rate_limits" {
+		return nil
+	}
+	limitName := strings.TrimSpace(gjson.GetBytes(payload, "metered_limit_name").String())
+	if limitName == "" {
+		limitName = strings.TrimSpace(gjson.GetBytes(payload, "limit_name").String())
+	}
+	if limitName != "" && !strings.EqualFold(limitName, "codex") {
+		return nil
+	}
+	rateLimits := gjson.GetBytes(payload, "rate_limits")
+	if !rateLimits.IsObject() {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	parseWindow := func(w gjson.Result) (used *float64, resetAfter *int, windowMins *int, ok bool) {
+		if !w.IsObject() {
+			return nil, nil, nil, false
+		}
+		if f := w.Get("used_percent"); f.Exists() && f.Type == gjson.Number {
+			v := f.Float()
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				used = &v
+				ok = true
+			}
+		}
+		if m := w.Get("window_minutes"); m.Exists() && m.Type == gjson.Number {
+			v := m.Float()
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+				mins := int(math.Round(v))
+				windowMins = &mins
+				ok = true
+			}
+		} else if sec := w.Get("limit_window_seconds"); sec.Exists() && sec.Type == gjson.Number {
+			v := sec.Float()
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+				mins := int(math.Round(v / 60))
+				if mins > 0 {
+					windowMins = &mins
+					ok = true
+				}
+			}
+		}
+		if r := w.Get("reset_after_seconds"); r.Exists() && r.Type == gjson.Number {
+			v := r.Float()
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+				secs := int(math.Round(v))
+				resetAfter = &secs
+				ok = true
+			}
+		} else {
+			resetAt := w.Get("reset_at")
+			if !resetAt.Exists() || resetAt.Type != gjson.Number {
+				resetAt = w.Get("resets_at")
+			}
+			if resetAt.Exists() && resetAt.Type == gjson.Number {
+				v := resetAt.Float()
+				if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+					delta := int(int64(math.Round(v)) - now.Unix())
+					if delta < 0 {
+						delta = 0
+					}
+					resetAfter = &delta
+					ok = true
+				}
+			}
+		}
+		return used, resetAfter, windowMins, ok
+	}
+
+	snapshot := &OpenAICodexUsageSnapshot{}
+	hasData := false
+	if used, resetAfter, windowMins, ok := parseWindow(rateLimits.Get("primary")); ok {
+		snapshot.PrimaryUsedPercent = used
+		snapshot.PrimaryResetAfterSeconds = resetAfter
+		snapshot.PrimaryWindowMinutes = windowMins
+		hasData = true
+	}
+	if used, resetAfter, windowMins, ok := parseWindow(rateLimits.Get("secondary")); ok {
+		snapshot.SecondaryUsedPercent = used
+		snapshot.SecondaryResetAfterSeconds = resetAfter
+		snapshot.SecondaryWindowMinutes = windowMins
+		hasData = true
+	}
+	if !hasData {
+		return nil
+	}
+	snapshot.UpdatedAt = now.UTC().Format(time.RFC3339)
+	return snapshot
+}
+
+// noteOpenAICodexRateLimitsFromWSEvent passively extracts Codex rate-limit
+// snapshots emitted in WebSocket v2 `codex.rate_limits` frames and feeds them
+// through the same throttled persistence + official-reset notification pipeline
+// used for HTTP x-codex-* headers.
+func (s *OpenAIGatewayService) noteOpenAICodexRateLimitsFromWSEvent(ctx context.Context, account *Account, frame []byte) {
+	if s == nil || account == nil || account.ID <= 0 || len(frame) == 0 {
+		return
+	}
+	// 与 HTTP 路径保持一致：排除非 OAuth 与 spark 影子账号。
+	if account.Type != AccountTypeOAuth || account.IsShadow() {
+		return
+	}
+	if !bytes.Contains(frame, codexRateLimitsWSEventMarker) {
+		return
+	}
+	if snapshot := ParseCodexRateLimitWSEvent(frame, time.Now()); snapshot != nil {
+		s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 	}
 }
 

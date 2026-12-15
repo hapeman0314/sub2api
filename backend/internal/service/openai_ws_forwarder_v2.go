@@ -671,6 +671,7 @@ readLoop:
 		if eventType == "" {
 			continue
 		}
+		s.noteOpenAICodexRateLimitsFromWSEvent(ctx, account, message)
 		responseModelObserver.ObserveOpenAI(message, eventType)
 		eventCount++
 		if firstEventType == "" {

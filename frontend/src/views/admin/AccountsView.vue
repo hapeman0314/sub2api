@@ -17,6 +17,17 @@
             @create="showCreate = true"
           >
             <template #after>
+              <!-- Batch Dubias Fingerprint Probe Button -->
+              <button
+                type="button"
+                @click="openBatchDubiasProbeAll"
+                class="btn btn-secondary px-2 md:px-3"
+                :title="t('admin.accounts.dubiasProbe.batchAction')"
+              >
+                <Icon name="beaker" size="sm" class="text-cyan-600 dark:text-cyan-400 md:mr-1.5" />
+                <span class="hidden md:inline">{{ t('admin.accounts.dubiasProbe.batchAction') }}</span>
+              </button>
+
               <!-- Auto Refresh Dropdown -->
               <div class="relative" ref="autoRefreshDropdownRef">
                 <button
@@ -184,6 +195,7 @@
           @reset-status="handleBulkResetStatus"
           @refresh-token="handleBulkRefreshToken"
           @probe-upstream-billing="handleBulkProbeUpstreamBilling"
+          @batch-dubias-probe="openBatchDubiasProbeSelected"
           @edit-selected="openBulkEditSelected"
           @edit-filtered="openBulkEditFiltered"
           @clear="clearSelection"
@@ -481,6 +493,13 @@
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
     <AccountDubiasProbeModal :show="showDubiasProbe" :account="dubiasProbeAcc" @close="closeDubiasProbeModal" />
+    <BatchDubiasProbeModal
+      :show="showBatchDubiasProbe"
+      :accounts="batchDubiasAccounts"
+      :loading-accounts="loadingBatchDubiasAccounts"
+      :scope-label="batchDubiasScopeLabel"
+      @close="closeBatchDubiasProbeModal"
+    />
     <AccountCodexWirePreviewModal :show="showCodexWirePreview" :account="codexWirePreviewAcc" @close="closeCodexWirePreviewModal" />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
@@ -541,6 +560,7 @@ import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
 import AccountDubiasProbeModal from '@/components/admin/account/AccountDubiasProbeModal.vue'
+import BatchDubiasProbeModal from '@/components/admin/account/BatchDubiasProbeModal.vue'
 import AccountCodexWirePreviewModal from '@/components/admin/account/AccountCodexWirePreviewModal.vue'
 import AccountStatsModal from '@/components/admin/account/AccountStatsModal.vue'
 import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.vue'
@@ -634,6 +654,11 @@ const showCreateShadowDialog = ref(false)
 const showReAuth = ref(false)
 const showTest = ref(false)
 const showDubiasProbe = ref(false)
+const showBatchDubiasProbe = ref(false)
+const batchDubiasAccounts = ref<AccountListItem[]>([])
+const loadingBatchDubiasAccounts = ref(false)
+const batchDubiasScopeLabel = ref('')
+let batchDubiasLoadSeq = 0
 const showCodexWirePreview = ref(false)
 const showStats = ref(false)
 const showErrorPassthrough = ref(false)
@@ -1472,6 +1497,7 @@ const isAnyModalOpen = computed(() => {
     showReAuth.value ||
     showTest.value ||
     showDubiasProbe.value ||
+    showBatchDubiasProbe.value ||
     showCodexWirePreview.value ||
     showStats.value ||
     showSchedulePanel.value ||
@@ -2437,6 +2463,95 @@ const handleExportData = async () => {
 const accountExportStepUp = useStepUp()
 const closeTestModal = () => { showTest.value = false; testingAcc.value = null }
 const closeDubiasProbeModal = () => { showDubiasProbe.value = false; dubiasProbeAcc.value = null }
+const closeBatchDubiasProbeModal = () => {
+  batchDubiasLoadSeq += 1
+  showBatchDubiasProbe.value = false
+  loadingBatchDubiasAccounts.value = false
+}
+
+const loadAllMatchingAccountsForBatchProbe = async (
+  filters: Record<string, unknown>,
+  onlyIds?: Set<number>
+): Promise<AccountListItem[]> => {
+  const pageSize = 100
+  const collected: AccountListItem[] = []
+  const seen = new Set<number>()
+  let page = 1
+  while (true) {
+    const res = await adminAPI.accounts.list(page, pageSize, filters)
+    const items = res.items ?? []
+    for (const item of items) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      if (!onlyIds || onlyIds.has(item.id)) {
+        collected.push(item)
+      }
+    }
+    if (onlyIds && collected.length >= onlyIds.size) break
+    const totalPages = res.pages ?? (res.total ? Math.ceil(res.total / pageSize) : page)
+    if (page >= totalPages || items.length < pageSize) break
+    page += 1
+  }
+  return collected
+}
+
+const openBatchDubiasProbeAll = async () => {
+  const seq = ++batchDubiasLoadSeq
+  const filters = buildBulkEditFilterSnapshot()
+  const hasFilter = Boolean(
+    filters.platform || filters.type || filters.status || filters.group || filters.search || filters.privacy_mode
+  )
+  batchDubiasScopeLabel.value = hasFilter
+    ? t('admin.accounts.dubiasProbe.batchScopeFiltered')
+    : t('admin.accounts.dubiasProbe.batchScopeAll')
+  batchDubiasAccounts.value = []
+  showBatchDubiasProbe.value = true
+  loadingBatchDubiasAccounts.value = true
+  try {
+    const list = await loadAllMatchingAccountsForBatchProbe(filters)
+    if (seq !== batchDubiasLoadSeq) return
+    batchDubiasAccounts.value = list
+  } catch (error) {
+    if (seq !== batchDubiasLoadSeq) return
+    console.error('Failed to load accounts for batch dubias probe:', error)
+    appStore.showError(t('admin.accounts.dubiasProbe.batchLoadFailed'))
+  } finally {
+    if (seq === batchDubiasLoadSeq) {
+      loadingBatchDubiasAccounts.value = false
+    }
+  }
+}
+
+const openBatchDubiasProbeSelected = async () => {
+  if (selIds.value.length === 0) return
+  const seq = ++batchDubiasLoadSeq
+  const idSet = new Set(selIds.value)
+  batchDubiasScopeLabel.value = t('admin.accounts.dubiasProbe.batchScopeSelected', { count: idSet.size })
+  const localMatches = accounts.value.filter(acc => idSet.has(acc.id))
+  if (localMatches.length === idSet.size) {
+    batchDubiasAccounts.value = localMatches
+    loadingBatchDubiasAccounts.value = false
+    showBatchDubiasProbe.value = true
+    return
+  }
+  batchDubiasAccounts.value = localMatches
+  showBatchDubiasProbe.value = true
+  loadingBatchDubiasAccounts.value = true
+  try {
+    const filters = buildBulkEditFilterSnapshot()
+    const list = await loadAllMatchingAccountsForBatchProbe(filters, idSet)
+    if (seq !== batchDubiasLoadSeq) return
+    batchDubiasAccounts.value = list
+  } catch (error) {
+    if (seq !== batchDubiasLoadSeq) return
+    console.error('Failed to load selected accounts for batch dubias probe:', error)
+    appStore.showError(t('admin.accounts.dubiasProbe.batchLoadFailed'))
+  } finally {
+    if (seq === batchDubiasLoadSeq) {
+      loadingBatchDubiasAccounts.value = false
+    }
+  }
+}
 const closeCodexWirePreviewModal = () => { showCodexWirePreview.value = false; codexWirePreviewAcc.value = null }
 const closeStatsModal = () => { showStats.value = false; statsAcc.value = null }
 const closeReAuthModal = () => { showReAuth.value = false; reAuthAcc.value = null }

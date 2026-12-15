@@ -540,6 +540,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return err
 		}
 		s.noteOpenAICodexTurnStateFromWSEvent(c, account, message)
+		s.noteOpenAICodexRateLimitsFromWSEvent(ctx, account, message)
 		return nil
 	}
 
