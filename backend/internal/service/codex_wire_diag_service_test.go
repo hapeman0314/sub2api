@@ -353,7 +353,7 @@ func TestCodexWireDiagService_Preview_ScenariosAndZeroNetwork(t *testing.T) {
 
 	settingRepo := &stubDiagSettingRepo{
 		values: map[string]string{
-			SettingKeyOpenAICodexClientVersionSynced: "0.175.0",
+			SettingKeyOpenAICodexClientVersionSynced: "0.999.0",
 		},
 	}
 	settingSvc := NewSettingService(settingRepo, &config.Config{})
@@ -433,7 +433,7 @@ func TestCodexWireDiagService_Preview_ScenariosAndZeroNetwork(t *testing.T) {
 		require.Equal(t, "default_cli", res.Identity.Source)
 		require.Equal(t, "codex_cli_rs", res.Identity.Originator)
 		require.False(t, res.Identity.ForceCodexCLI)
-		require.Equal(t, "0.175.0", res.Identity.SyncedCLIVersion)
+		require.Equal(t, "0.999.0", res.Identity.SyncedCLIVersion)
 		require.NotEmpty(t, res.Identity.SyncedDesktopVersion)
 		require.Nil(t, res.Identity.ConfiguredProfile)
 
