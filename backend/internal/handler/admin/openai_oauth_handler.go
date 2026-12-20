@@ -12,6 +12,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -19,11 +20,20 @@ import (
 
 // OpenAIOAuthHandler handles OpenAI OAuth-related operations
 type OpenAIOAuthHandler struct {
-	openaiOAuthService *service.OpenAIOAuthService
+	openaiOAuthService openAIOAuthOperations
 	adminService       service.AdminService
 	quotaService       openAIQuotaService
 	referralService    openAIReferralService
 	rateLimitService   openAIAccountStateRecoverer
+}
+
+type openAIOAuthOperations interface {
+	GenerateAuthURL(context.Context, *int64, string, string, ...string) (*service.OpenAIAuthURLResult, error)
+	ExchangeCode(context.Context, *service.OpenAIExchangeCodeInput) (*service.OpenAITokenInfo, error)
+	RefreshTokenWithClientID(context.Context, string, string, string) (*service.OpenAITokenInfo, error)
+	RefreshAccountToken(context.Context, *service.Account) (*service.OpenAITokenInfo, error)
+	ValidateCodexPersonalAccessToken(context.Context, string, string) (*service.OpenAITokenInfo, error)
+	BuildAccountCredentials(*service.OpenAITokenInfo) map[string]any
 }
 
 type openAIQuotaService interface {
@@ -88,12 +98,14 @@ func NewOpenAIOAuthHandler(
 	rateLimitService *service.RateLimitService,
 ) *OpenAIOAuthHandler {
 	h := &OpenAIOAuthHandler{
-		openaiOAuthService: openaiOAuthService,
-		adminService:       adminService,
+		adminService: adminService,
 	}
 	// Assign through explicit nil checks: storing a nil *Service in an interface
 	// field yields a non-nil interface, which would silently defeat the
 	// `== nil` capability guards below and panic instead of returning 400.
+	if openaiOAuthService != nil {
+		h.openaiOAuthService = openaiOAuthService
+	}
 	if quotaService != nil {
 		h.quotaService = quotaService
 		h.referralService = quotaService
@@ -106,24 +118,33 @@ func NewOpenAIOAuthHandler(
 
 // OpenAIGenerateAuthURLRequest represents the request for generating OpenAI auth URL
 type OpenAIGenerateAuthURLRequest struct {
+	AgentName   string `json:"agent_name"`
+	AccountID   *int64 `json:"account_id"`
 	ProxyID     *int64 `json:"proxy_id"`
 	RedirectURI string `json:"redirect_uri"`
+	OAuthClient string `json:"oauth_client"`
 }
 
 // GenerateAuthURL generates OpenAI OAuth authorization URL
 // POST /api/v1/admin/openai/generate-auth-url
 func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	var req OpenAIGenerateAuthURLRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		// Allow empty body
 		req = OpenAIGenerateAuthURLRequest{}
 	}
 
+	if strings.TrimSpace(req.OAuthClient) == "siwc" {
+		h.generateSIWCAuthURL(c, req)
+		return
+	}
 	result, err := h.openaiOAuthService.GenerateAuthURL(
 		c.Request.Context(),
 		req.ProxyID,
 		req.RedirectURI,
 		oauthPlatformFromPath(c),
+		req.OAuthClient,
 	)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -133,8 +154,48 @@ func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
 	response.Success(c, result)
 }
 
+func (h *OpenAIOAuthHandler) generateSIWCAuthURL(c *gin.Context, req OpenAIGenerateAuthURLRequest) {
+	subject, ok := middleware.GetAuthSubjectFromContext(c)
+	ctx := c.Request.Context()
+	if !ok || subject.UserID <= 0 || c.GetString("auth_method") != "jwt" || adminaccess.RestrictedFromContext(ctx) != nil {
+		response.Error(c, http.StatusForbidden, "Sign in as an administrator to use ChatGPT")
+		return
+	}
+	if req.RedirectURI != "" && req.RedirectURI != openai.SIWCRedirectURI {
+		response.BadRequest(c, "Use the SIWC loopback callback")
+		return
+	}
+	var account *service.Account
+	if req.AccountID != nil {
+		var err error
+		account, err = h.adminService.GetAccount(ctx, *req.AccountID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		if account == nil || !account.IsOpenAISIWC() {
+			response.Error(c, http.StatusForbidden, "Invalid ChatGPT registration")
+			return
+		}
+	}
+	generator, ok := h.openaiOAuthService.(interface {
+		GenerateSIWCAuthURL(context.Context, int64, *int64, string, *service.Account) (*service.OpenAIAuthURLResult, error)
+	})
+	if !ok {
+		response.BadRequest(c, "SIWC is unavailable")
+		return
+	}
+	result, err := generator.GenerateSIWCAuthURL(ctx, subject.UserID, req.ProxyID, req.AgentName, account)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
 // OpenAIExchangeCodeRequest represents the request for exchanging OpenAI auth code
 type OpenAIExchangeCodeRequest struct {
+	ClientID    string `json:"client_id"`
 	SessionID   string `json:"session_id" binding:"required"`
 	Code        string `json:"code" binding:"required"`
 	State       string `json:"state" binding:"required"`
@@ -145,13 +206,20 @@ type OpenAIExchangeCodeRequest struct {
 // ExchangeCode exchanges OpenAI authorization code for tokens
 // POST /api/v1/admin/openai/exchange-code
 func (h *OpenAIOAuthHandler) ExchangeCode(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	var req OpenAIExchangeCodeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
 
+	subject, _ := middleware.GetAuthSubjectFromContext(c)
+	if c.GetString("auth_method") != "jwt" || adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		subject.UserID = 0
+	}
 	tokenInfo, err := h.openaiOAuthService.ExchangeCode(c.Request.Context(), &service.OpenAIExchangeCodeInput{
+		OwnerID:     subject.UserID,
+		ClientID:    req.ClientID,
 		SessionID:   req.SessionID,
 		Code:        req.Code,
 		State:       req.State,
@@ -163,6 +231,10 @@ func (h *OpenAIOAuthHandler) ExchangeCode(c *gin.Context) {
 		return
 	}
 
+	if tokenInfo != nil && tokenInfo.OAuthClient == "siwc" {
+		response.Success(c, gin.H{"oauth_client": "siwc", "siwc_grant": tokenInfo.SIWCGrant, "email": tokenInfo.Email})
+		return
+	}
 	response.Success(c, tokenInfo)
 }
 
@@ -195,6 +267,7 @@ type OpenAICodexPATCreateRequest struct {
 // RefreshToken refreshes an OpenAI OAuth token
 // POST /api/v1/admin/openai/refresh-token
 func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	scoped := adminaccess.RestrictedFromContext(c.Request.Context()) != nil
 	if scoped && !adminaccess.RouteAllowed(adminaccess.RestrictedFromContext(c.Request.Context()).Policy, c.Request.Method, c.FullPath()) {
 		response.Error(c, 403, "调用方令牌刷新未授权")
@@ -253,6 +326,7 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 // RefreshAccountToken refreshes token for a specific OpenAI account
 // POST /api/v1/admin/openai/accounts/:id/refresh
 func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid account ID")
@@ -282,6 +356,27 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	// 再被凭据写守卫拦下的无谓副作用(外审第6轮)。
 	if account.IsCredentialShadow() {
 		response.BadRequest(c, "Cannot refresh spark shadow account; its credentials are managed by the parent account")
+		return
+	}
+
+	if account.IsOpenAISIWC() {
+		if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+			response.Error(c, http.StatusForbidden, "Restricted administrators cannot refresh ChatGPT credentials")
+			return
+		}
+		refresher, ok := h.openaiOAuthService.(interface {
+			RefreshSIWCAccount(context.Context, *service.Account) (*service.Account, error)
+		})
+		if !ok {
+			response.BadRequest(c, "SIWC credential refresh is unavailable")
+			return
+		}
+		updated, err := refresher.RefreshSIWCAccount(c.Request.Context(), account)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, dto.AccountFromService(updated))
 		return
 	}
 

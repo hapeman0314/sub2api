@@ -1951,7 +1951,7 @@ type openAIResponsesCompatibilityOptions struct {
 
 func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *Account, opts openAIResponsesCompatibilityOptions) ([]byte, bool, error) {
 	responsesLite := opts.ResponsesLite
-	if account == nil || !account.IsOpenAI() {
+	if account == nil || !account.IsOpenAI() || account.IsOpenAISIWC() {
 		return body, false, nil
 	}
 	normalized := body
@@ -2562,7 +2562,11 @@ func (s *OpenAIGatewayService) evaluateOpenAIFastPolicy(ctx context.Context, acc
 		}
 		settings = fetched
 	}
-	return evaluateOpenAIFastPolicyWithSettings(settings, openAIFastPolicyUserID(ctx), account, model, tier)
+	action, errMsg = evaluateOpenAIFastPolicyWithSettings(settings, openAIFastPolicyUserID(ctx), account, model, tier)
+	if account.IsOpenAISIWC() {
+		errMsg = OpenAIClientText(errMsg)
+	}
+	return action, errMsg
 }
 
 // shouldForceOpenAIFastPriorityForMissingTier reports whether a request that

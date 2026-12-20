@@ -469,6 +469,7 @@ func isEligibleOfficialResetAccount(acc *Account) bool {
 	return acc != nil &&
 		acc.Platform == PlatformOpenAI &&
 		(acc.Type == AccountTypeOAuth || acc.Type == AccountTypeCPR) &&
+		!acc.IsOpenAISIWC() &&
 		acc.Status == StatusActive &&
 		!acc.IsShadow()
 }

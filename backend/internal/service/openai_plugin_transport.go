@@ -2,13 +2,79 @@ package service
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
+
+// groupSmartWSAttemptKey / groupSmartWSAttempt guard HTTP->WS upgraded turns
+// (used by SIWC HTTP-to-WebSocket) against post-dispatch replay.
+type groupSmartWSAttemptKey struct{}
+
+var errSmartWSAlreadyDispatched = errors.New("smart WS request already dispatched")
+
+type groupSmartWSAttempt struct {
+	sent     atomic.Bool
+	apiKeyID int64
+}
+
+func beginGroupSmartWSAttempt(ctx context.Context, c *gin.Context) (context.Context, *groupSmartWSAttempt) {
+	if attempt, ok := ctx.Value(groupSmartWSAttemptKey{}).(*groupSmartWSAttempt); ok {
+		return ctx, attempt
+	}
+	attempt := &groupSmartWSAttempt{apiKeyID: getAPIKeyIDFromContext(c)}
+	return context.WithValue(ctx, groupSmartWSAttemptKey{}, attempt), attempt
+}
+
+func groupSmartWSDispatched(ctx context.Context) bool {
+	attempt, _ := ctx.Value(groupSmartWSAttemptKey{}).(*groupSmartWSAttempt)
+	return attempt != nil && attempt.sent.Load()
+}
+
+func groupSmartWSFailureUsage(ctx context.Context, usage *OpenAIUsage) *OpenAIUsage {
+	if groupSmartWSDispatched(ctx) && openAIUsageHasTokens(usage) {
+		return usage
+	}
+	return nil
+}
+
+func finishGroupSmartWSAttempt(attempt *groupSmartWSAttempt, err error) error {
+	if err == nil || attempt == nil || !attempt.sent.Load() {
+		return err
+	}
+	// Core's normal early-stream failover policy must not replay a WS generation.
+	return &PluginTransportError{
+		Code:        "SMART_WS_REQUEST_SENT",
+		Message:     "WS upstream attempt ended after dispatch; automatic replay is disabled",
+		RequestSent: true,
+	}
+}
+
+func snapshotHTTPRequestBody(req *http.Request) ([]byte, error) {
+	if req == nil {
+		return nil, nil
+	}
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = body.Close() }()
+		return io.ReadAll(body)
+	}
+	if req.Body == nil {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	return raw, err
+}
 
 func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 	s.pluginManager = manager
@@ -17,6 +83,23 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 // doOpenAIUpstreamOnce executes a single upstream HTTP round-trip on proxyURL
 // without applying runtime backup proxy failover retries.
 func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if request == nil || account == nil {
+		return nil, errors.New("OpenAI request or account is missing")
+	}
+	if attempt, _ := request.Context().Value(groupSmartWSAttemptKey{}).(*groupSmartWSAttempt); attempt != nil && attempt.sent.Load() {
+		return nil, finishGroupSmartWSAttempt(attempt, errSmartWSAlreadyDispatched)
+	}
+	if account.IsOpenAISIWC() {
+		// Both SIWC transports use the fixed public endpoint, without Codex
+		// plugins, tickets or the shared Codex connection pool.
+		if !account.SIWCAllowed(request.Context()) || request.Method != http.MethodPost || request.URL == nil || request.URL.String() != openaiPlatformAPIURL {
+			return nil, errors.New("invalid Responses target")
+		}
+		if resp, handled, err := s.trySIWCHTTPWebSocket(request, proxyURL, account); handled {
+			return resp, err
+		}
+		return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
+	}
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
 		if handled {
@@ -108,7 +191,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithRoute(
 			route.IsProbe = false
 			return resp, route, nil
 		}
-		if !shouldTriggerOpenAIProxyTransportFailover(ctx, err) {
+		if !shouldTriggerOpenAIProxyTransportFailover(ctx, err) || groupSmartWSDispatched(ctx) {
 			routeSettled = true
 			route.IsProbe = false
 			return resp, route, err
@@ -167,7 +250,7 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 	account *Account,
 	useTLSFallback bool,
 ) (*http.Response, error) {
-	if s.pluginManager != nil {
+	if s.pluginManager != nil && !account.IsOpenAISIWC() {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
 		if handled {
 			return response, err
