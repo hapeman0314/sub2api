@@ -1435,6 +1435,22 @@ export default {
         batchPartialSuccess: 'Partial success: {success} succeeded, {failed} failed',
         batchFailed: 'Batch creation failed',
         // OpenAI specific
+        excelBps: {
+          title: 'BPS OAuth',
+          subtitle: 'Official Excel channel sign-in',
+          hint: 'Obtain a native Excel add-in OAuth grant for BPS routing. After signing in, copy the full bps.openai.com/.../auth/callback?code=...&state=... URL from the address bar (a "cannot sign in" message in a standalone browser is normal as long as code and state are present).',
+          protocolTitle: 'Excel / BPS Protocol',
+          protocolDesc: 'Route selected or all Responses requests through the official bps.openai.com endpoint (forces HTTP/SSE, taking precedence over WS and passthrough).',
+          excelCredentialBadge: 'Excel OAuth Grant',
+          freePlanBlocked: 'Free plan accounts cannot enable the Excel / BPS protocol.',
+          scopeLabel: 'BPS Routing Scope',
+          scopeSelected: 'Selected models only (recommended)',
+          scopeAll: 'All models via BPS',
+          modelsLabel: 'Upstream models routed via BPS (comma-separated)',
+          modelsPlaceholder: 'gpt-6.3-astra, gpt-5.6-sol, gpt-5.6-terra',
+          modelsHint: 'Mapped models in this list route via BPS; other models continue using the standard Codex path.',
+          reauthBanner: 'This account holds an official Excel OAuth grant. Re-authorization will automatically use the Excel OAuth flow (bps.openai.com callback) to preserve the grant.'
+        },
         siwc: {
           title: 'Sign in with ChatGPT · SIWC',
           personal: 'Any user in a group containing this account can use it. Eligible requests count toward the ChatGPT plan, so only share it with trusted users.',

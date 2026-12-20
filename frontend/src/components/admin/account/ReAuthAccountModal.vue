@@ -48,6 +48,14 @@
         </div>
       </div>
 
+      <div
+        v-if="isExcelOAuth"
+        data-testid="reauth-excel-oauth-banner"
+        class="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 dark:border-blue-800/60 dark:bg-blue-900/20 dark:text-blue-200"
+      >
+        {{ t('admin.accounts.oauth.excelBps.reauthBanner') }}
+      </div>
+
       <!-- Add Method Selection (Claude only) -->
       <fieldset v-if="isAnthropic" class="border-0 p-0">
         <legend class="input-label">{{ t('admin.accounts.oauth.authMethod') }}</legend>
@@ -201,7 +209,7 @@ import {
   type AddMethod,
   type AuthInputMethod
 } from '@/composables/useAccountOAuth'
-import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
+import { OPENAI_EXCEL_OAUTH_CLIENT_ID, useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
@@ -251,6 +259,13 @@ const geminiOAuthType = ref<'code_assist' | 'google_one' | 'ai_studio'>('code_as
 
 // Computed - check platform
 const isSIWC = computed(() => isSIWCAccount(props.account))
+const isExcelOAuth = computed(() => {
+  if (!props.account || props.account.platform !== 'openai' || props.account.type !== 'oauth' || isSIWC.value) {
+    return false
+  }
+  const creds = (props.account.credentials || {}) as Record<string, unknown>
+  return typeof creds.client_id === 'string' && creds.client_id.trim() === OPENAI_EXCEL_OAUTH_CLIENT_ID
+})
 const isOpenAI = computed(() => props.account?.platform === 'openai')
 const isOpenAILike = computed(() => isOpenAI.value)
 const isGemini = computed(() => props.account?.platform === 'gemini')
@@ -374,7 +389,10 @@ const handleGenerateUrl = async () => {
 
   if (isOpenAILike.value) {
     await openaiOAuth.generateAuthUrl(
-      props.account.proxy_id, undefined, isSIWC.value ? { account_id: props.account.id } : undefined
+      props.account.proxy_id,
+      undefined,
+      isSIWC.value ? { account_id: props.account.id } : undefined,
+      isExcelOAuth.value ? 'excel' : undefined
     )
   } else if (isGemini.value) {
     const creds = (props.account.credentials || {}) as Record<string, unknown>
@@ -649,7 +667,11 @@ const handleValidateRefreshToken = async (refreshTokenInput: string) => {
     openaiOAuth.loading.value = true
     openaiOAuth.error.value = ''
     try {
-      const tokenInfo = await openaiOAuth.validateRefreshToken(refreshToken, props.account.proxy_id)
+      const tokenInfo = await openaiOAuth.validateRefreshToken(
+        refreshToken,
+        props.account.proxy_id,
+        isExcelOAuth.value ? OPENAI_EXCEL_OAUTH_CLIENT_ID : undefined
+      )
       if (!tokenInfo) return
 
       const updatedAccount = await adminAPI.accounts.applyOAuthCredentials(props.account.id, {

@@ -83,6 +83,10 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
+	if account.IsExcelBPSEnabledForModel(gjson.GetBytes(body, "model").String()) {
+		releaseProbeIfUnsettled()
+		return s.forwardExcelBPS(ctx, c, effectiveAccount, body, route, triedProxyIDs, allowProxyRetry)
+	}
 	if account.UsesOpenAIRawRelay() {
 		releaseProbeIfUnsettled()
 		return s.forwardOpenAIRawRelay(ctx, c, effectiveAccount, body)

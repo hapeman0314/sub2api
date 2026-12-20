@@ -432,7 +432,7 @@
             @click="selectOpenAIOAuth()"
             :class="[
               'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
-              accountCategory === 'oauth-based' && !isSIWC
+              accountCategory === 'oauth-based' && !isSIWC && !isExcelBPS
                 ? 'border-green-500 bg-green-50 dark:bg-green-900/20'
                 : 'border-gray-200 hover:border-green-300 dark:border-dark-600 dark:hover:border-green-700'
             ]"
@@ -440,7 +440,7 @@
             <div
               :class="[
                 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
-                accountCategory === 'oauth-based' && !isSIWC
+                accountCategory === 'oauth-based' && !isSIWC && !isExcelBPS
                   ? 'bg-green-500 text-white'
                   : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
               ]"
@@ -450,6 +450,34 @@
             <div>
               <span class="block text-sm font-medium text-gray-900 dark:text-white">OAuth</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.types.chatgptOauth') }}</span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            data-testid="openai-excel-bps"
+            :aria-pressed="isExcelBPS"
+            @click="selectOpenAIOAuth('excel')"
+            :class="[
+              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              isExcelBPS
+                ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-900/20'
+                : 'border-gray-200 hover:border-emerald-300 dark:border-dark-600 dark:hover:border-emerald-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                isExcelBPS
+                  ? 'bg-emerald-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="sparkles" size="sm" />
+            </div>
+            <div>
+              <span class="block text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.accounts.oauth.excelBps.title') }}</span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.oauth.excelBps.subtitle') }}</span>
             </div>
           </button>
 
@@ -535,6 +563,45 @@
 
         </div>
         <p v-if="isSIWC" class="input-hint">{{ t('admin.accounts.oauth.siwc.personal') }}</p>
+        <p v-if="isExcelBPS" class="input-hint">{{ t('admin.accounts.oauth.excelBps.hint') }}</p>
+      </div>
+
+      <div
+        v-if="isExcelBPS"
+        data-testid="create-excel-bps-options"
+        class="space-y-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-800/50 dark:bg-emerald-900/15"
+      >
+        <div class="flex flex-wrap items-center gap-4">
+          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-gray-800 dark:text-gray-200">
+            <input
+              v-model="excelBPSAllModels"
+              type="radio"
+              :value="false"
+              class="text-emerald-600 focus:ring-emerald-500"
+            />
+            <span>{{ t('admin.accounts.oauth.excelBps.scopeSelected') }}</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-gray-800 dark:text-gray-200">
+            <input
+              v-model="excelBPSAllModels"
+              type="radio"
+              :value="true"
+              class="text-emerald-600 focus:ring-emerald-500"
+            />
+            <span>{{ t('admin.accounts.oauth.excelBps.scopeAll') }}</span>
+          </label>
+        </div>
+        <div v-if="!excelBPSAllModels">
+          <label class="input-label text-xs">{{ t('admin.accounts.oauth.excelBps.modelsLabel') }}</label>
+          <input
+            v-model="excelBPSModelsText"
+            type="text"
+            class="input text-xs"
+            data-testid="create-excel-bps-models-input"
+            :placeholder="t('admin.accounts.oauth.excelBps.modelsPlaceholder')"
+          />
+          <p class="input-hint">{{ t('admin.accounts.oauth.excelBps.modelsHint') }}</p>
+        </div>
       </div>
 
       <div v-if="isSIWC">
@@ -4506,7 +4573,11 @@ import {
   type AddMethod,
   type AuthInputMethod
 } from '@/composables/useAccountOAuth'
-import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
+import {
+  DEFAULT_OPENAI_EXCEL_BPS_MODELS,
+  OPENAI_EXCEL_OAUTH_CLIENT_ID,
+  useOpenAIOAuth
+} from '@/composables/useOpenAIOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
@@ -4724,8 +4795,23 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
-const openAIProfile = ref<'codex' | 'siwc'>('codex')
+const openAIProfile = ref<'codex' | 'siwc' | 'excel'>('codex')
 const isSIWC = computed(() => form.platform === 'openai' && accountCategory.value === 'oauth-based' && openAIProfile.value === 'siwc')
+const isExcelBPS = computed(() => form.platform === 'openai' && accountCategory.value === 'oauth-based' && openAIProfile.value === 'excel')
+const excelBPSAllModels = ref(false)
+const excelBPSModelsText = ref(DEFAULT_OPENAI_EXCEL_BPS_MODELS.join(', '))
+const parseExcelBPSModels = (raw: string): string[] => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
 const siwcAgentName = ref('')
 const siwcAgentNameTouched = ref(false)
 const siwcAgentNameInput = ref<HTMLInputElement | null>(null)
@@ -4735,7 +4821,7 @@ const siwcAgentNameError = computed(() => {
   if (new TextEncoder().encode(name).byteLength > 512) return t('admin.accounts.oauth.siwc.agentNameTooLong')
   return ''
 })
-const selectOpenAIOAuth = (profile: 'codex' | 'siwc' = 'codex') => {
+const selectOpenAIOAuth = (profile: 'codex' | 'siwc' | 'excel' = 'codex') => {
   if (openAIProfile.value !== profile) {
     openaiOAuthResponsesWebSocketV2Mode.value = profile === 'siwc' ? OPENAI_WS_MODE_PASSTHROUGH : OPENAI_WS_MODE_OFF
   }
@@ -6366,6 +6452,19 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
       extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
       return extra
     }
+    if (isExcelBPS.value) {
+      extra.openai_excel_bps = true
+      if (!excelBPSAllModels.value) {
+        const models = parseExcelBPSModels(excelBPSModelsText.value)
+        if (models.length > 0) {
+          extra.openai_excel_bps_models = models
+        } else {
+          delete extra.openai_excel_bps_models
+        }
+      } else {
+        delete extra.openai_excel_bps_models
+      }
+    }
   } else if (accountCategory.value === 'apikey') {
     extra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
     extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
@@ -6978,7 +7077,12 @@ const goBackToBasicInfo = () => {
 const handleGenerateUrl = async () => {
   if (form.platform === 'openai') {
     const registration = isSIWC.value ? { agent_name: siwcAgentName.value.trim() } : undefined
-    await openaiOAuth.generateAuthUrl(form.proxy_id, undefined, registration)
+    await openaiOAuth.generateAuthUrl(
+      form.proxy_id,
+      undefined,
+      registration,
+      isExcelBPS.value ? 'excel' : undefined
+    )
   } else if (form.platform === 'gemini') {
     await geminiOAuth.generateAuthUrl(
       form.proxy_id,
@@ -7752,8 +7856,9 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
   }
 }
 
-// 手动输入 RT（Codex CLI client_id，默认）
-const handleOpenAIValidateRT = (rt: string) => handleOpenAIBatchRT(rt)
+// 手动输入 RT（BPS OAuth 入口使用 Excel 客户端，普通入口使用 Codex CLI 默认客户端）
+const handleOpenAIValidateRT = (rt: string) =>
+  handleOpenAIBatchRT(rt, isExcelBPS.value ? OPENAI_EXCEL_OAUTH_CLIENT_ID : undefined)
 
 // 手动输入 Mobile RT
 const handleOpenAIValidateMobileRT = (rt: string) => handleOpenAIBatchRT(rt, OPENAI_MOBILE_RT_CLIENT_ID)

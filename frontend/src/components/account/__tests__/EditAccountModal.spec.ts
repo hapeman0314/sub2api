@@ -2882,4 +2882,46 @@ describe('EditAccountModal proxy failover chain', () => {
     expect(shadowWrapper.find('[data-testid="openai-proxy-pool-selector"]').exists()).toBe(false)
     shadowWrapper.unmount()
   })
+
+  it('toggles Excel / BPS protocol with scoped models and blocks free-plan accounts', async () => {
+    const proAccount: Account = {
+      ...buildAccount(),
+      platform: 'openai',
+      type: 'oauth',
+      credentials: {
+        client_id: 'app_fnr0pYvVwwFDocDumLG3H2Bp',
+        plan_type: 'pro'
+      },
+      extra: {}
+    }
+    updateAccountMock.mockReset().mockResolvedValue(proAccount)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(proAccount)
+    expect(wrapper.find('[data-testid="edit-excel-bps-section"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-excel-oauth-badge"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="edit-excel-bps-toggle"]').setValue(true)
+    await wrapper.get('[data-testid="edit-excel-bps-models-input"]').setValue('gpt-6.3-astra, gpt-5.6-sol')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      openai_excel_bps: true,
+      openai_excel_bps_models: ['gpt-6.3-astra', 'gpt-5.6-sol']
+    })
+    wrapper.unmount()
+
+    const freeAccount: Account = {
+      ...buildAccount(),
+      platform: 'openai',
+      type: 'oauth',
+      credentials: { plan_type: 'free' },
+      extra: {}
+    }
+    const freeWrapper = mountModal(freeAccount)
+    expect(freeWrapper.find('[data-testid="edit-excel-bps-free-blocked"]').exists()).toBe(true)
+    expect((freeWrapper.get('[data-testid="edit-excel-bps-toggle"]').element as HTMLInputElement).disabled).toBe(true)
+    freeWrapper.unmount()
+  })
 })

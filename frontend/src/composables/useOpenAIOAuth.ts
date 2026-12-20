@@ -28,6 +28,8 @@ export interface OpenAITokenInfo {
 }
 
 export type OpenAIOAuthPlatform = 'openai'
+export const OPENAI_EXCEL_OAUTH_CLIENT_ID = 'app_fnr0pYvVwwFDocDumLG3H2Bp'
+export const DEFAULT_OPENAI_EXCEL_BPS_MODELS = ['gpt-6.3-astra', 'gpt-5.6-sol', 'gpt-5.6-terra'] as const
 
 type SIWCRegistration = { agent_name: string } | { account_id: number }
 
@@ -78,7 +80,8 @@ export function useOpenAIOAuth() {
   const generateAuthUrl = async (
     proxyId?: number | null,
     redirectUri?: string,
-    siwc?: SIWCRegistration
+    siwc?: SIWCRegistration,
+    oauthClient?: 'codex' | 'excel'
   ): Promise<boolean> => {
     loading.value = true
     authUrl.value = ''
@@ -93,6 +96,8 @@ export function useOpenAIOAuth() {
       }
       if (siwc) {
         Object.assign(payload, { oauth_client: 'siwc', ...siwc })
+      } else if (oauthClient === 'excel') {
+        payload.oauth_client = 'excel'
       } else if (redirectUri) {
         payload.redirect_uri = redirectUri
       }

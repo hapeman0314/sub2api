@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -1634,6 +1635,85 @@ func (a *Account) IsOpenAIOAuth() bool {
 	return a.IsOpenAI() && a.Type == AccountTypeOAuth
 }
 
+const (
+	// AccountExtraOpenAIExcelBPS enables routing Responses traffic for this
+	// OpenAI OAuth account through the official Excel/BPS endpoint.
+	AccountExtraOpenAIExcelBPS = "openai_excel_bps"
+	// AccountExtraOpenAIExcelBPSModels optionally restricts BPS routing to
+	// specific upstream (mapped) model names. When omitted, all models use BPS.
+	AccountExtraOpenAIExcelBPSModels = "openai_excel_bps_models"
+)
+
+// IsExcelOAuth reports whether this OpenAI OAuth account holds an official
+// Excel add-in OAuth client grant.
+func (a *Account) IsExcelOAuth() bool {
+	if a == nil || !a.IsOpenAIOAuth() || a.IsOpenAISIWC() {
+		return false
+	}
+	return strings.TrimSpace(a.GetCredential("client_id")) == openai.ExcelClientID
+}
+
+// IsExcelBPSEnabled reports whether Excel/BPS routing is enabled on this
+// OpenAI OAuth account. Free-tier plans are always excluded.
+func (a *Account) IsExcelBPSEnabled() bool {
+	if a == nil || !a.IsOpenAIOAuth() || a.IsOpenAISIWC() || a.IsCredentialShadow() || a.Extra == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(a.GetCredential("plan_type")), "free") {
+		return false
+	}
+	enabled, _ := a.Extra[AccountExtraOpenAIExcelBPS].(bool)
+	return enabled
+}
+
+// isExcelBPSAllModelsEnabled reports whether BPS is enabled without a model
+// allowlist (legacy/all-models mode).
+func (a *Account) isExcelBPSAllModelsEnabled() bool {
+	if !a.IsExcelBPSEnabled() {
+		return false
+	}
+	_, scoped := a.Extra[AccountExtraOpenAIExcelBPSModels]
+	return !scoped
+}
+
+// IsExcelBPSEnabledForModel reports whether the given requested model routes
+// via the Excel/BPS protocol after applying account model mapping.
+func (a *Account) IsExcelBPSEnabledForModel(requestedModel string) bool {
+	if !a.IsExcelBPSEnabled() {
+		return false
+	}
+	return a.isExcelBPSUpstreamModelEnabled(a.GetMappedModel(requestedModel))
+}
+
+func (a *Account) isExcelBPSUpstreamModelEnabled(model string) bool {
+	if !a.IsExcelBPSEnabled() {
+		return false
+	}
+	raw, scoped := a.Extra[AccountExtraOpenAIExcelBPSModels]
+	if !scoped {
+		return true
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	switch models := raw.(type) {
+	case []string:
+		for _, selected := range models {
+			if strings.TrimSpace(selected) == model {
+				return true
+			}
+		}
+	case []any:
+		for _, selected := range models {
+			if name, ok := selected.(string); ok && strings.TrimSpace(name) == model {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // IsOpenAIOAuthLike reports OpenAI credentials that use the ChatGPT/Codex
 // inference protocol. Setup tokens share that forwarding contract but do not
 // participate in the refreshable OAuth credential lifecycle.
@@ -2406,7 +2486,7 @@ func (a *Account) IsOveragesEnabled() bool {
 // 兼容字段：accounts.extra.openai_oauth_passthrough（历史 OAuth 开关）。
 // 字段缺失或类型不正确时，按 false（关闭）处理。
 func (a *Account) IsOpenAIPassthroughEnabled() bool {
-	if a == nil || !a.IsOpenAI() || a.Extra == nil || a.IsOpenAISIWC() {
+	if a == nil || !a.IsOpenAI() || a.Extra == nil || a.IsOpenAISIWC() || a.isExcelBPSAllModelsEnabled() {
 		return false
 	}
 	if a.IsCPR() {
@@ -2445,7 +2525,7 @@ func (a *Account) IsOpenAIResponsesWebSocketV2Enabled() bool {
 	if a == nil || !a.IsOpenAI() || a.Extra == nil {
 		return false
 	}
-	if a.IsCPR() {
+	if a.IsCPR() || a.isExcelBPSAllModelsEnabled() {
 		return false
 	}
 	if a.IsOpenAIOAuthLike() {
