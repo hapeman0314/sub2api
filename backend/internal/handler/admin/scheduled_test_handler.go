@@ -20,20 +20,26 @@ func NewScheduledTestHandler(scheduledTestSvc *service.ScheduledTestService) *Sc
 }
 
 type createScheduledTestPlanRequest struct {
-	AccountID      int64  `json:"account_id" binding:"required"`
-	ModelID        string `json:"model_id"`
-	CronExpression string `json:"cron_expression" binding:"required"`
-	Enabled        *bool  `json:"enabled"`
-	MaxResults     int    `json:"max_results"`
-	AutoRecover    *bool  `json:"auto_recover"`
+	AccountID           int64  `json:"account_id" binding:"required"`
+	ModelID             string `json:"model_id"`
+	CronExpression      string `json:"cron_expression" binding:"required"`
+	Enabled             *bool  `json:"enabled"`
+	MaxResults          int    `json:"max_results"`
+	AutoRecover         *bool  `json:"auto_recover"`
+	TestMode            string `json:"test_mode"`
+	DegradedThreshold   int    `json:"degraded_threshold"`
+	AutoPauseOnDegraded *bool  `json:"auto_pause_on_degraded"`
 }
 
 type updateScheduledTestPlanRequest struct {
-	ModelID        string `json:"model_id"`
-	CronExpression string `json:"cron_expression"`
-	Enabled        *bool  `json:"enabled"`
-	MaxResults     int    `json:"max_results"`
-	AutoRecover    *bool  `json:"auto_recover"`
+	ModelID             string `json:"model_id"`
+	CronExpression      string `json:"cron_expression"`
+	Enabled             *bool  `json:"enabled"`
+	MaxResults          int    `json:"max_results"`
+	AutoRecover         *bool  `json:"auto_recover"`
+	TestMode            string `json:"test_mode"`
+	DegradedThreshold   *int   `json:"degraded_threshold"`
+	AutoPauseOnDegraded *bool  `json:"auto_pause_on_degraded"`
 }
 
 // ListByAccount GET /admin/accounts/:id/scheduled-test-plans
@@ -61,17 +67,22 @@ func (h *ScheduledTestHandler) Create(c *gin.Context) {
 	}
 
 	plan := &service.ScheduledTestPlan{
-		AccountID:      req.AccountID,
-		ModelID:        req.ModelID,
-		CronExpression: req.CronExpression,
-		Enabled:        true,
-		MaxResults:     req.MaxResults,
+		AccountID:         req.AccountID,
+		ModelID:           req.ModelID,
+		CronExpression:    req.CronExpression,
+		Enabled:           true,
+		MaxResults:        req.MaxResults,
+		TestMode:          req.TestMode,
+		DegradedThreshold: req.DegradedThreshold,
 	}
 	if req.Enabled != nil {
 		plan.Enabled = *req.Enabled
 	}
 	if req.AutoRecover != nil {
 		plan.AutoRecover = *req.AutoRecover
+	}
+	if req.AutoPauseOnDegraded != nil {
+		plan.AutoPauseOnDegraded = *req.AutoPauseOnDegraded
 	}
 
 	created, err := h.scheduledTestSvc.CreatePlan(c.Request.Context(), plan)
@@ -116,6 +127,15 @@ func (h *ScheduledTestHandler) Update(c *gin.Context) {
 	}
 	if req.AutoRecover != nil {
 		existing.AutoRecover = *req.AutoRecover
+	}
+	if req.TestMode != "" {
+		existing.TestMode = req.TestMode
+	}
+	if req.DegradedThreshold != nil {
+		existing.DegradedThreshold = *req.DegradedThreshold
+	}
+	if req.AutoPauseOnDegraded != nil {
+		existing.AutoPauseOnDegraded = *req.AutoPauseOnDegraded
 	}
 
 	updated, err := h.scheduledTestSvc.UpdatePlan(c.Request.Context(), existing)

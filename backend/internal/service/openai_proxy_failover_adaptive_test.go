@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -158,4 +159,56 @@ func TestOpenAIProxyFailoverAdaptiveWeighting_AllTrippedFailClosedAndExhausted(t
 	// Once primary is already tried in this request and no healthy proxy remains, report Exhausted.
 	r2 := router.resolveRoute(context.Background(), repo, account, map[int64]struct{}{primary.ID: {}}, base.Add(3*time.Minute))
 	require.True(t, r2.Exhausted)
+}
+
+func TestOpenAIProxyFailover_GetAccountProxyPoolStatus(t *testing.T) {
+	primary := makeFailoverTestProxy(10, "primary.example.com", FallbackModeNone, nil)
+	backup := makeFailoverTestProxy(20, "backup.example.com", FallbackModeNone, nil)
+	repo := newFailoverStubProxyRepo(primary, backup)
+
+	account := &Account{
+		ID:       104,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		ProxyID:  failoverInt64Ptr(primary.ID),
+		Proxy:    primary,
+		Extra: map[string]any{
+			AccountExtraProxyFailoverChain: []any{backup.ID},
+		},
+	}
+
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIProxyFailover.AdaptiveWeighting = true
+	cfg.Gateway.OpenAIProxyFailover.TransportFailureThreshold = 1
+	cfg.Gateway.OpenAIProxyFailover.FailoverTTLSeconds = 300
+	svc := &OpenAIGatewayService{
+		cfg:       cfg,
+		proxyRepo: repo,
+	}
+
+	// Initially primary is active with full health score (100) + primary bonus.
+	snap1 := svc.GetAccountProxyPoolStatus(context.Background(), account)
+	require.True(t, snap1.AdaptiveWeighting)
+	require.Equal(t, primary.ID, snap1.ActiveProxyID)
+	require.Len(t, snap1.Proxies, 2)
+	require.True(t, snap1.Proxies[0].IsPrimary)
+	require.True(t, snap1.Proxies[0].IsActive)
+	require.Equal(t, 100.0, snap1.Proxies[0].HealthScore)
+	require.False(t, snap1.Proxies[1].IsActive)
+
+	// Trip primary and resolve route so backup becomes sticky active.
+	now := time.Now()
+	router := svc.getOpenAIProxyFailoverRouter()
+	router.recordFailure(primary.ID, openAIProxyFailureKindTransport, false, now)
+	router.recordSuccessWithLatency(backup.ID, 150*time.Millisecond, now)
+	route := router.resolveRoute(context.Background(), repo, account, nil, now.Add(time.Second))
+	require.Equal(t, backup.ID, route.EffectiveID)
+
+	snap2 := svc.GetAccountProxyPoolStatus(context.Background(), account)
+	require.Equal(t, backup.ID, snap2.ActiveProxyID)
+	require.True(t, snap2.Proxies[0].InCooldown)
+	require.Less(t, snap2.Proxies[0].HealthScore, 100.0)
+	require.False(t, snap2.Proxies[0].IsActive)
+	require.True(t, snap2.Proxies[1].IsActive)
+	require.Equal(t, 150.0, snap2.Proxies[1].LatencyEWMAMs)
 }

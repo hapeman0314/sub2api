@@ -610,6 +610,29 @@ export async function getAvailableModels(id: number): Promise<ClaudeModel[]> {
   return data
 }
 
+export interface OpenAIProxyHealthItem {
+  proxy_id: number
+  is_primary: boolean
+  is_active: boolean
+  health_score: number
+  effective_score: number
+  latency_ewma_ms: number
+  in_cooldown: boolean
+  cooldown_remaining_sec: number
+  consecutive_failures: number
+}
+
+export interface OpenAIProxyPoolStatus {
+  adaptive_weighting: boolean
+  active_proxy_id: number
+  proxies: OpenAIProxyHealthItem[]
+}
+
+export async function getProxyPoolStatus(id: number): Promise<OpenAIProxyPoolStatus> {
+  const { data } = await apiClient.get<OpenAIProxyPoolStatus>(`/admin/accounts/${id}/proxy-pool-status`)
+  return data
+}
+
 export interface SyncUpstreamModelsResult {
   models: string[]
   metadata?: Record<string, UpstreamModelMetadata>
@@ -1508,6 +1531,7 @@ export const accountsAPI = {
   batchRefresh,
   setPrivacy,
   revertProxyFallback,
+  getProxyPoolStatus,
   refreshOpenAIQuota,
   resetOpenAIQuota,
   refreshCPRQuota,

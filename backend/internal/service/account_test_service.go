@@ -882,6 +882,17 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)
 	}
+	degradationSpec, err := prepareOpenAIDegradationCheckSpec(mode)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to prepare degradation check: %s", err.Error()))
+	}
+	if degradationSpec != nil && isOpenAIImageModel(testModelID) {
+		return s.sendErrorAndEnd(c, "Degradation check requires a text model")
+	}
+	effectivePrompt := prompt
+	if degradationSpec != nil {
+		effectivePrompt = degradationSpec.prompt
+	}
 
 	// Route to image generation test if an image model is selected
 	if isOpenAIImageModel(testModelID) {
@@ -940,7 +951,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
 		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
-			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
+			return s.testOpenAIChatCompletionsConnectionWithDegradation(c, account, testModelID, effectivePrompt, normalizedBaseURL, authToken, degradationSpec)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
 	} else if credentialAccount.IsCPR() {
@@ -977,7 +988,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// A standard Platform API connectivity test must not identify as Codex:
 	// an organization can have Responses access without Codex API-key access.
 	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
-	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
+	payload := createOpenAITestPayloadWithPrompt(upstreamTestModelID, effectivePrompt, isOAuth)
 	if officialAPIKey {
 		delete(payload, "instructions")
 	}
@@ -1088,6 +1099,13 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	// Process SSE stream
+	if degradationSpec != nil {
+		responseText, observedModel, streamErr := s.processOpenAIStreamWithCapture(c, resp.Body, true)
+		if streamErr != nil {
+			return streamErr
+		}
+		return s.finalizeOpenAIDegradationCheck(ctx, c, account, upstreamTestModelID, observedModel, responseText, degradationSpec)
+	}
 	return s.processOpenAIStream(c, resp.Body)
 }
 
@@ -2221,6 +2239,18 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	normalizedBaseURL string,
 	authToken string,
 ) error {
+	return s.testOpenAIChatCompletionsConnectionWithDegradation(c, account, testModelID, prompt, normalizedBaseURL, authToken, nil)
+}
+
+func (s *AccountTestService) testOpenAIChatCompletionsConnectionWithDegradation(
+	c *gin.Context,
+	account *Account,
+	testModelID string,
+	prompt string,
+	normalizedBaseURL string,
+	authToken string,
+	degradationSpec *openAIDegradationCheckSpec,
+) error {
 	ctx := c.Request.Context()
 	apiURL := buildOpenAIChatCompletionsURL(normalizedBaseURL)
 
@@ -2272,6 +2302,13 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
 	}
 
+	if degradationSpec != nil {
+		responseText, observedModel, streamErr := s.processOpenAIChatCompletionsStreamWithCapture(c, resp.Body, true)
+		if streamErr != nil {
+			return streamErr
+		}
+		return s.finalizeOpenAIDegradationCheck(ctx, c, account, testModelID, observedModel, responseText, degradationSpec)
+	}
 	return s.processOpenAIChatCompletionsStream(c, resp.Body)
 }
 
@@ -2891,6 +2928,14 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 // createOpenAITestPayload creates a test payload for OpenAI Responses API
 func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
+	return createOpenAITestPayloadWithPrompt(modelID, "", isOAuth)
+}
+
+func createOpenAITestPayloadWithPrompt(modelID string, prompt string, isOAuth bool) map[string]any {
+	testPrompt := strings.TrimSpace(prompt)
+	if testPrompt == "" {
+		testPrompt = "hi"
+	}
 	payload := map[string]any{
 		"model": modelID,
 		"input": []map[string]any{
@@ -2899,7 +2944,7 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
 				"content": []map[string]any{
 					{
 						"type": "input_text",
-						"text": "hi",
+						"text": testPrompt,
 					},
 				},
 			},
@@ -2993,9 +3038,16 @@ func (s *AccountTestService) processClaudeStream(c *gin.Context, body io.Reader)
 // processOpenAIChatCompletionsStream processes SSE chunks from the
 // OpenAI-compatible Chat Completions API.
 func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, body io.Reader) error {
+	_, _, err := s.processOpenAIChatCompletionsStreamWithCapture(c, body, false)
+	return err
+}
+
+func (s *AccountTestService) processOpenAIChatCompletionsStreamWithCapture(c *gin.Context, body io.Reader, deferComplete bool) (string, string, error) {
 	reader := bufio.NewReader(body)
 	seenJSON := false
 	seenFinish := false
+	var textBuf strings.Builder
+	observedModel := ""
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -3003,15 +3055,17 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 			if err == io.EOF {
 				if seenFinish {
 					s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
-					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-					return nil
+					if !deferComplete {
+						s.sendEvent(c, TestEvent{Type: "test_complete", Success: true, Model: observedModel})
+					}
+					return textBuf.String(), observedModel, nil
 				}
 				if seenJSON {
-					return s.sendErrorAndEnd(c, "Chat Completions stream from /v1/chat/completions ended before [DONE]")
+					return "", observedModel, s.sendErrorAndEnd(c, "Chat Completions stream from /v1/chat/completions ended before [DONE]")
 				}
-				return s.sendErrorAndEnd(c, "Invalid Chat Completions response from /v1/chat/completions: expected SSE JSON data")
+				return "", observedModel, s.sendErrorAndEnd(c, "Invalid Chat Completions response from /v1/chat/completions: expected SSE JSON data")
 			}
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions stream read error from /v1/chat/completions: %s", err.Error()))
+			return "", observedModel, s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions stream read error from /v1/chat/completions: %s", err.Error()))
 		}
 
 		line = strings.TrimSpace(line)
@@ -3022,22 +3076,27 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
 			s.sendEvent(c, TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
-			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-			return nil
+			if !deferComplete {
+				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true, Model: observedModel})
+			}
+			return textBuf.String(), observedModel, nil
 		}
 
 		var data map[string]any
 		if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
-			return s.sendErrorAndEnd(c, "Invalid Chat Completions response from /v1/chat/completions: expected JSON data")
+			return "", observedModel, s.sendErrorAndEnd(c, "Invalid Chat Completions response from /v1/chat/completions: expected JSON data")
 		}
 		seenJSON = true
+		if m, ok := data["model"].(string); ok && strings.TrimSpace(m) != "" {
+			observedModel = strings.TrimSpace(m)
+		}
 
 		if errData, ok := data["error"].(map[string]any); ok {
 			errorMsg := "Chat Completions API (/v1/chat/completions) returned an error"
 			if msg, ok := errData["message"].(string); ok && msg != "" {
 				errorMsg = msg
 			}
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) error: %s", errorMsg))
+			return "", observedModel, s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) error: %s", errorMsg))
 		}
 
 		choices, ok := data["choices"].([]any)
@@ -3051,11 +3110,13 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 			}
 			if delta, ok := choice["delta"].(map[string]any); ok {
 				if text, ok := delta["content"].(string); ok && text != "" {
+					_, _ = textBuf.WriteString(text)
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
 			if message, ok := choice["message"].(map[string]any); ok {
 				if text, ok := message["content"].(string); ok && text != "" {
+					_, _ = textBuf.WriteString(text)
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 			}
@@ -3068,20 +3129,41 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 // processOpenAIStream processes the SSE stream from OpenAI Responses API
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
+	_, _, err := s.processOpenAIStreamWithCapture(c, body, false)
+	return err
+}
+
+func (s *AccountTestService) processOpenAIStreamWithCapture(c *gin.Context, body io.Reader, deferComplete bool) (string, string, error) {
 	reader := bufio.NewReader(body)
 	seenCompleted := false
+	var textBuf strings.Builder
+	observedModel := ""
+
+	captureModel := func(data map[string]any) {
+		if responseData, ok := data["response"].(map[string]any); ok {
+			if m, ok := responseData["model"].(string); ok && strings.TrimSpace(m) != "" {
+				observedModel = strings.TrimSpace(m)
+				return
+			}
+		}
+		if m, ok := data["model"].(string); ok && strings.TrimSpace(m) != "" {
+			observedModel = strings.TrimSpace(m)
+		}
+	}
 
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
 				if seenCompleted {
-					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-					return nil
+					if !deferComplete {
+						s.sendEvent(c, TestEvent{Type: "test_complete", Success: true, Model: observedModel})
+					}
+					return textBuf.String(), observedModel, nil
 				}
-				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
+				return "", observedModel, s.sendErrorAndEnd(c, "Stream ended before response.completed")
 			}
-			return s.sendErrorAndEnd(c, fmt.Sprintf("Stream read error: %s", err.Error()))
+			return "", observedModel, s.sendErrorAndEnd(c, fmt.Sprintf("Stream read error: %s", err.Error()))
 		}
 
 		line = strings.TrimSpace(line)
@@ -3092,10 +3174,12 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
 			if seenCompleted {
-				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-				return nil
+				if !deferComplete {
+					s.sendEvent(c, TestEvent{Type: "test_complete", Success: true, Model: observedModel})
+				}
+				return textBuf.String(), observedModel, nil
 			}
-			return s.sendErrorAndEnd(c, "Stream ended before response.completed")
+			return "", observedModel, s.sendErrorAndEnd(c, "Stream ended before response.completed")
 		}
 
 		var data map[string]any
@@ -3103,17 +3187,21 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 			continue
 		}
 
+		captureModel(data)
 		eventType, _ := data["type"].(string)
 
 		switch eventType {
 		case "response.output_text.delta":
 			// OpenAI Responses API uses "delta" field for text content
 			if delta, ok := data["delta"].(string); ok && delta != "" {
+				_, _ = textBuf.WriteString(delta)
 				s.sendEvent(c, TestEvent{Type: "content", Text: delta})
 			}
 		case "response.completed", "response.done":
-			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-			return nil
+			if !deferComplete {
+				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true, Model: observedModel})
+			}
+			return textBuf.String(), observedModel, nil
 		case "response.failed":
 			errorMsg := "OpenAI response failed"
 			if responseData, ok := data["response"].(map[string]any); ok {
@@ -3123,7 +3211,7 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 					}
 				}
 			}
-			return s.sendErrorAndEnd(c, errorMsg)
+			return "", observedModel, s.sendErrorAndEnd(c, errorMsg)
 		case "error":
 			errorMsg := "Unknown error"
 			if errData, ok := data["error"].(map[string]any); ok {
@@ -3131,7 +3219,7 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 					errorMsg = msg
 				}
 			}
-			return s.sendErrorAndEnd(c, errorMsg)
+			return "", observedModel, s.sendErrorAndEnd(c, errorMsg)
 		}
 	}
 }
@@ -3414,6 +3502,14 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
 func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*ScheduledTestResult, error) {
+	result, _, _, err := s.RunTestBackgroundWithMode(ctx, accountID, modelID, AccountTestModeDefault)
+	return result, err
+}
+
+// RunTestBackgroundWithMode executes an account test in-memory using the given
+// mode (default, degradation_candy, degradation_random) and returns both the
+// persisted result and any evaluated degradation snapshot.
+func (s *AccountTestService) RunTestBackgroundWithMode(ctx context.Context, accountID int64, modelID string, mode string) (*ScheduledTestResult, *AccountDegradationSnapshot, bool, error) {
 	startedAt := time.Now()
 
 	w := httptest.NewRecorder()
@@ -3421,7 +3517,7 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	ginCtx.Request = (&http.Request{}).WithContext(ctx)
 	ginCtx.Set(accountTestBackgroundKey, true)
 
-	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", normalizeScheduledTestMode(mode))
 
 	finishedAt := time.Now()
 	body := w.Body.String()
@@ -3435,6 +3531,19 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 		}
 	}
 
+	var snap *AccountDegradationSnapshot
+	if raw, ok := ginCtx.Get(accountTestDegradationResultKey); ok {
+		if typed, ok := raw.(*AccountDegradationSnapshot); ok {
+			snap = typed
+		}
+	}
+	prevAutoPaused := false
+	if raw, ok := ginCtx.Get(accountTestDegradationPrevPausedKey); ok {
+		if b, ok := raw.(bool); ok {
+			prevAutoPaused = b
+		}
+	}
+
 	return &ScheduledTestResult{
 		Status:       status,
 		ResponseText: responseText,
@@ -3442,7 +3551,7 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 		LatencyMs:    finishedAt.Sub(startedAt).Milliseconds(),
 		StartedAt:    startedAt,
 		FinishedAt:   finishedAt,
-	}, nil
+	}, snap, prevAutoPaused, nil
 }
 
 // parseTestSSEOutput extracts response text and error message from captured SSE output.
@@ -3465,6 +3574,10 @@ func parseTestSSEOutput(body string) (responseText, errMsg string) {
 			}
 		case "error":
 			errMsg = event.Error
+		case "test_complete":
+			if !event.Success && event.Error != "" && errMsg == "" {
+				errMsg = event.Error
+			}
 		}
 	}
 	responseText = strings.Join(texts, "")

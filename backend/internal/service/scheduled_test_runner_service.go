@@ -120,7 +120,10 @@ func (s *ScheduledTestRunnerService) runScheduled() {
 }
 
 func (s *ScheduledTestRunnerService) runOnePlan(ctx context.Context, plan *ScheduledTestPlan) {
-	result, err := s.accountTestSvc.RunTestBackground(ctx, plan.AccountID, plan.ModelID)
+	if s.scheduledSvc != nil {
+		s.scheduledSvc.HydratePlan(ctx, plan)
+	}
+	result, snap, prevAutoPaused, err := s.accountTestSvc.RunTestBackgroundWithMode(ctx, plan.AccountID, plan.ModelID, plan.TestMode)
 	if err != nil {
 		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d RunTestBackground error: %v", plan.ID, err)
 		return
@@ -128,6 +131,10 @@ func (s *ScheduledTestRunnerService) runOnePlan(ctx context.Context, plan *Sched
 
 	if err := s.scheduledSvc.SaveResult(ctx, plan.ID, plan.MaxResults, result); err != nil {
 		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d SaveResult error: %v", plan.ID, err)
+	}
+
+	if IsDegradationTestMode(plan.TestMode) && snap != nil {
+		s.handleDegradationPlanOutcome(ctx, plan, snap, prevAutoPaused)
 	}
 
 	// Auto-recover account if test succeeded and auto_recover is enabled.
@@ -143,6 +150,48 @@ func (s *ScheduledTestRunnerService) runOnePlan(ctx context.Context, plan *Sched
 
 	if err := s.planRepo.UpdateAfterRun(ctx, plan.ID, time.Now(), nextRun); err != nil {
 		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d UpdateAfterRun error: %v", plan.ID, err)
+	}
+}
+
+func (s *ScheduledTestRunnerService) handleDegradationPlanOutcome(
+	ctx context.Context,
+	plan *ScheduledTestPlan,
+	snap *AccountDegradationSnapshot,
+	prevAutoPaused bool,
+) {
+	if s == nil || plan == nil || snap == nil || s.accountTestSvc == nil || s.accountTestSvc.accountRepo == nil {
+		return
+	}
+	repo := s.accountTestSvc.accountRepo
+	if snap.Verdict == DegradationVerdictDegraded && plan.AutoPauseOnDegraded {
+		threshold := normalizeDegradedThreshold(plan.DegradedThreshold)
+		if snap.ConsecutiveDegraded >= threshold && !snap.AutoPaused {
+			if err := repo.SetSchedulable(ctx, plan.AccountID, false); err != nil {
+				logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d degradation auto-pause failed account=%d: %v", plan.ID, plan.AccountID, err)
+				return
+			}
+			snap.AutoPaused = true
+			if acc, err := repo.GetByID(ctx, plan.AccountID); err == nil && acc != nil {
+				_ = persistAccountDegradationSnapshot(ctx, repo, acc, snap)
+			}
+			logger.LegacyPrintf(
+				"service.scheduled_test_runner",
+				"[ScheduledTestRunner] plan=%d degradation auto-paused account=%d reason=%s streak=%d/%d requested=%s observed=%s",
+				plan.ID, plan.AccountID, snap.Reason, snap.ConsecutiveDegraded, threshold, snap.RequestedModel, snap.ObservedModel,
+			)
+		}
+		return
+	}
+	if snap.Verdict == DegradationVerdictNormal && plan.AutoRecover && prevAutoPaused {
+		if err := repo.SetSchedulable(ctx, plan.AccountID, true); err != nil {
+			logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d degradation auto-resume failed account=%d: %v", plan.ID, plan.AccountID, err)
+			return
+		}
+		logger.LegacyPrintf(
+			"service.scheduled_test_runner",
+			"[ScheduledTestRunner] plan=%d degradation auto-resumed account=%d model=%s",
+			plan.ID, plan.AccountID, snap.RequestedModel,
+		)
 	}
 }
 

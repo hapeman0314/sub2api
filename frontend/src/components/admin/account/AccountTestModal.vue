@@ -70,7 +70,7 @@
         />
       </div>
 
-      <div v-if="isOpenAIAccount && !isSIWCAccount(account)" class="space-y-1.5">
+      <div v-if="isOpenAIAccount" class="space-y-1.5">
         <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
           {{ t('admin.accounts.openai.testMode') }}
         </label>
@@ -414,7 +414,7 @@ const generatedImages = ref<PreviewMedia[]>([])
 const generatedAudios = ref<PreviewMedia[]>([])
 const generatedVideos = ref<PreviewMedia[]>([])
 const previewImageUrl = ref('')
-const testMode = ref<'default' | 'compact'>('default')
+const testMode = ref<'default' | 'compact' | 'degradation_candy' | 'degradation_random'>('default')
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
 const uploadImageDataURL = ref('')
 const uploadImagePreview = ref('')
@@ -425,10 +425,19 @@ const imageFileInput = ref<HTMLInputElement | null>(null)
 const audioFileInput = ref<HTMLInputElement | null>(null)
 const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
 const isGrokAccount = computed(() => props.account?.platform === 'grok')
-const openAITestModeOptions = computed(() => [
-  { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
-  { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
-])
+const openAITestModeOptions = computed(() => {
+  const options: { value: string; label: string }[] = [
+    { value: 'default', label: t('admin.accounts.openai.testModeDefault') }
+  ]
+  if (!isSIWCAccount(props.account)) {
+    options.push({ value: 'compact', label: t('admin.accounts.openai.testModeCompact') })
+  }
+  options.push(
+    { value: 'degradation_candy', label: t('admin.accounts.openai.testModeDegradationCandy') },
+    { value: 'degradation_random', label: t('admin.accounts.openai.testModeDegradationRandom') }
+  )
+  return options
+})
 const grokTestModeOptions = computed(() => [
   { value: 'text', label: t('admin.accounts.grok.testModeText') },
   { value: 'image', label: t('admin.accounts.grok.testModeImage') },
@@ -943,6 +952,7 @@ const handleEvent = (event: {
   type: string
   text?: string
   model?: string
+  code?: string
   success?: boolean
   error?: string
   image_url?: string
@@ -1019,7 +1029,13 @@ const handleEvent = (event: {
 
     case 'status':
       if (event.text) {
-        addLine(event.text, 'text-cyan-300')
+        const cls =
+          event.code === 'degraded'
+            ? 'text-rose-400 font-semibold'
+            : event.code === 'normal'
+              ? 'text-emerald-400 font-semibold'
+              : 'text-cyan-300'
+        addLine(event.text, cls)
       }
       break
 

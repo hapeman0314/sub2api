@@ -41,6 +41,15 @@
             />
           </div>
           <div>
+            <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+              {{ t('admin.scheduledTests.testMode') }}
+            </label>
+            <Select
+              v-model="newPlan.test_mode"
+              :options="testModeOptions"
+            />
+          </div>
+          <div>
             <label class="mb-1 flex items-center gap-1 text-xs font-medium text-gray-600 dark:text-gray-400">
               {{ t('admin.scheduledTests.cronExpression') }}
               <HelpTooltip>
@@ -95,6 +104,28 @@
               <Toggle v-model="newPlan.enabled" />
               {{ t('admin.scheduledTests.enabled') }}
             </label>
+          </div>
+          <div v-if="isDegradationMode(newPlan.test_mode)">
+            <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+              {{ t('admin.scheduledTests.degradedThreshold') }}
+            </label>
+            <Input
+              v-model="newPlan.degraded_threshold"
+              type="number"
+              placeholder="2"
+              :hint="t('admin.scheduledTests.degradedThresholdHelp')"
+            />
+          </div>
+          <div v-if="isDegradationMode(newPlan.test_mode)" class="flex items-end">
+            <div>
+              <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                <Toggle v-model="newPlan.auto_pause_on_degraded" />
+                {{ t('admin.scheduledTests.autoPauseOnDegraded') }}
+              </label>
+              <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
+                {{ t('admin.scheduledTests.autoPauseOnDegradedHelp') }}
+              </p>
+            </div>
           </div>
           <div class="flex items-end">
             <div>
@@ -177,6 +208,22 @@
                 </span>
               </div>
 
+              <!-- Test Mode Badge -->
+              <span
+                v-if="isDegradationMode(plan.test_mode)"
+                class="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-400"
+              >
+                {{ testModeLabel(plan.test_mode) }}
+              </span>
+
+              <!-- Auto Pause Badge -->
+              <span
+                v-if="isDegradationMode(plan.test_mode) && plan.auto_pause_on_degraded"
+                class="inline-flex items-center rounded-full bg-rose-100 px-2 py-0.5 text-xs font-medium text-rose-700 dark:bg-rose-500/20 dark:text-rose-400"
+              >
+                {{ t('admin.scheduledTests.autoPauseBadge', { count: plan.degraded_threshold || 2 }) }}
+              </span>
+
               <!-- Auto Recover Badge -->
               <span
                 v-if="plan.auto_recover"
@@ -251,6 +298,15 @@
                 />
               </div>
               <div>
+                <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+                  {{ t('admin.scheduledTests.testMode') }}
+                </label>
+                <Select
+                  v-model="editForm.test_mode"
+                  :options="testModeOptions"
+                />
+              </div>
+              <div>
                 <label class="mb-1 flex items-center gap-1 text-xs font-medium text-gray-600 dark:text-gray-400">
                   {{ t('admin.scheduledTests.cronExpression') }}
                   <HelpTooltip>
@@ -305,6 +361,28 @@
                   <Toggle v-model="editForm.enabled" />
                   {{ t('admin.scheduledTests.enabled') }}
                 </label>
+              </div>
+              <div v-if="isDegradationMode(editForm.test_mode)">
+                <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+                  {{ t('admin.scheduledTests.degradedThreshold') }}
+                </label>
+                <Input
+                  v-model="editForm.degraded_threshold"
+                  type="number"
+                  placeholder="2"
+                  :hint="t('admin.scheduledTests.degradedThresholdHelp')"
+                />
+              </div>
+              <div v-if="isDegradationMode(editForm.test_mode)" class="flex items-end">
+                <div>
+                  <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                    <Toggle v-model="editForm.auto_pause_on_degraded" />
+                    {{ t('admin.scheduledTests.autoPauseOnDegraded') }}
+                  </label>
+                  <p class="mt-0.5 text-xs text-gray-400 dark:text-gray-500">
+                    {{ t('admin.scheduledTests.autoPauseOnDegradedHelp') }}
+                  </p>
+                </div>
               </div>
               <div class="flex items-end">
                 <div>
@@ -463,7 +541,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -475,7 +553,7 @@ import { Icon } from '@/components/icons'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/format'
-import type { ScheduledTestPlan, ScheduledTestResult } from '@/types'
+import type { ScheduledTestMode, ScheduledTestPlan, ScheduledTestResult } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -510,12 +588,30 @@ const showDeleteConfirm = ref(false)
 const deletingPlan = ref<ScheduledTestPlan | null>(null)
 const editingPlanId = ref<number | null>(null)
 const updating = ref(false)
+const testModeOptions = computed<SelectOption[]>(() => [
+  { value: 'default', label: t('admin.scheduledTests.testModeDefault') },
+  { value: 'degradation_candy', label: t('admin.scheduledTests.testModeDegradationCandy') },
+  { value: 'degradation_random', label: t('admin.scheduledTests.testModeDegradationRandom') }
+])
+
+const isDegradationMode = (mode?: string) =>
+  mode === 'degradation_candy' || mode === 'degradation_random'
+
+const testModeLabel = (mode?: string) => {
+  if (mode === 'degradation_candy') return t('admin.scheduledTests.testModeDegradationCandy')
+  if (mode === 'degradation_random') return t('admin.scheduledTests.testModeDegradationRandom')
+  return t('admin.scheduledTests.testModeDefault')
+}
+
 const editForm = reactive({
   model_id: '' as string,
   cron_expression: '' as string,
   max_results: '100' as string,
   enabled: true,
-  auto_recover: false
+  auto_recover: false,
+  test_mode: 'default' as ScheduledTestMode,
+  degraded_threshold: '2' as string,
+  auto_pause_on_degraded: false
 })
 
 const newPlan = reactive({
@@ -523,7 +619,10 @@ const newPlan = reactive({
   cron_expression: '' as string,
   max_results: '100' as string,
   enabled: true,
-  auto_recover: false
+  auto_recover: false,
+  test_mode: 'default' as ScheduledTestMode,
+  degraded_threshold: '2' as string,
+  auto_pause_on_degraded: false
 })
 
 const resetNewPlan = () => {
@@ -532,6 +631,9 @@ const resetNewPlan = () => {
   newPlan.max_results = '100'
   newPlan.enabled = true
   newPlan.auto_recover = false
+  newPlan.test_mode = 'default'
+  newPlan.degraded_threshold = '2'
+  newPlan.auto_pause_on_degraded = false
 }
 
 // Load plans when dialog opens
@@ -574,7 +676,10 @@ const handleCreate = async () => {
       cron_expression: newPlan.cron_expression,
       enabled: newPlan.enabled,
       max_results: maxResults,
-      auto_recover: newPlan.auto_recover
+      auto_recover: newPlan.auto_recover,
+      test_mode: newPlan.test_mode,
+      degraded_threshold: isDegradationMode(newPlan.test_mode) ? Number(newPlan.degraded_threshold) || 2 : undefined,
+      auto_pause_on_degraded: isDegradationMode(newPlan.test_mode) ? newPlan.auto_pause_on_degraded : false
     })
     appStore.showSuccess(t('admin.scheduledTests.createSuccess'))
     showAddForm.value = false
@@ -607,6 +712,9 @@ const startEdit = (plan: ScheduledTestPlan) => {
   editForm.max_results = String(plan.max_results)
   editForm.enabled = plan.enabled
   editForm.auto_recover = plan.auto_recover
+  editForm.test_mode = (plan.test_mode as ScheduledTestMode) || 'default'
+  editForm.degraded_threshold = String(plan.degraded_threshold || 2)
+  editForm.auto_pause_on_degraded = Boolean(plan.auto_pause_on_degraded)
 }
 
 const cancelEdit = () => {
@@ -622,7 +730,10 @@ const handleEdit = async () => {
       cron_expression: editForm.cron_expression,
       max_results: Number(editForm.max_results) || 100,
       enabled: editForm.enabled,
-      auto_recover: editForm.auto_recover
+      auto_recover: editForm.auto_recover,
+      test_mode: editForm.test_mode,
+      degraded_threshold: isDegradationMode(editForm.test_mode) ? Number(editForm.degraded_threshold) || 2 : 0,
+      auto_pause_on_degraded: isDegradationMode(editForm.test_mode) ? editForm.auto_pause_on_degraded : false
     })
     const index = plans.value.findIndex((p) => p.id === editingPlanId.value)
     if (index !== -1) {

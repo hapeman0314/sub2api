@@ -69,6 +69,13 @@ type AccountHandler struct {
 	ollamaCloudUsage        *service.OllamaCloudUsageService
 	cfg                     *config.Config
 	opencodeGoUsage         *service.OpenCodeGoUsageService
+	openAIProxyPoolStatus   *service.OpenAIGatewayService
+}
+
+// SetOpenAIProxyPoolStatusReader attaches the optional OpenAI gateway service
+// used to inspect live adaptive proxy pool health scores for an account.
+func (h *AccountHandler) SetOpenAIProxyPoolStatusReader(gw *service.OpenAIGatewayService) {
+	h.openAIProxyPoolStatus = gw
 }
 
 // SetUpstreamBillingProbeService attaches the optional remote billing probe service.
@@ -1837,6 +1844,30 @@ func (h *AccountHandler) RevertProxyFallback(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"message": "reverted"})
+}
+
+// GetProxyPoolStatus returns live adaptive proxy health scores and the active
+// sticky proxy for an account's proxy pool.
+// GET /api/v1/admin/accounts/:id/proxy-pool-status
+func (h *AccountHandler) GetProxyPoolStatus(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+
+	account, err := h.adminService.GetAccount(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if h.openAIProxyPoolStatus == nil {
+		response.Success(c, &service.OpenAIProxyPoolStatusSnapshot{
+			Proxies: []service.OpenAIProxyHealthItem{},
+		})
+		return
+	}
+	response.Success(c, h.openAIProxyPoolStatus.GetAccountProxyPoolStatus(c.Request.Context(), account))
 }
 
 // BatchDelete handles deleting multiple accounts with bounded concurrency.

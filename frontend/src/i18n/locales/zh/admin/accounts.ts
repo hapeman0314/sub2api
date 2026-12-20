@@ -484,7 +484,14 @@ export default {
         creditsExhaustedUntil: 'AI Credits 已用尽，预计 {time} 恢复',
         overloadedUntil: '负载过重，重置时间：{time}',
         viewTempUnschedDetails: '查看临时不可调度详情',
-        tempUnschedulableUntil: '预计 {time} 恢复'
+        tempUnschedulableUntil: '预计 {time} 恢复',
+        degraded: '疑似降智',
+        degradationNormal: '未降智',
+        degradedTooltipTitle: '检测到账号降智',
+        degradationNormalTooltipTitle: '降智巡检通过',
+        degradedReasonModelDowngrade: '上游返回模型发生静默降级',
+        degradedReasonAnswerMismatch: '推理题校验未通过',
+        degradedReasonModelAndAnswer: '模型静默降级且推理题答错'
       },
       tempUnschedulable: {
         title: '临时不可调度',
@@ -963,6 +970,8 @@ export default {
         testMode: '测试模式',
         testModeDefault: '常规请求',
         testModeCompact: 'Compact 探测',
+        testModeDegradationCandy: '降智检测（糖果题）',
+        testModeDegradationRandom: '降智检测（随机推理题）',
         modelRestrictionDisabledByPassthrough: '自动透传默认忽略模型限制；开启“透传时按账号模型筛选”后，模型限制仅用于筛选候选账号。',
       },
       grok: {
@@ -2172,8 +2181,8 @@ export default {
         }
       },
       proxyFailoverChain: {
-        label: '备用代理故障转移链',
-        hint: '主代理故障时按顺序切换备用代理（最多 4 个）。配置后优先生效，覆盖主代理自身备用设置，且全部不可用时严格失败关闭、绝不回退直连。',
+        label: '备用代理池（自适应权重）',
+        hint: '与主代理组成自适应权重代理组（最多 4 个备选）。系统按实时健康分与延迟动态调整权重并粘性保持当前活跃代理，全部不可用时严格失败关闭、绝不回退直连。',
         addPlaceholder: '添加备用代理...',
         searchPlaceholder: '搜索备用代理...',
         empty: '未配置账号级备用代理（默认沿用主代理自身备用设置）。',
@@ -2185,6 +2194,17 @@ export default {
         inactive: '未启用',
         expired: '已过期',
         noAvailableProxies: '暂无其他可选代理'
+      },
+      proxyPool: {
+        title: '代理组',
+        adaptiveBadge: '自适应权重',
+        refreshStatus: '刷新状态',
+        activeNow: '当前活跃',
+        healthScore: '健康分 {score}',
+        cooldown: '冷却 {time}',
+        emptyDirect: '未选择代理（将直连上游）；添加代理后启用自适应权重路由。',
+        addPlaceholder: '添加代理到代理组...',
+        hint: '为该账号配置统一代理组（最多 {max} 个）。系统按实时健康分与延迟自动调整权重并粘性保持活跃代理，故障时自动秒切健康节点，全部不可用时严格失败关闭、绝不回退直连。'
       }
     },
 
