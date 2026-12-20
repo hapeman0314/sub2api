@@ -255,7 +255,14 @@ export default {
         creditsExhaustedUntil: 'AI Credits exhausted, expected recovery at {time}',
         overloadedUntil: 'Overloaded until {time}',
         viewTempUnschedDetails: 'View temp unschedulable details',
-        tempUnschedulableUntil: 'Resumes {time}'
+        tempUnschedulableUntil: 'Resumes {time}',
+        degraded: 'Degraded',
+        degradationNormal: 'Verified',
+        degradedTooltipTitle: 'Degradation detected',
+        degradationNormalTooltipTitle: 'Anti-degradation check passed',
+        degradedReasonModelDowngrade: 'Upstream returned a downgraded model',
+        degradedReasonAnswerMismatch: 'Reasoning verification answer mismatch',
+        degradedReasonModelAndAnswer: 'Model downgraded and reasoning answer mismatch'
       },
       columns: {
         name: 'Name',
@@ -844,6 +851,8 @@ export default {
         testMode: 'Test mode',
         testModeDefault: 'Default request',
         testModeCompact: 'Compact probe',
+        testModeDegradationCandy: 'Degradation check (Candy)',
+        testModeDegradationRandom: 'Degradation check (Random)',
         modelRestrictionDisabledByPassthrough: 'Automatic passthrough ignores model restrictions by default. Enable "Filter passthrough accounts by model" to use them for account selection only.',
       },
       grok: {
@@ -2203,8 +2212,8 @@ export default {
         }
       },
       proxyFailoverChain: {
-        label: 'Backup Proxy Failover Chain',
-        hint: 'Tried in order when the primary proxy fails (up to 4). Overrides the primary proxy backup setting and stays fail-closed without falling back to direct.',
+        label: 'Backup Proxy Pool (Adaptive Weight)',
+        hint: 'Forms an adaptive weighted proxy pool with the primary proxy (up to 4 backups). Routes stick to the healthiest active proxy by live score and latency, staying fail-closed without falling back to direct.',
         addPlaceholder: 'Add backup proxy...',
         searchPlaceholder: 'Search backup proxies...',
         empty: 'No backup proxies configured (falls back to primary proxy backup setting if any).',
@@ -2216,6 +2225,17 @@ export default {
         inactive: 'Inactive',
         expired: 'Expired',
         noAvailableProxies: 'No other available proxies'
+      },
+      proxyPool: {
+        title: 'Proxy Pool',
+        adaptiveBadge: 'Adaptive Weight',
+        refreshStatus: 'Refresh',
+        activeNow: 'Active',
+        healthScore: 'Score {score}',
+        cooldown: 'Cooldown {time}',
+        emptyDirect: 'No proxies selected (direct connection). Add proxies to enable adaptive weighted routing.',
+        addPlaceholder: 'Add proxy to pool...',
+        hint: 'Configure a unified proxy pool for this account (up to {max} proxies). Traffic automatically adapts by live health score and latency while staying sticky on the active proxy, and stays fail-closed when all proxies are down.'
       }
     },
 

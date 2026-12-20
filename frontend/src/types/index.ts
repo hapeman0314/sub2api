@@ -2572,6 +2572,8 @@ export interface TotpLogin2FARequest {
 
 // ==================== Scheduled Test Types ====================
 
+export type ScheduledTestMode = 'default' | 'degradation_candy' | 'degradation_random'
+
 export interface ScheduledTestPlan {
   id: number
   account_id: number
@@ -2580,6 +2582,9 @@ export interface ScheduledTestPlan {
   enabled: boolean
   max_results: number
   auto_recover: boolean
+  test_mode?: ScheduledTestMode
+  degraded_threshold?: number
+  auto_pause_on_degraded?: boolean
   last_run_at: string | null
   next_run_at: string | null
   created_at: string
@@ -2605,6 +2610,9 @@ export interface CreateScheduledTestPlanRequest {
   enabled?: boolean
   max_results?: number
   auto_recover?: boolean
+  test_mode?: ScheduledTestMode
+  degraded_threshold?: number
+  auto_pause_on_degraded?: boolean
 }
 
 export interface UpdateScheduledTestPlanRequest {
@@ -2613,6 +2621,9 @@ export interface UpdateScheduledTestPlanRequest {
   enabled?: boolean
   max_results?: number
   auto_recover?: boolean
+  test_mode?: ScheduledTestMode
+  degraded_threshold?: number
+  auto_pause_on_degraded?: boolean
 }
 
 // Payment types

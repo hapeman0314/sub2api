@@ -1959,3 +1959,144 @@ func (s *OpenAIGatewayService) clearOpenAIProxyStreamFailure(account *Account, r
 		s.clearOpenAIProxyStreamDisconnect(account)
 	}
 }
+
+// OpenAIProxyHealthItem describes the live adaptive health metrics for one
+// proxy inside an account's proxy pool.
+type OpenAIProxyHealthItem struct {
+	ProxyID              int64   `json:"proxy_id"`
+	IsPrimary            bool    `json:"is_primary"`
+	IsActive             bool    `json:"is_active"`
+	HealthScore          float64 `json:"health_score"`
+	EffectiveScore       float64 `json:"effective_score"`
+	LatencyEWMAMs        float64 `json:"latency_ewma_ms"`
+	InCooldown           bool    `json:"in_cooldown"`
+	CooldownRemainingSec int64   `json:"cooldown_remaining_sec"`
+	ConsecutiveFailures  int     `json:"consecutive_failures"`
+}
+
+// OpenAIProxyPoolStatusSnapshot is returned by the admin live proxy-pool status
+// endpoint so operators can inspect real-time proxy health scores and which
+// proxy is currently sticky-active for an account.
+type OpenAIProxyPoolStatusSnapshot struct {
+	AdaptiveWeighting bool                    `json:"adaptive_weighting"`
+	ActiveProxyID     int64                   `json:"active_proxy_id"`
+	Proxies           []OpenAIProxyHealthItem `json:"proxies"`
+}
+
+// GetAccountProxyPoolStatus computes a live, read-only snapshot of every proxy
+// configured in the account's proxy pool (primary + failover chain, or primary
+// backup when no explicit chain is set) without mutating router state.
+func (s *OpenAIGatewayService) GetAccountProxyPoolStatus(ctx context.Context, account *Account) *OpenAIProxyPoolStatusSnapshot {
+	snap := &OpenAIProxyPoolStatusSnapshot{
+		Proxies: []OpenAIProxyHealthItem{},
+	}
+	if s == nil || account == nil || account.ProxyID == nil || *account.ProxyID <= 0 {
+		return snap
+	}
+	r := s.getOpenAIProxyFailoverRouter()
+	if r == nil {
+		return snap
+	}
+	snap.AdaptiveWeighting = r.settings.adaptiveWeighting
+
+	primaryID := *account.ProxyID
+	candidateIDs := []int64{primaryID}
+	seen := map[int64]struct{}{primaryID: {}}
+	chainIDs := account.GetProxyFailoverChain()
+	if len(chainIDs) > 0 {
+		for _, id := range chainIDs {
+			if id > 0 {
+				if _, dup := seen[id]; !dup {
+					seen[id] = struct{}{}
+					candidateIDs = append(candidateIDs, id)
+				}
+			}
+		}
+	} else {
+		now := time.Now()
+		primaryProxy := account.Proxy
+		if primaryProxy == nil || primaryProxy.ID != primaryID {
+			if loaded, ok := r.lookupProxy(ctx, s.proxyRepo, primaryID, now); ok {
+				primaryProxy = loaded
+			}
+		}
+		if primaryProxy != nil && primaryProxy.BackupProxyID != nil && *primaryProxy.BackupProxyID > 0 {
+			bid := *primaryProxy.BackupProxyID
+			if _, dup := seen[bid]; !dup {
+				seen[bid] = struct{}{}
+				candidateIDs = append(candidateIDs, bid)
+			}
+		}
+	}
+
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	stickyActive := int64(0)
+	if r.activeProxyByAccount != nil && account.ID > 0 {
+		if id := r.activeProxyByAccount[account.ID]; id > 0 {
+			if _, ok := seen[id]; ok {
+				stickyActive = id
+			}
+		}
+	}
+
+	items := make([]OpenAIProxyHealthItem, 0, len(candidateIDs))
+	bestCandidateID := int64(0)
+	bestCandidateScore := -1.0
+	for i, id := range candidateIDs {
+		isPrimary := i == 0
+		entry, ok := r.entries[id]
+		baseScore := openAIProxyAdaptiveBaseScore
+		latencyMs := 0.0
+		inCooldown := false
+		cooldownSec := int64(0)
+		consecutive := 0
+		if ok {
+			baseScore = r.recoveredBaseScoreLocked(entry, now)
+			latencyMs = math.Round(entry.ewmaLatencyMs*10) / 10
+			if !entry.failoverUntil.IsZero() && now.Before(entry.failoverUntil) {
+				inCooldown = true
+				cooldownSec = int64(math.Ceil(entry.failoverUntil.Sub(now).Seconds()))
+			}
+			consecutive = entry.consecutiveTrips
+		}
+		effScore := r.effectiveScoreLocked(id, isPrimary, now)
+		item := OpenAIProxyHealthItem{
+			ProxyID:              id,
+			IsPrimary:            isPrimary,
+			HealthScore:          math.Round(baseScore*10) / 10,
+			EffectiveScore:       math.Round(effScore*10) / 10,
+			LatencyEWMAMs:        latencyMs,
+			InCooldown:           inCooldown,
+			CooldownRemainingSec: cooldownSec,
+			ConsecutiveFailures:  consecutive,
+		}
+		items = append(items, item)
+		if !inCooldown && (bestCandidateID == 0 || effScore > bestCandidateScore) {
+			bestCandidateID = id
+			bestCandidateScore = effScore
+		}
+	}
+
+	activeID := stickyActive
+	if activeID == 0 {
+		activeID = bestCandidateID
+	}
+	// If sticky active proxy is currently in cooldown while another healthy candidate exists, highlight the healthy candidate.
+	if activeID != 0 {
+		for _, item := range items {
+			if item.ProxyID == activeID && item.InCooldown && bestCandidateID != 0 {
+				activeID = bestCandidateID
+				break
+			}
+		}
+	}
+	snap.ActiveProxyID = activeID
+	for i := range items {
+		items[i].IsActive = items[i].ProxyID == activeID && activeID > 0
+	}
+	snap.Proxies = items
+	return snap
+}

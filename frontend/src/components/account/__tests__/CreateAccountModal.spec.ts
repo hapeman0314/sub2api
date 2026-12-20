@@ -1440,25 +1440,19 @@ describe('CreateAccountModal proxy failover chain', () => {
       }
     })
 
-    // Default platform is Anthropic: selecting API Key type + primary proxy must NOT show failover chain selector.
+    // Default platform is Anthropic: selecting API Key type + primary proxy must NOT show OpenAI proxy pool selector.
     await selectButtonByText(wrapper, 'admin.accounts.claudeConsole')
     await wrapper.get('[data-testid="select-primary-proxy-10"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="openai-proxy-pool-selector"]').exists()).toBe(false)
   })
 
-  it('shows proxy failover chain selector only for OpenAI with a primary proxy and serializes extra.proxy_failover_chain', async () => {
+  it('shows unified proxy pool selector for OpenAI and serializes proxy_id + extra.proxy_failover_chain', async () => {
     const proxies = [
       { id: 10, name: 'Primary US', protocol: 'socks5', host: 'us.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' },
       { id: 20, name: 'Backup JP', protocol: 'socks5', host: 'jp.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' },
       { id: 30, name: 'Backup SG', protocol: 'socks5', host: 'sg.example.com', port: 1080, username: null, status: 'active', expires_at: null, fallback_mode: 'none', expiry_warn_days: 7, created_at: '', updated_at: '' }
     ] as any[]
-    const ProxySelectorInteractiveStub = defineComponent({
-      name: 'ProxySelector',
-      props: { modelValue: { type: Number, default: null }, proxies: { type: Array, default: () => [] } },
-      emits: ['update:modelValue'],
-      template: '<button type="button" data-testid="select-primary-proxy-10" @click="$emit(\'update:modelValue\', 10)">select</button>'
-    })
 
     createAccountMock.mockReset().mockResolvedValue({ id: 99 })
     const wrapper = mount(CreateAccountModal, {
@@ -1471,7 +1465,6 @@ describe('CreateAccountModal proxy failover chain', () => {
           Select: true,
           Icon: true,
           PlatformIcon: true,
-          ProxySelector: ProxySelectorInteractiveStub,
           ProxyAdBanner: true,
           GroupSelector: GroupSelectorStub,
           ModelWhitelistSelector: ModelWhitelistSelectorStub,
@@ -1480,22 +1473,19 @@ describe('CreateAccountModal proxy failover chain', () => {
       }
     })
 
-    // OpenAI without primary proxy must NOT show failover chain selector.
+    // Selecting OpenAI shows the unified proxy pool selector immediately.
     await selectButtonByText(wrapper, 'OpenAI')
     await selectButtonByText(wrapper, 'API Key')
     await flushPromises()
-    expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="openai-proxy-pool-selector"]').exists()).toBe(true)
 
-    // Selecting primary proxy on OpenAI shows the failover chain selector.
-    await wrapper.get('[data-testid="select-primary-proxy-10"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="proxy-failover-chain-selector"]').exists()).toBe(true)
-
-    // Add Backup JP (20) and Backup SG (30).
-    await wrapper.get('[data-testid="proxy-failover-add-trigger"]').trigger('click')
-    await wrapper.findAll('[data-testid="proxy-failover-option"]')[0].trigger('click')
-    await wrapper.get('[data-testid="proxy-failover-add-trigger"]').trigger('click')
-    await wrapper.findAll('[data-testid="proxy-failover-option"]')[0].trigger('click')
+    // Add Primary US (10), Backup JP (20), and Backup SG (30) into the unified pool.
+    await wrapper.get('[data-testid="openai-proxy-pool-add-trigger"]').trigger('click')
+    await wrapper.findAll('[data-testid="openai-proxy-pool-option"]')[0].trigger('click')
+    await wrapper.get('[data-testid="openai-proxy-pool-add-trigger"]').trigger('click')
+    await wrapper.findAll('[data-testid="openai-proxy-pool-option"]')[0].trigger('click')
+    await wrapper.get('[data-testid="openai-proxy-pool-add-trigger"]').trigger('click')
+    await wrapper.findAll('[data-testid="openai-proxy-pool-option"]')[0].trigger('click')
 
     await wrapper.get('form#create-account-form input[type="text"]').setValue('openai with backup chain')
     await wrapper.get('form#create-account-form input[type="password"]').setValue('sk-openai-chain')

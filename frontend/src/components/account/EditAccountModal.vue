@@ -1973,7 +1973,14 @@
           <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
           <ProxyAdBanner />
         </div>
-        <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+        <OpenAIProxyPoolSelector
+          v-if="!isSIWC && account?.platform === 'openai'"
+          v-model:primary-proxy-id="form.proxy_id"
+          v-model:backup-proxy-ids="openAIProxyFailoverChain"
+          :proxies="proxies"
+          :account-id="account.id"
+        />
+        <ProxySelector v-else v-model="form.proxy_id" :proxies="proxies" />
         <p
           v-if="cprOutboundProxy"
           class="mt-1 text-xs text-amber-600 dark:text-amber-400"
@@ -1981,12 +1988,6 @@
         >
           {{ t('admin.accounts.cprOutboundHint', { endpoint: cprOutboundProxy }) }}
         </p>
-        <ProxyFailoverChainSelector
-          v-if="!isSIWC && account?.platform === 'openai' && form.proxy_id !== null"
-          v-model="openAIProxyFailoverChain"
-          :proxies="proxies"
-          :primary-proxy-id="form.proxy_id"
-        />
       </div>
 
       <UpstreamRequestIdHeaderField
@@ -3703,7 +3704,7 @@ import {
 import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
-import ProxyFailoverChainSelector from '@/components/account/ProxyFailoverChainSelector.vue'
+import OpenAIProxyPoolSelector from '@/components/account/OpenAIProxyPoolSelector.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'

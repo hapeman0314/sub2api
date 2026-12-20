@@ -37,7 +37,16 @@ export default {
       maxResultsTooltipExample: '例如填写 100，表示最多保存最近 100 次测试结果；第 101 次结果写入后，最早的一条会被清理。',
       maxResultsTooltipRange: '推荐填写范围：一般可填 20 到 200。只关注近期可用性时可填 20-50；需要回看较长时间的波动趋势时可填 100-200。',
       autoRecover: '自动恢复',
-      autoRecoverHelp: '测试成功后自动恢复异常状态的账号'
+      autoRecoverHelp: '测试成功后自动恢复异常状态的账号',
+      testMode: '巡检模式',
+      testModeDefault: '连通性测试',
+      testModeDegradationCandy: '降智巡检（糖果题）',
+      testModeDegradationRandom: '降智巡检（随机推理题）',
+      degradedThreshold: '连续降智触发阈值',
+      degradedThresholdHelp: '连续检测到指定次数降智后触发自动暂停（1–5）',
+      autoPauseOnDegraded: '降智后自动暂停调度',
+      autoPauseOnDegradedHelp: '达到连续降智阈值时自动关闭账号调度，巡检恢复正常且开启自动恢复时自动解封',
+      autoPauseBadge: '连降 {count} 次暂停'
     },
 
     // Proxies Management

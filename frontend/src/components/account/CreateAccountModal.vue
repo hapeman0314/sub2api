@@ -3467,13 +3467,13 @@
           <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
           <ProxyAdBanner />
         </div>
-        <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
-        <ProxyFailoverChainSelector
-          v-if="!isSIWC && form.platform === 'openai' && form.proxy_id !== null"
-          v-model="openAIProxyFailoverChain"
+        <OpenAIProxyPoolSelector
+          v-if="!isSIWC && form.platform === 'openai'"
+          v-model:primary-proxy-id="form.proxy_id"
+          v-model:backup-proxy-ids="openAIProxyFailoverChain"
           :proxies="proxies"
-          :primary-proxy-id="form.proxy_id"
         />
+        <ProxySelector v-else v-model="form.proxy_id" :proxies="proxies" />
       </div>
 
       <UpstreamRequestIdHeaderField
@@ -4547,7 +4547,7 @@ import {
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
-import ProxyFailoverChainSelector from '@/components/account/ProxyFailoverChainSelector.vue'
+import OpenAIProxyPoolSelector from '@/components/account/OpenAIProxyPoolSelector.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'

@@ -155,6 +155,50 @@
         ></div>
       </div>
     </div>
+
+    <!-- Lightweight Degradation Check Indicator -->
+    <div v-if="degradationStatus" class="group relative">
+      <span
+        v-if="degradationStatus.verdict === 'degraded'"
+        class="inline-flex items-center gap-1 rounded bg-rose-100 px-1.5 py-0.5 text-xs font-medium text-rose-700 dark:bg-rose-900/30 dark:text-rose-400"
+      >
+        <Icon name="exclamationTriangle" size="xs" :stroke-width="2" />
+        {{ t('admin.accounts.status.degraded') }}
+        <span v-if="(degradationStatus.consecutive_degraded ?? 0) > 1" class="text-[10px] opacity-80">
+          ×{{ degradationStatus.consecutive_degraded }}
+        </span>
+      </span>
+      <span
+        v-else-if="degradationStatus.verdict === 'normal'"
+        class="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400"
+      >
+        {{ t('admin.accounts.status.degradationNormal') }}
+      </span>
+      <!-- Tooltip -->
+      <div
+        class="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-64 -translate-x-1/2 whitespace-normal rounded bg-gray-900 px-3 py-2 text-left text-xs leading-relaxed text-white opacity-0 transition-opacity group-hover:opacity-100 dark:bg-gray-700"
+      >
+        <div class="font-medium">
+          {{
+            degradationStatus.verdict === 'degraded'
+              ? t('admin.accounts.status.degradedTooltipTitle')
+              : t('admin.accounts.status.degradationNormalTooltipTitle')
+          }}
+        </div>
+        <div v-if="degradationModelSummary" class="mt-0.5 text-gray-300">
+          {{ degradationModelSummary }}
+        </div>
+        <div v-if="degradationStatus.reason && degradationStatus.verdict === 'degraded'" class="mt-0.5 text-rose-300">
+          {{ degradationReasonText }}
+        </div>
+        <div v-if="degradationStatus.checked_at" class="mt-0.5 text-[11px] text-gray-400">
+          {{ formatDateTime(degradationStatus.checked_at) }}
+        </div>
+        <div
+          class="absolute left-1/2 top-full -translate-x-1/2 border-4 border-transparent border-t-gray-900 dark:border-t-gray-700"
+        ></div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -362,4 +406,47 @@ const handleTempUnschedClick = () => {
   if (!isTempUnschedulable.value) return
   emit('show-temp-unsched', props.account)
 }
+
+interface DegradationSnapshot {
+  verdict?: string
+  reason?: string
+  mode?: string
+  requested_model?: string
+  observed_model?: string
+  consecutive_degraded?: number
+  checked_at?: string
+  auto_paused?: boolean
+}
+
+const degradationStatus = computed<DegradationSnapshot | null>(() => {
+  const raw = props.account.extra?.degradation_status
+  if (!raw || typeof raw !== 'object') return null
+  const snap = raw as DegradationSnapshot
+  if (snap.verdict !== 'degraded' && snap.verdict !== 'normal') return null
+  return snap
+})
+
+const degradationModelSummary = computed(() => {
+  const snap = degradationStatus.value
+  if (!snap) return ''
+  if (snap.observed_model && snap.requested_model && snap.observed_model !== snap.requested_model) {
+    return `${snap.requested_model} → ${snap.observed_model}`
+  }
+  return snap.observed_model || snap.requested_model || ''
+})
+
+const degradationReasonText = computed(() => {
+  const reason = degradationStatus.value?.reason
+  if (!reason) return ''
+  switch (reason) {
+    case 'model_downgrade':
+      return t('admin.accounts.status.degradedReasonModelDowngrade')
+    case 'answer_mismatch':
+      return t('admin.accounts.status.degradedReasonAnswerMismatch')
+    case 'model_downgrade_and_answer_mismatch':
+      return t('admin.accounts.status.degradedReasonModelAndAnswer')
+    default:
+      return reason
+  }
+})
 </script>
