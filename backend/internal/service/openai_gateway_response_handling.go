@@ -1398,6 +1398,12 @@ func mergeOpenAIUsageNonZero(dst *OpenAIUsage, src OpenAIUsage) {
 	if src.CacheReadInputTokens > 0 {
 		dst.CacheReadInputTokens = src.CacheReadInputTokens
 	}
+	if src.CacheReadKnown {
+		dst.CacheReadKnown = true
+	}
+	if src.cacheReadMediaObserved {
+		dst.cacheReadMediaObserved = true
+	}
 	if src.ImageOutputTokens > 0 {
 		dst.ImageOutputTokens = src.ImageOutputTokens
 	}
@@ -1767,7 +1773,7 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
 		)
 	}
-	cacheReadTokens := openAICacheReadTokensFromUsage(value)
+	cacheReadTokens, cacheReadKnown := openAICacheReadTokensWithPresence(value)
 	cacheCreationTokens := openAICacheCreationTokensFromUsage(value)
 	cache30m, cache12h := openAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)
 	imageOutputTokens := value.Get("output_tokens_details.image_tokens").Int()
@@ -1781,6 +1787,14 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		value.Get("input_tokens_details.image_tokens"),
 		value.Get("prompt_tokens_details.image_tokens"),
 	)
+	audioInputTokens := firstPositiveGJSONInt(
+		value.Get("input_tokens_details.audio_tokens"),
+		value.Get("prompt_tokens_details.audio_tokens"),
+	)
+	audioOutputTokens := firstPositiveGJSONInt(
+		value.Get("output_tokens_details.audio_tokens"),
+		value.Get("completion_tokens_details.audio_tokens"),
+	)
 	return OpenAIUsage{
 		InputTokens:                 int(inputTokens),
 		ImageInputTokens:            imageInputTokens,
@@ -1790,25 +1804,37 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		CacheCreation12hInputTokens: cache12h,
 		CacheReadInputTokens:        cacheReadTokens,
 		ImageOutputTokens:           int(imageOutputTokens),
+		CacheReadKnown:              cacheReadKnown,
+		cacheReadMediaObserved:      imageInputTokens > 0 || imageOutputTokens > 0 || audioInputTokens > 0 || audioOutputTokens > 0,
 	}, true
 }
 
 func openAICacheReadTokensFromUsage(value gjson.Result) int {
+	tokens, _ := openAICacheReadTokensWithPresence(value)
+	return tokens
+}
+
+func openAICacheReadTokensWithPresence(value gjson.Result) (int, bool) {
 	for _, nested := range []gjson.Result{
 		value.Get("input_tokens_details.cached_tokens"),
 		value.Get("prompt_tokens_details.cached_tokens"),
 	} {
-		if nested.Exists() {
-			return max(int(nested.Int()), 0)
+		if nested.Exists() && nested.Type == gjson.Number {
+			return max(int(nested.Int()), 0), true
 		}
 	}
 
-	return firstPositiveGJSONInt(
+	for _, candidate := range []gjson.Result{
 		value.Get("cache_read_input_tokens"),
 		value.Get("cache_read_tokens"),
 		value.Get("cached_tokens"),
 		value.Get("prompt_cache_hit_tokens"), // DeepSeek：prompt_tokens = hit + miss
-	)
+	} {
+		if candidate.Exists() && candidate.Type == gjson.Number {
+			return max(int(candidate.Int()), 0), true
+		}
+	}
+	return 0, false
 }
 
 func openAICacheCreationTokensFromUsage(value gjson.Result) int {

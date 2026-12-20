@@ -756,6 +756,12 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 
 	usage.InputTokens = int(usageNode.Get("input_tokens").Int())
 	usage.OutputTokens = int(usageNode.Get("output_tokens").Int())
+	if usageNode.Get("cache_read_input_tokens").Type == gjson.Number ||
+		usageNode.Get("cached_tokens").Type == gjson.Number ||
+		usageNode.Get("prompt_tokens_details.cached_tokens").Type == gjson.Number ||
+		usageNode.Get("prompt_cache_hit_tokens").Type == gjson.Number {
+		usage.antiDistillationCacheKnown = true
+	}
 	usage.CacheReadInputTokens = int(usageNode.Get("cache_read_input_tokens").Int())
 
 	mergeRawAnthropicCacheCreationUsage(usageNode, usage)

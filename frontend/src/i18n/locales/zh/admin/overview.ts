@@ -1195,6 +1195,22 @@ export default {
         selectAtLeastOne: '开启跟随官方重置后至少选择一个用量窗口',
         lastSynced: '最近同步：{time}（已重置 {count} 个订阅）'
       },
+      antiDistillation: {
+        title: '防蒸馏保护（非流式零缓存规则）',
+        rule: '同一用户在当前分组和同一模型下，最近 20 条明确报告缓存读取的非流式文本请求中至少 18 条为 0 时暂停新非流式请求；流式与 WebSocket 请求始终豁免。',
+        signalHint: '提示：零缓存只是启发式保护信号，不代表已认定蒸馏；正常新会话也可能触发。',
+        enable: '启用分组零缓存保护',
+        pauseMinutes: '暂停时长（分钟）',
+        minutesHint: '输入 1–1440 之间的整数，默认 5 分钟；到期自动恢复并重新采样。',
+        invalidMinutes: '请输入 1–1440 之间的整数分钟数',
+        scopeHint: '仅影响当前分组及触发模型的非流式请求，不修改上游账号状态，也不切换其他分组。',
+        saveHint: '该设置独立保存，最多 10 秒内生效，无需点击下方“保存分组”。',
+        save: '保存防蒸馏保护',
+        saved: '防蒸馏保护设置已保存',
+        loadFailed: '加载防蒸馏保护设置失败',
+        saveFailed: '保存防蒸馏保护设置失败',
+        retry: '重试'
+      },
       compositeRoutes: {
         action: '路由',
         title: 'Composite 路由',

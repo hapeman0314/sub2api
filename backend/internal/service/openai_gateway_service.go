@@ -234,6 +234,7 @@ type OpenAIUsage struct {
 	CacheCreation12hInputTokens int `json:"cache_creation_12h_input_tokens,omitempty"`
 	CacheReadInputTokens        int `json:"cache_read_input_tokens,omitempty"`
 	ImageOutputTokens           int `json:"image_output_tokens,omitempty"`
+	CacheReadKnown              bool `json:"-"`
 
 	// Per-turn service-tier metadata for multi-turn loops (e.g. server-side video_read)
 	// so each turn is priced using its own credential-resolved tier.
@@ -244,6 +245,7 @@ type OpenAIUsage struct {
 	HasBillingServiceTier bool   `json:"-"`
 
 	cacheCreationInputTokensPresent bool
+	cacheReadMediaObserved          bool
 }
 
 // OpenAIForwardResult represents the result of forwarding
@@ -323,6 +325,7 @@ type OpenAIForwardResult struct {
 	wsReplayInputExists          bool
 	wsReplayOutputsComplete      bool
 	wsAccountFailoverReplayInput []json.RawMessage
+	antiDistillationRequestID    string
 }
 
 // SucceededForScheduling reports whether this result is an upstream success
@@ -494,6 +497,7 @@ type OpenAIGatewayService struct {
 	settingService        *SettingService
 	proxyRepo             ProxyRepository
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	groupAntiDistillation *GroupAntiDistillationService
 	liveAttestation       liveattestation.Provider
 	liveAttestationCipher SecretEncryptor
 

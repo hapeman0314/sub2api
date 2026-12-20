@@ -3038,6 +3038,13 @@
           </div>
         </div>
 
+        <!-- 分组防蒸馏保护（非流式零缓存熔断，仅 openai / anthropic 平台，仅编辑对话框） -->
+        <GroupAntiDistillationSettings
+          v-if="(editForm.platform === 'openai' || editForm.platform === 'anthropic') && editingGroup"
+          :group-id="editingGroup.id"
+          :active="showEditModal"
+        />
+
         <!-- 固定账号获取 Codex Model Manifest（仅 openai 平台，仅编辑对话框） -->
         <CodexManifestAccountsField
           v-if="editForm.platform === 'openai' && editingGroup"
@@ -4246,6 +4253,7 @@ import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
 import OfficialResetSyncFields from "@/components/admin/group/OfficialResetSyncFields.vue";
+import GroupAntiDistillationSettings from "@/components/admin/group/GroupAntiDistillationSettings.vue";
 import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
 import type { PricingFormEntry } from "@/components/admin/channel/types";
 import {
