@@ -15,11 +15,11 @@ import (
 // and answer control pings. Large requests and small control frames have
 // separate budgets so an interrupt never needs another full-sized buffer.
 const (
-	wsControlFrameLimit  = 4096
-	wsControlQueueSize   = 4
-	wsMaxMissedPongs     = 3
-	wsPongTimeout        = 5 * time.Second
-	wsPingInterval       = 10 * time.Second
+	wsControlFrameLimit = 4096
+	wsControlQueueSize  = 4
+	wsMaxMissedPongs    = 3
+	wsPongTimeout       = 5 * time.Second
+	wsPingInterval      = 10 * time.Second
 )
 
 type OpenAIWSClientReader struct {

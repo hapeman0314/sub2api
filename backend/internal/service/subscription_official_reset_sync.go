@@ -629,8 +629,8 @@ type SubscriptionOfficialResetSyncer struct {
 	quotaProber    subscriptionOfficialResetQuotaProber
 	cprQuotaProber subscriptionOfficialResetCPRProber
 	resetter       subscriptionGroupQuotaResetter // optional override for tests; falls back to global registry
-	audit       *AuditLogService
-	leaderLock  LeaderLockCache
+	audit          *AuditLogService
+	leaderLock     LeaderLockCache
 
 	now           func() time.Time
 	tickInterval  time.Duration
