@@ -157,7 +157,7 @@ func TestSIWCHTTPWebSocketLoopback(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.CloseNow()
+		defer func() { _ = conn.CloseNow() }()
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
 		kind, frame, err := conn.Read(ctx)

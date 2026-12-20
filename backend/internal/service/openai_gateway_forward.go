@@ -28,7 +28,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, errSIWCResponsesOnly
 		}
 		if openAIResponsesRequestPathSuffix(c) != "" {
-			err := errors.New("This request requires POST /v1/responses")
+			err := errors.New("This request requires POST /v1/responses") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 			writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return nil, err
 		}
@@ -1273,7 +1273,7 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 		})
 		resp, err := s.doOpenAIUpstreamOnRoute(ctx, upstreamReq, route, account)
 		if siwcClient != nil && siwcClient.lease != nil {
-			defer siwcClient.lease.Close()
+			defer func() { _ = siwcClient.lease.Close() }()
 		}
 		if account.IsOpenAISIWC() && groupSmartWSDispatched(ctx) {
 			// The upstream may already be generating. Never replay over SSE.

@@ -105,7 +105,7 @@ func TestSIWCSessionSwitchDownstream(t *testing.T) {
 	require.NoError(t, err, rec.Body.String())
 	requirePassthroughUpstreamWrite(t, conn, time.Second)
 	ws := dialPassthroughLifecycleClientWithPayload(t, server, `{"type":"response.create","model":"gpt-5.1","input":[],"generate":false,"previous_response_id":"resp_warm"}`)
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	turn := func(client *coderws.Conn, previous, next string, warm bool) {
 		t.Helper()
 		upstream := requirePassthroughUpstreamWrite(t, conn, 2*time.Second)
@@ -141,7 +141,7 @@ func TestSIWCSessionSwitchDownstream(t *testing.T) {
 		t.Fatal("previous relay did not detach")
 	}
 	ws2 := dialPassthroughLifecycleClientWithPayload(t, server, `{"type":"response.create","model":"gpt-5.1","input":"next","previous_response_id":"resp_third"}`)
-	defer ws2.CloseNow()
+	defer func() { _ = ws2.CloseNow() }()
 	turn(ws2, "resp_third", "resp_fourth", false)
 	_ = ws2.CloseNow()
 	select {
@@ -193,7 +193,7 @@ func TestSIWCSessionExclusiveCheckout(t *testing.T) {
 	defer s.CloseOpenAIWSPool()
 	scope := siwcSocketScope{account: 431, group: 19, user: 42, key: 12}
 	first := s.newSIWCLease(conn, nil, scope, "session-one")
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 	s.parkSIWC(first, "resp_current")
 
 	for _, other := range []siwcSocketScope{
@@ -226,7 +226,7 @@ func TestSIWCSessionExclusiveCheckout(t *testing.T) {
 		}
 	}
 	require.NotNil(t, winner)
-	defer winner.Close()
+	defer func() { _ = winner.Close() }()
 	require.NoError(t, first.Close())
 	require.NoError(t, winner.WriteFrame(context.Background(), coderws.MessageText, []byte("{}")))
 	require.Equal(t, "{}", string(requirePassthroughUpstreamWrite(t, conn, time.Second)))
@@ -307,7 +307,7 @@ func TestSIWCSessionLoopback(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.CloseNow()
+		defer func() { _ = conn.CloseNow() }()
 		dials.Add(1)
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
@@ -362,7 +362,7 @@ func TestSIWCPublicIDFollowsOriginalSocket(t *testing.T) {
 	require.Equal(t, a.ID, s.SIWCResponseAccount(ctx, 19, alias))
 	const follow = `{"type":"response.create","model":"gpt-5.1","input":"next","previous_response_id":"`
 	ws := dialPassthroughLifecycleClientWithPayload(t, server, follow+alias+`"}`)
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	for i, original := range []string{first, "resp_siwc_second"} {
 		require.Equal(t, original, siwcPreviousID(requirePassthroughUpstreamWrite(t, conn, 2*time.Second)))
 		next := []string{"resp_siwc_second", "resp_SIWC_third"}[i]

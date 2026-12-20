@@ -100,7 +100,7 @@ func TestSIWCRoutingWebSocket(t *testing.T) {
 				if err != nil {
 					return
 				}
-				defer conn.CloseNow()
+				defer func() { _ = conn.CloseNow() }()
 				_, raw, err := conn.Read(r.Context())
 				if err != nil {
 					return
@@ -113,7 +113,7 @@ func TestSIWCRoutingWebSocket(t *testing.T) {
 			accounts := siwcRoutingAccounts(available)
 			for i := range accounts {
 				accounts[i].Concurrency = 1
-				mapping := accounts[i].Credentials["model_mapping"].(map[string]any)
+				mapping, _ := accounts[i].Credentials["model_mapping"].(map[string]any)
 				mapping["gpt-6.1-sol"] = mapping["public-alias"]
 				accounts[i].Credentials["base_url"] = upstream.URL
 				accounts[i].Extra["openai_oauth_responses_websockets_v2_mode"] = service.OpenAIWSIngressModePassthrough
@@ -152,7 +152,7 @@ func TestSIWCRoutingWebSocket(t *testing.T) {
 			defer cancel()
 			client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/openai/v1/responses", nil)
 			require.NoError(t, err)
-			defer client.CloseNow()
+			defer func() { _ = client.CloseNow() }()
 			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create",`+strings.Replace(siwcRoutingFields, "public-alias", "gpt-6.1-sol", 1)+`}`)))
 			_, reply, err := client.Read(ctx)
 			if available {

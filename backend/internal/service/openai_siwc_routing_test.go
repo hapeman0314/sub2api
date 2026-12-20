@@ -121,6 +121,7 @@ func TestSIWCCompatibilitySelection(t *testing.T) {
 			owner.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModePassthrough
 			cfg := passthroughLifecycleConfig()
 			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.LBTopK = 1
 			svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, cache: &schedulerTestGatewayCache{}, concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}), rateLimitService: newOpenAIAdvancedSchedulerRateLimitService(strconv.FormatBool(advanced), "true")}
 			require.Equal(t, advanced, svc.isOpenAIAdvancedSchedulerEnabled(ctx))
 			route := SIWCInitialRoute(ctx, owner, "gpt-5.1", []byte(`{"input":"hello",`+siwcRouteServer+`}`), false)

@@ -177,9 +177,9 @@ func siwcPublicSSEBody(body []byte) []byte {
 	}
 	var out bytes.Buffer
 	for line := range strings.SplitAfterSeq(string(body), "\n") {
-		out.WriteString(siwcPublicSSELine(strings.TrimSuffix(line, "\n")))
+		_, _ = out.WriteString(siwcPublicSSELine(strings.TrimSuffix(line, "\n")))
 		if strings.HasSuffix(line, "\n") {
-			out.WriteByte('\n')
+			_ = out.WriteByte('\n')
 		}
 	}
 	return out.Bytes()

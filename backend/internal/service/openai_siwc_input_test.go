@@ -145,7 +145,7 @@ func TestSIWCWebSocketFirstFrameRejection(t *testing.T) {
 		strings.Repeat(`{"role":"user","content":"hello"},`, 26) +
 		`{"type":"agent_message","encrypted_content":"secret"}]}`
 	client := dialPassthroughLifecycleClientWithPayload(t, server, payload)
-	defer client.CloseNow()
+	defer func() { _ = client.CloseNow() }()
 
 	// On the first frame the handler sends the close reason returned by the proxy.
 	select {
@@ -179,7 +179,7 @@ func TestSIWCTransportTextContinuation(t *testing.T) {
 	const prefix = `{"type":"response.create","model":"gpt-5.1","input":[`
 	first := `{"role":"user","content":"` + strings.Repeat("x", 4096) + `"}`
 	client := dialPassthroughLifecycleClientWithPayload(t, server, prefix+first+"]}")
-	defer client.CloseNow()
+	defer func() { _ = client.CloseNow() }()
 	wire := requirePassthroughUpstreamWrite(t, upstream, time.Second)
 	require.JSONEq(t, first, gjson.GetBytes(wire, "input.0").Raw)
 	upstream.Send(siwcTestCompleted)

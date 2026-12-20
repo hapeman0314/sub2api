@@ -38,18 +38,18 @@ const (
 	openAIProxyFailoverLookupTimeout             = 3 * time.Second
 	maxOpenAIProxyFailoverHops                   = 4
 
-	defaultOpenAIProxyAdaptiveSwitchMargin       = 10.0
-	defaultOpenAIProxyAdaptivePrimaryBonus       = 5.0
-	defaultOpenAIProxyAdaptiveRecoveryHalfLife   = 15 * time.Minute
-	openAIProxyAdaptiveBaseScore                 = 100.0
-	openAIProxyAdaptivePassiveRecoveryCap        = 95.0
-	openAIProxyAdaptiveTransportPenalty          = 45.0
-	openAIProxyAdaptiveStreamPenalty             = 35.0
-	openAIProxyAdaptiveSuccessGain               = 15.0
-	openAIProxyAdaptiveLatencyFreeMs             = 800.0
-	openAIProxyAdaptiveLatencyPenaltyMsPerPoint  = 200.0
-	openAIProxyAdaptiveLatencyMaxPenalty         = 20.0
-	openAIProxyAdaptiveLatencyEWMAAlpha          = 0.25
+	defaultOpenAIProxyAdaptiveSwitchMargin      = 10.0
+	defaultOpenAIProxyAdaptivePrimaryBonus      = 5.0
+	defaultOpenAIProxyAdaptiveRecoveryHalfLife  = 15 * time.Minute
+	openAIProxyAdaptiveBaseScore                = 100.0
+	openAIProxyAdaptivePassiveRecoveryCap       = 95.0
+	openAIProxyAdaptiveTransportPenalty         = 45.0
+	openAIProxyAdaptiveStreamPenalty            = 35.0
+	openAIProxyAdaptiveSuccessGain              = 15.0
+	openAIProxyAdaptiveLatencyFreeMs            = 800.0
+	openAIProxyAdaptiveLatencyPenaltyMsPerPoint = 200.0
+	openAIProxyAdaptiveLatencyMaxPenalty        = 20.0
+	openAIProxyAdaptiveLatencyEWMAAlpha         = 0.25
 
 	openAIProxyRouteContextKey           = "openai_proxy_route"
 	openAIProxyFailoverAttemptContextKey = "openai_proxy_failover_attempt"

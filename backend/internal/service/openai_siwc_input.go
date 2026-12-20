@@ -154,7 +154,7 @@ func normalizeSIWCInput(request map[string]any, continuation bool) error {
 	// because a continuation can also contain an earlier remote reference.
 	if len(agentIDs) != 0 {
 		for i, raw := range input {
-			item := raw.(map[string]any)
+			item, _ := raw.(map[string]any)
 			if item["type"] == "item_reference" {
 				if id, _ := item["id"].(string); agentIDs[id] {
 					return siwcInputProblem(i, "unresolved_reference", "cannot resolve item_reference. Resend the original item")

@@ -48,7 +48,7 @@ func lowerSIWCClientSearch(request map[string]any, prior siwcSearchCalls) (bool,
 			tool, _ := raw.(map[string]any)
 			if tool["type"] == "tool_search" && tool["execution"] == "client" {
 				if declaration != nil {
-					return false, &siwcToolsError{errors.New("Declare client tool_search only once")}
+					return false, &siwcToolsError{errors.New("Declare client tool_search only once")} //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 				}
 				declaration = tool
 			} else if tool["type"] == "tool_search" {
@@ -62,7 +62,7 @@ func lowerSIWCClientSearch(request map[string]any, prior siwcSearchCalls) (bool,
 		return false, nil
 	}
 	if conflict || otherSearch {
-		return false, &siwcToolsError{errors.New("Conflicting tool_search declarations")}
+		return false, &siwcToolsError{errors.New("Conflicting tool_search declarations")} //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	for key, field := range declaration {
 		valid := false
@@ -76,7 +76,7 @@ func lowerSIWCClientSearch(request map[string]any, prior siwcSearchCalls) (bool,
 			valid = schema["type"] == "object"
 		}
 		if !valid {
-			return false, &siwcToolsError{errors.New("Invalid client tool_search declaration")}
+			return false, &siwcToolsError{errors.New("Invalid client tool_search declaration")} //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 		}
 	}
 	history, discoveries, err := siwcClientSearchHistory(input, lastUser, prior)
@@ -85,10 +85,10 @@ func lowerSIWCClientSearch(request map[string]any, prior siwcSearchCalls) (bool,
 	}
 	added, err := siwcMergeSearchTools(lists, discoveries)
 	if err != nil {
-		return false, &siwcToolsError{errors.New("Conflicting client tool_search results or declarations")}
+		return false, &siwcToolsError{errors.New("Conflicting client tool_search results or declarations")} //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	if err := apicompat.LowerClientToolSearch(declaration, history); err != nil {
-		return false, &siwcToolsError{errors.New("Cannot encode tool_search history")}
+		return false, &siwcToolsError{errors.New("Cannot encode tool_search history")} //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	if len(added) > 0 {
 		request["tools"] = append(tools, added...)
@@ -252,8 +252,10 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 				if target["description"] != normalized["description"] {
 					return errors.New("conflicting namespace")
 				}
-				for _, raw := range normalized["tools"].([]any) {
-					key := raw.(map[string]any)["name"].(string)
+				normTools, _ := normalized["tools"].([]any)
+				for _, raw := range normTools {
+					rawMap, _ := raw.(map[string]any)
+					key, _ := rawMap["name"].(string)
 					if existing, ok := members[key]; ok {
 						if !reflect.DeepEqual(existing, raw) {
 							return errors.New("conflicting namespace member")
@@ -261,7 +263,8 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 						continue
 					}
 					members[key] = raw
-					target["tools"] = append(target["tools"].([]any), raw)
+					targetTools, _ := target["tools"].([]any)
+					target["tools"] = append(targetTools, raw)
 				}
 				return nil
 			}
@@ -276,8 +279,11 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 		if discovered {
 			if normalized["type"] == "namespace" {
 				members := make(map[string]any)
-				for _, raw := range normalized["tools"].([]any) {
-					members[raw.(map[string]any)["name"].(string)] = raw
+				normTools, _ := normalized["tools"].([]any)
+				for _, raw := range normTools {
+					rawMap, _ := raw.(map[string]any)
+					memberName, _ := rawMap["name"].(string)
+					members[memberName] = raw
 				}
 				namespaces[name] = members
 			}

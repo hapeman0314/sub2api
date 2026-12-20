@@ -176,7 +176,7 @@ func TestSIWCTransportWebSocket(t *testing.T) {
 	server, _ := startPassthroughLifecycleServer(t, ctx, svc, account)
 	defer server.Close()
 	client := dialPassthroughLifecycleClientWithPayload(t, server, `{"type":"response.create","model":"gpt-5.1","input":"test","stream":true,"store":true,"metadata":{},"client_metadata":{},"max_output_tokens":16}`)
-	defer client.CloseNow()
+	defer func() { _ = client.CloseNow() }()
 	first := gjson.ParseBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second))
 	require.Equal(t, gjson.False, first.Get("store").Type)
 	require.Equal(t, "16", first.Get("max_output_tokens").Raw)

@@ -51,8 +51,8 @@ func reduceSIWCHistory(request map[string]any, bodyBytes int, allowExcerpts bool
 	retained := make(map[int]bool)
 	excerptableBytes := 0
 	for _, i := range outputs {
-		item := input[i].(map[string]any)
-		text := item["output"].(string)
+		item, _ := input[i].(map[string]any)
+		text, _ := item["output"].(string)
 		if source, ok := first[text]; ok {
 			marker := fmt.Sprintf("%s, identical to input[%d].output (%d UTF-8 bytes)]", siwcDuplicatePrefix, source, len(text))
 			item["output"] = marker
@@ -77,8 +77,8 @@ func reduceSIWCHistory(request map[string]any, bodyBytes int, allowExcerpts bool
 		if excerptableBytes < siwcHistoryThreshold {
 			break
 		}
-		item := input[i].(map[string]any)
-		text := item["output"].(string)
+		item, _ := input[i].(map[string]any)
+		text, _ := item["output"].(string)
 		if retained[i] || len(text) < siwcHistoryOutputLimit {
 			continue
 		}

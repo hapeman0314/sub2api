@@ -107,7 +107,7 @@ func TestSIWCSearchContinuationSwitchDownstream(t *testing.T) {
 		return `{"type":"response.create",` + siwcSearchTestFollow(previous, call)[1:]
 	}
 	ws := dialPassthroughLifecycleClientWithPayload(t, server, wsFollow("resp_siwc_first", "call_a"))
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	for _, turn := range []struct{ previous, call, next, nextCall string }{
 		{"resp_siwc_first", "call_a", "resp_second", "call_b"},
 		{"resp_second", "call_b", "resp_third", "call_c"},
@@ -158,7 +158,7 @@ func TestSIWCSearchContinuationSourceCheck(t *testing.T) {
 	scope := siwcSocketScope{account: 431, user: 42, key: 12, group: 19}
 	const id = "resp_original"
 	lease := s.newSIWCLease(conn, nil, scope, "")
-	defer lease.Close()
+	defer func() { _ = lease.Close() }()
 	require.NoError(t, lease.WriteFrame(context.Background(), coderws.MessageText, []byte("{}")))
 	lease.stageSearchCalls(siwcSearchCalls{"call_a": true})
 	r := &s.siwcSockets
@@ -182,7 +182,7 @@ func TestSIWCSearchContinuationSourceCheck(t *testing.T) {
 	// request must not be able to claim this new turn.
 	winner, err := r.take(scope, "", id, 20, source)
 	require.NoError(t, err)
-	defer winner.Close()
+	defer func() { _ = winner.Close() }()
 	require.NoError(t, winner.WriteFrame(context.Background(), coderws.MessageText, []byte("{}")))
 	winner.stageSearchCalls(siwcSearchCalls{"call_b": true})
 	s.parkSIWC(winner, id)

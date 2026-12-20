@@ -278,14 +278,14 @@ func (b *siwcHTTPEventBody) Read(dst []byte) (int, error) {
 		return 0, errors.New("invalid upstream event type")
 	}
 	b.event.Reset()
-	b.event.WriteString("event: ")
-	b.event.WriteString(kind)
-	b.event.WriteString("\ndata: ")
+	_, _ = b.event.WriteString("event: ")
+	_, _ = b.event.WriteString(kind)
+	_, _ = b.event.WriteString("\ndata: ")
 	if err := json.Compact(&b.event, frame); err != nil {
 		b.event.Reset()
 		return 0, errors.New("invalid upstream event")
 	}
-	b.event.WriteString("\n\n")
+	_, _ = b.event.WriteString("\n\n")
 	b.done = openAIStreamEventTypeIsTerminal(kind)
 	if b.done && b.client != nil && b.client.lease != nil {
 		if id := siwcContinuationResponseID(frame); id != "" {

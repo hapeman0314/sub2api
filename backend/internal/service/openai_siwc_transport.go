@@ -23,7 +23,7 @@ func buildSIWCRequest(ctx context.Context, c *gin.Context, account *Account, bod
 		return nil, errSIWCResponsesOnly
 	}
 	if openAIResponsesRequestPathSuffix(c) != "" {
-		return nil, errors.New("This request requires POST /v1/responses")
+		return nil, errors.New("This request requires POST /v1/responses") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	body, err := prepareSIWCRequest(ctx, c, body, nil)
 	if err != nil {
@@ -53,7 +53,7 @@ func buildSIWCRequest(ctx context.Context, c *gin.Context, account *Account, bod
 func prepareSIWCRequest(ctx context.Context, c *gin.Context, body []byte, history *siwcWSHistory) ([]byte, error) {
 	var request map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &request); err != nil || request == nil {
-		return nil, errors.New("Invalid Responses request")
+		return nil, errors.New("Invalid Responses request") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	ws := history != nil
 	stats := inspectSIWCRequest(body, request)
@@ -103,7 +103,7 @@ func prepareSIWCRequest(ctx context.Context, c *gin.Context, body []byte, histor
 			}
 		}
 	} else if !ws && prewarm {
-		return nil, errors.New("Prewarming requires WebSocket V2")
+		return nil, errors.New("Prewarming requires WebSocket V2") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	clientSearch, err := lowerSIWCClientSearch(request, prior)
 	if err == nil {
@@ -131,7 +131,7 @@ func prepareSIWCRequest(ctx context.Context, c *gin.Context, body []byte, histor
 	}
 	out, err := marshalOpenAIUpstreamJSON(request)
 	if err != nil {
-		return nil, errors.New("Invalid Responses payload")
+		return nil, errors.New("Invalid Responses payload") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	mapping := apicompat.ResponsesClientToolMapping{ToolSearch: clientSearch}
 	if ws {
@@ -162,11 +162,11 @@ func prepareSIWCRequest(ctx context.Context, c *gin.Context, body []byte, histor
 
 func normalizeSIWCFields(request map[string]any, ws bool, lastID string) error {
 	if request["conversation"] != nil || request["prompt"] != nil || request["background"] == true {
-		return errors.New("Conversation, prompt references and background generation are unsupported")
+		return errors.New("Conversation, prompt references and background generation are unsupported") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	if id := request["previous_response_id"]; id != nil && id != "" {
 		if lastID == "" || id != OpenAIClientResponseID(lastID) {
-			return errors.New("Use the last response on this WebSocket or resend full input without previous_response_id")
+			return errors.New("Use the last response on this WebSocket or resend full input without previous_response_id") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 		}
 		request["previous_response_id"] = lastID
 	} else {
@@ -182,7 +182,7 @@ func normalizeSIWCFields(request map[string]any, ws bool, lastID string) error {
 	request["store"] = false
 	if ws {
 		if request["type"] != "response.create" {
-			return errors.New("Expected a response.create frame")
+			return errors.New("Expected a response.create frame") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 		}
 		delete(request, "stream")
 	} else {
@@ -353,5 +353,5 @@ func (s *OpenAIGatewayService) writeSIWCError(ctx context.Context, c *gin.Contex
 		public["param"] = param
 	}
 	c.JSON(status, gin.H{"error": public})
-	return fmt.Errorf("Responses request failed (HTTP %d)", status)
+	return fmt.Errorf("Responses request failed (HTTP %d)", status) //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 }

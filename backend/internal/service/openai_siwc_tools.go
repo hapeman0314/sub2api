@@ -13,7 +13,7 @@ const siwcSearchHint = "Use client tool_search or declare tools explicitly."
 // Materialize explicit declarations and handle legacy static search markers.
 func normalizeSIWCTools(request map[string]any) error {
 	if siwcSearchChoice(request["tool_choice"]) {
-		return errors.New("tool_choice cannot select tool_search. " + siwcSearchHint)
+		return errors.New("tool_choice cannot select tool_search. " + siwcSearchHint) //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	var state siwcToolDeclarations
 	var kept, moved []any
@@ -73,7 +73,7 @@ func normalizeSIWCTools(request map[string]any) error {
 		}
 	}
 	if state.search && !state.static {
-		return errors.New("Cannot resolve tool_search without explicit tools. " + siwcSearchHint)
+		return errors.New("Cannot resolve tool_search without explicit tools. " + siwcSearchHint) //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	if len(moved) > 0 || cloned {
 		var err error
@@ -84,19 +84,20 @@ func normalizeSIWCTools(request map[string]any) error {
 		input, err = appendOpenAIResponsesLiteAdditionalTools(source, moved)
 		if err != nil {
 			// The shared helper includes caller-provided tool names in errors.
-			return errors.New("The request has conflicting tool declarations. Supply a single definition per tool.")
+			return errors.New("The request has conflicting tool declarations. Supply a single definition per tool.") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 		}
 		// A former search-only carrier may now contain merged functions.
 		// Remove only empty groups without an ID or other metadata.
 		keptInput, start := input[:0], 0
 		for _, i := range searchOnly {
-			item := input[i].(map[string]any)
-			if len(item["tools"].([]any)) > 0 {
+			item, _ := input[i].(map[string]any)
+			itemTools, _ := item["tools"].([]any)
+			if len(itemTools) > 0 {
 				continue
 			}
 			for key := range item {
-				if key != "tools" && key != "type" && !(key == "role" && item[key] == "developer") {
-					return fmt.Errorf("input[%d] cannot remove a referenced tool_search group. Start a new session.", i)
+				if key != "tools" && key != "type" && (key != "role" || item[key] != "developer") {
+					return fmt.Errorf("input[%d] cannot remove a referenced tool_search group. Start a new session.", i) //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 				}
 			}
 			keptInput = append(keptInput, input[start:i]...)
@@ -139,8 +140,8 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	switch tool["type"] {
 	case "tool_search":
 		for key, value := range tool {
-			if key != "type" && !(key == "execution" && value == "server") {
-				return nil, errors.New("uses dynamic discovery. " + siwcSearchHint)
+			if key != "type" && (key != "execution" || value != "server") {
+				return nil, errors.New("uses dynamic discovery. " + siwcSearchHint) //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 			}
 		}
 		s.search = true
@@ -153,7 +154,7 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 			return nil, errors.New("requires a tool name")
 		}
 	default:
-		return nil, errors.New("is unsupported. Use functions, custom tools, namespaces or web search.")
+		return nil, errors.New("is unsupported. Use functions, custom tools, namespaces or web search.") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 	}
 	if flag, ok := tool["defer_loading"]; ok {
 		if _, ok := flag.(bool); !ok {
@@ -174,7 +175,7 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	for i, raw := range members {
 		member, _ := raw.(map[string]any)
 		if member["type"] != "function" && member["type"] != "custom" {
-			return nil, fmt.Errorf("namespace[%d] unsupported. Disable tool_search.", i)
+			return nil, fmt.Errorf("namespace[%d] unsupported. Disable tool_search.", i) //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 		}
 		var err error
 		explicit[i], err = s.explicit(member)

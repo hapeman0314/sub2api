@@ -112,15 +112,40 @@ func TestSIWCTextContinuation(t *testing.T) {
 		"tools":        func(m map[string]any) { m["tools"] = []any{map[string]any{"type": "web_search"}} },
 		"reasoning":    func(m map[string]any) { m["reasoning"] = map[string]any{"effort": "low"} },
 		"explicit":     func(m map[string]any) { m["previous_response_id"] = "resp_prior" },
-		"input":        func(m map[string]any) { m["input"].([]any)[0].(map[string]any)["content"] = "changed" },
-		"assistant":    func(m map[string]any) { m["input"].([]any)[1].(map[string]any)["id"] = "msg_2" },
-		"missing field": func(m map[string]any) {
-			delete(m["input"].([]any)[1].(map[string]any)["content"].([]any)[0].(map[string]any), "annotations")
+		"input": func(m map[string]any) {
+			items, _ := m["input"].([]any)
+			item, _ := items[0].(map[string]any)
+			item["content"] = "changed"
 		},
-		"ciphertext":     func(m map[string]any) { m["input"].([]any)[2].(map[string]any)["encrypted_content"] = "opaque" },
-		"remote":         func(m map[string]any) { m["input"].([]any)[2] = map[string]any{"type": "item_reference", "id": "ref"} },
-		"out of order":   func(m map[string]any) { m["input"].([]any)[2] = m["input"].([]any)[1] },
-		"missing output": func(m map[string]any) { m["input"] = []any{m["input"].([]any)[0], m["input"].([]any)[2]} },
+		"assistant": func(m map[string]any) {
+			items, _ := m["input"].([]any)
+			item, _ := items[1].(map[string]any)
+			item["id"] = "msg_2"
+		},
+		"missing field": func(m map[string]any) {
+			items, _ := m["input"].([]any)
+			item, _ := items[1].(map[string]any)
+			parts, _ := item["content"].([]any)
+			part, _ := parts[0].(map[string]any)
+			delete(part, "annotations")
+		},
+		"ciphertext": func(m map[string]any) {
+			items, _ := m["input"].([]any)
+			item, _ := items[2].(map[string]any)
+			item["encrypted_content"] = "opaque"
+		},
+		"remote": func(m map[string]any) {
+			items, _ := m["input"].([]any)
+			items[2] = map[string]any{"type": "item_reference", "id": "ref"}
+		},
+		"out of order": func(m map[string]any) {
+			items, _ := m["input"].([]any)
+			items[2] = items[1]
+		},
+		"missing output": func(m map[string]any) {
+			items, _ := m["input"].([]any)
+			m["input"] = []any{items[0], items[2]}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := req(history)

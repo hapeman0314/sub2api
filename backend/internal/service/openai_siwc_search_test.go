@@ -33,14 +33,15 @@ func TestSIWCSearchHTTPRoundTrip(t *testing.T) {
 				`{"type":"response.function_call_arguments.delta","sequence_number":2,"output_index":0,"item_id":"fc_search","delta":"{\"query\":\"git\"}"}`,
 				`{"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":` + proxy + `}`, terminal,
 			}
-			if mode == "http-ws" {
+			switch mode {
+			case "http-ws":
 				for _, f := range frames {
 					conn.Send(f)
 				}
-			} else if mode == "json" {
+			case "json":
 				fallback.resp.Header.Set("Content-Type", "application/json")
 				fallback.resp.Body = io.NopCloser(strings.NewReader(response))
-			} else {
+			default:
 				fallback.resp.Body = io.NopCloser(strings.NewReader("data: " + strings.Join(frames, "\n\ndata: ") + "\n\n"))
 			}
 			request := fmt.Sprintf(`{"model":"gpt-5.1","input":"Find issues","stream":%t,"tools":[%s],"tool_choice":{"type":"tool_search"}}`, stream, siwcProbeSearch)

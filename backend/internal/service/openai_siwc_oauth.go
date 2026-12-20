@@ -40,7 +40,7 @@ func loadSIWCHostID() (string, error) {
 		}
 	}
 	path := filepath.Join(dir, "siwc-host-id")
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // G703: fixed filename under server DATA_DIR
 	if err == nil {
 		id, parseErr := uuid.Parse(strings.TrimSpace(string(raw)))
 		if parseErr != nil || id.Version() != 4 {
@@ -51,11 +51,11 @@ func loadSIWCHostID() (string, error) {
 	if !os.IsNotExist(err) {
 		return "", err
 	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
+	if err = os.MkdirAll(dir, 0700); err != nil { //nolint:gosec // G703: server DATA_DIR from environment
 		return "", err
 	}
 	host := uuid.New().URN()
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600) //nolint:gosec // G703: fixed filename under server DATA_DIR
 	if err != nil {
 		return "", err
 	}

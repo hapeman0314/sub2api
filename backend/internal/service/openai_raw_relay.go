@@ -649,6 +649,7 @@ func (s *OpenAIGatewayService) relayOpenAIRawBody(c *gin.Context, resp *http.Res
 	}
 	if usage, ok := extractOpenAIUsageFromJSONBytes(body); ok {
 		out.usage = usage
+		markOpenAIUsageAntiDistillationMeta(body, &out.usage)
 	}
 	out.responseID = extractOpenAIResponseIDFromJSONBytes(body)
 	out.imageCount = countOpenAIResponseImageOutputsFromJSONBytes(body)

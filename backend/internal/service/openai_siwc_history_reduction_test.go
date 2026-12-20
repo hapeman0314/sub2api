@@ -26,12 +26,22 @@ func siwcReductionFixture(outputs ...any) []any {
 	)
 }
 
+func siwcMapItem(input []any, idx int) map[string]any {
+	item, _ := input[idx].(map[string]any)
+	return item
+}
+
+func siwcMapOutput(input []any, idx int) string {
+	out, _ := siwcMapItem(input, idx)["output"].(string)
+	return out
+}
+
 func TestSIWCHistoryReductionPreservesCompleteSourceAndCurrentTurn(t *testing.T) {
 	long := strings.Repeat("tool line\n", 10000)
 	different := long[:len(long)-1] + "!"
 	input := siwcReductionFixture(long, long, long, different)
 	input[3] = map[string]any{"type": "custom_tool_call", "name": "read", "input": "file", "call_id": "private_call_1"}
-	input[4].(map[string]any)["type"] = "custom_tool_call_output"
+	siwcMapItem(input, 4)["type"] = "custom_tool_call_output"
 	input = append(input,
 		map[string]any{"role": "developer", "content": long},
 		map[string]any{"type": "reasoning", "encrypted_content": long},
@@ -49,13 +59,13 @@ func TestSIWCHistoryReductionPreservesCompleteSourceAndCurrentTurn(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, len(before)-len(after), reduction.SavedBytes+2*strings.Count(long, "\n"))
 	for _, index := range []int{4, 6} {
-		output := input[index].(map[string]any)["output"].(string)
+		output := siwcMapOutput(input, index)
 		require.Contains(t, output, "identical to input[2].output")
 		require.NotContains(t, output, "private")
 	}
 	require.Zero(t, reduceSIWCHistory(req, 2*siwcHistoryThreshold, true))
 	for _, index := range []int{4, 6} {
-		input[index].(map[string]any)["output"] = long
+		siwcMapItem(input, index)["output"] = long
 	}
 	restored, err := json.Marshal(req)
 	require.NoError(t, err)
@@ -70,10 +80,10 @@ func TestSIWCHistoryReductionOptInExcerpts(t *testing.T) {
 	reduction := reduceSIWCHistory(req, 2*siwcHistoryThreshold, true)
 	require.Equal(t, 1, reduction.Deduplicated)
 	require.Equal(t, 1, reduction.Excerpted)
-	require.Equal(t, repeated, input[2].(map[string]any)["output"])
-	marker := input[4].(map[string]any)["output"].(string)
+	require.Equal(t, repeated, siwcMapItem(input, 2)["output"])
+	marker := siwcMapOutput(input, 4)
 	require.Contains(t, marker, "input[2].output")
-	excerpt := input[6].(map[string]any)["output"].(string)
+	excerpt := siwcMapOutput(input, 6)
 	require.True(t, utf8.ValidString(excerpt))
 	require.LessOrEqual(t, len(excerpt), siwcHistoryOutputLimit)
 	head, notice, ok := strings.Cut(excerpt, "\n")
@@ -84,7 +94,7 @@ func TestSIWCHistoryReductionOptInExcerpts(t *testing.T) {
 	require.Greater(t, min(len(head), len(tail)), 32000)
 	require.Contains(t, notice, fmt.Sprintf("%d of %d UTF-8 bytes omitted", len(unique)-len(head)-len(tail), len(unique)))
 	require.Equal(t, len(unique)+len(repeated)-len(excerpt)-len(marker), reduction.SavedBytes)
-	require.Equal(t, "small", input[8].(map[string]any)["output"])
+	require.Equal(t, "small", siwcMapItem(input, 8)["output"])
 }
 
 func TestSIWCHistoryReductionOnlyUniqueOldTextCountsTowardsExcerpts(t *testing.T) {
@@ -99,7 +109,7 @@ func TestSIWCHistoryReductionOnlyUniqueOldTextCountsTowardsExcerpts(t *testing.T
 	reduction := reduceSIWCHistory(req, 6*siwcHistoryThreshold, true)
 	require.Equal(t, 2, reduction.Deduplicated)
 	require.Zero(t, reduction.Excerpted)
-	require.Equal(t, almost, input[8].(map[string]any)["output"])
+	require.Equal(t, almost, siwcMapItem(input, 8)["output"])
 
 	// Exactly at the threshold, process the oldest first and stop early.
 	last := strings.Repeat("b", siwcHistoryOutputLimit*2)
@@ -109,8 +119,8 @@ func TestSIWCHistoryReductionOnlyUniqueOldTextCountsTowardsExcerpts(t *testing.T
 	require.Zero(t, reduceSIWCHistory(req, siwcHistoryThreshold, false))
 	reduction = reduceSIWCHistory(req, siwcHistoryThreshold, true)
 	require.Equal(t, 1, reduction.Excerpted)
-	require.Contains(t, input[2].(map[string]any)["output"], "UTF-8 bytes omitted")
-	require.Equal(t, last, input[4].(map[string]any)["output"])
+	require.Contains(t, siwcMapItem(input, 2)["output"], "UTF-8 bytes omitted")
+	require.Equal(t, last, siwcMapItem(input, 4)["output"])
 
 	// One byte less of eligible text, despite a large non-tool payload.
 	input = siwcReductionFixture(first[1:], last)
@@ -121,7 +131,7 @@ func TestSIWCHistoryReductionOnlyUniqueOldTextCountsTowardsExcerpts(t *testing.T
 	reduction = reduceSIWCHistory(map[string]any{"input": input}, 2*siwcHistoryThreshold, true)
 	require.Equal(t, 1, reduction.Deduplicated)
 	require.Zero(t, reduction.Excerpted)
-	require.Equal(t, large, input[2].(map[string]any)["output"])
+	require.Equal(t, large, siwcMapItem(input, 2)["output"])
 }
 
 func TestSIWCHistoryReductionSkipsProtectedHistory(t *testing.T) {
@@ -133,16 +143,16 @@ func TestSIWCHistoryReductionSkipsProtectedHistory(t *testing.T) {
 		{"no earlier user", func(in []any) []any { return in[1:] }},
 		{"no later user", func(in []any) []any { return in[:4] }},
 		{"steering", func(in []any) []any { return append(in[:3], in[4]) }},
-		{"commentary", func(in []any) []any { in[3].(map[string]any)["phase"] = "commentary"; return in }},
-		{"blank reply", func(in []any) []any { in[3].(map[string]any)["content"] = "  "; return in }},
-		{"empty parts", func(in []any) []any { in[3].(map[string]any)["content"] = []any{}; return in }},
-		{"incomplete", func(in []any) []any { in[3].(map[string]any)["status"] = "incomplete"; return in }},
-		{"unfinished call", func(in []any) []any { in[1].(map[string]any)["status"] = "in_progress"; return in }},
-		{"encrypted arguments", func(in []any) []any { in[1].(map[string]any)["encrypted_function_args"] = "opaque"; return in }},
-		{"encrypted output", func(in []any) []any { in[2].(map[string]any)["encrypted_content"] = "opaque"; return in }},
-		{"extra output metadata", func(in []any) []any { in[2].(map[string]any)["annotations"] = []any{}; return in }},
+		{"commentary", func(in []any) []any { siwcMapItem(in, 3)["phase"] = "commentary"; return in }},
+		{"blank reply", func(in []any) []any { siwcMapItem(in, 3)["content"] = "  "; return in }},
+		{"empty parts", func(in []any) []any { siwcMapItem(in, 3)["content"] = []any{}; return in }},
+		{"incomplete", func(in []any) []any { siwcMapItem(in, 3)["status"] = "incomplete"; return in }},
+		{"unfinished call", func(in []any) []any { siwcMapItem(in, 1)["status"] = "in_progress"; return in }},
+		{"encrypted arguments", func(in []any) []any { siwcMapItem(in, 1)["encrypted_function_args"] = "opaque"; return in }},
+		{"encrypted output", func(in []any) []any { siwcMapItem(in, 2)["encrypted_content"] = "opaque"; return in }},
+		{"extra output metadata", func(in []any) []any { siwcMapItem(in, 2)["annotations"] = []any{}; return in }},
 		{"referenced result", func(in []any) []any {
-			in[2].(map[string]any)["id"] = "result"
+			siwcMapItem(in, 2)["id"] = "result"
 			return append(in, map[string]any{"type": "item_reference", "id": "result"})
 		}},
 		{"compaction", func(in []any) []any {
@@ -178,9 +188,9 @@ func TestSIWCHistoryReductionDistinguishesSteeringFromTurnBoundaries(t *testing.
 	require.Empty(t, siwcHistoricalOutputs(input), "a tool step after the apparent final answer keeps the turn open")
 	reduction := reduceSIWCHistory(map[string]any{"input": input}, siwcHistoryThreshold, true)
 	require.Zero(t, reduction)
-	require.Equal(t, text, input[2].(map[string]any)["output"])
-	require.Equal(t, text, input[4].(map[string]any)["output"])
-	require.Equal(t, text, input[10].(map[string]any)["output"])
+	require.Equal(t, text, siwcMapItem(input, 2)["output"])
+	require.Equal(t, text, siwcMapItem(input, 4)["output"])
+	require.Equal(t, text, siwcMapItem(input, 10)["output"])
 }
 
 func TestSIWCHistoryReductionRequiresExplicitFinalEvidence(t *testing.T) {

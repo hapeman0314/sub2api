@@ -48,7 +48,7 @@ func siwcAgentMessageText(item map[string]any) (string, bool) {
 		}
 		switch part["type"] {
 		case "input_text", "output_text", "text":
-			text.WriteString(value)
+			_, _ = text.WriteString(value)
 		default:
 			return "", false
 		}

@@ -159,7 +159,7 @@ func siwcJSON(client *http.Client, req *http.Request, dest any) error {
 		}
 		return infraerrors.New(http.StatusBadGateway, "SIWC_UNAVAILABLE", "Could not reach ChatGPT authorization service")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return infraerrors.New(http.StatusBadGateway, "SIWC_READ_FAILED", "Could not read ChatGPT authorization response")

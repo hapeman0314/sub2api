@@ -130,8 +130,8 @@ func (t *siwcTextTurn) add(value any) bool {
 		return false
 	}
 	h := sha256.New()
-	h.Write(t.digest[:])
-	h.Write(raw)
+	_, _ = h.Write(t.digest[:])
+	_, _ = h.Write(raw)
 	h.Sum(t.digest[:0])
 	t.bytes += len(raw)
 	return true

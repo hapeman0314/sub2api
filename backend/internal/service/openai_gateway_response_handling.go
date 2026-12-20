@@ -430,6 +430,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			)
 		}
 		flushPending("Client disconnected during final flush, returning collected usage")
+		if failureDelivered && !clientDisconnected {
+			MarkResponseCommitted(c)
+		}
 		if !sawTerminalEvent {
 			if openAIStreamClientOutputStarted(c, clientOutputStarted) && !clientDisconnected {
 				s.recordOpenAIProxyStreamFailure(ctx, primaryAccount, proxyRoute, ErrOpenAIUpstreamStreamTruncated, upstreamRequestID)
@@ -1817,7 +1820,7 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
 		)
 	}
-	cacheReadTokens, cacheReadKnown := openAICacheReadTokensWithPresence(value)
+	cacheReadTokens := openAICacheReadTokensFromUsage(value)
 	cacheCreationTokens := openAICacheCreationTokensFromUsage(value)
 	cache30m, cache12h := openAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)
 	imageOutputTokens := value.Get("output_tokens_details.image_tokens").Int()
@@ -1831,14 +1834,6 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		value.Get("input_tokens_details.image_tokens"),
 		value.Get("prompt_tokens_details.image_tokens"),
 	)
-	audioInputTokens := firstPositiveGJSONInt(
-		value.Get("input_tokens_details.audio_tokens"),
-		value.Get("prompt_tokens_details.audio_tokens"),
-	)
-	audioOutputTokens := firstPositiveGJSONInt(
-		value.Get("output_tokens_details.audio_tokens"),
-		value.Get("completion_tokens_details.audio_tokens"),
-	)
 	return OpenAIUsage{
 		InputTokens:                 int(inputTokens),
 		ImageInputTokens:            imageInputTokens,
@@ -1848,9 +1843,42 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		CacheCreation12hInputTokens: cache12h,
 		CacheReadInputTokens:        cacheReadTokens,
 		ImageOutputTokens:           int(imageOutputTokens),
-		CacheReadKnown:              cacheReadKnown,
-		cacheReadMediaObserved:      imageInputTokens > 0 || imageOutputTokens > 0 || audioInputTokens > 0 || audioOutputTokens > 0,
 	}, true
+}
+
+func markOpenAIUsageAntiDistillationMeta(body []byte, usage *OpenAIUsage) {
+	if usage == nil || len(body) == 0 || !gjson.ValidBytes(body) {
+		return
+	}
+	usageNode := gjson.GetBytes(body, "usage")
+	if !usageNode.Exists() || !usageNode.IsObject() {
+		usageNode = gjson.GetBytes(body, "response.usage")
+	}
+	if !usageNode.Exists() || !usageNode.IsObject() {
+		return
+	}
+	if _, known := openAICacheReadTokensWithPresence(usageNode); known {
+		usage.CacheReadKnown = true
+	}
+	imageInputTokens := firstPositiveGJSONInt(
+		usageNode.Get("input_tokens_details.image_tokens"),
+		usageNode.Get("prompt_tokens_details.image_tokens"),
+	)
+	imageOutputTokens := firstPositiveGJSONInt(
+		usageNode.Get("output_tokens_details.image_tokens"),
+		usageNode.Get("completion_tokens_details.image_tokens"),
+	)
+	audioInputTokens := firstPositiveGJSONInt(
+		usageNode.Get("input_tokens_details.audio_tokens"),
+		usageNode.Get("prompt_tokens_details.audio_tokens"),
+	)
+	audioOutputTokens := firstPositiveGJSONInt(
+		usageNode.Get("output_tokens_details.audio_tokens"),
+		usageNode.Get("completion_tokens_details.audio_tokens"),
+	)
+	if imageInputTokens > 0 || imageOutputTokens > 0 || audioInputTokens > 0 || audioOutputTokens > 0 {
+		usage.cacheReadMediaObserved = true
+	}
 }
 
 func openAICacheReadTokensFromUsage(value gjson.Result) int {
@@ -1985,6 +2013,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		return nil, fmt.Errorf("parse response: invalid json response")
 	}
 	usage := &usageValue
+	markOpenAIUsageAntiDistillationMeta(body, usage)
 	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, "json", false)
 
 	// Replace model in response if needed
@@ -2094,6 +2123,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	if ok {
 		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse); parsed {
 			*usage = parsedUsage
+			markOpenAIUsageAntiDistillationMeta(finalResponse, usage)
 		}
 		// When the terminal event has an empty output array, reconstruct
 		// output from accumulated delta events so the client gets full content.
