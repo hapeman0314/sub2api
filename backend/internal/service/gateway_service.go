@@ -688,6 +688,7 @@ type ClaudeUsage struct {
 	cacheCreationInputTokensFromDetails bool
 	promptTotalTokens                   int
 	promptTotalPresent                  bool
+	antiDistillationCacheKnown          bool
 }
 
 // ForwardResult 转发结果
@@ -741,7 +742,8 @@ type ForwardResult struct {
 	AudioUsage         *AudioUsage
 	// CacheStorageTokenHours 显式上下文缓存的存储量（缓存 token 数 × 存储小时数），按计费模型的
 	// 存储单价折算为费用后叠加在 token 费用之上。
-	CacheStorageTokenHours float64
+	CacheStorageTokenHours    float64
+	antiDistillationRequestID string
 	// UpstreamPriceMultiplier 是上游按实际请求端点计价相对计费模型价格的倍数（见 VertexUpstreamPriceMultiplier），
 	// 只作用于 token 费用；0 按 1 处理。
 	UpstreamPriceMultiplier float64

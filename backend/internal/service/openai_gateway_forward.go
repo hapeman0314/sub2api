@@ -20,14 +20,26 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (res *OpenAIForwardResult, retErr error) {
+	ctx, smartWSAttempt := beginGroupSmartWSAttempt(ctx, c)
+	defer func() { retErr = finishGroupSmartWSAttempt(smartWSAttempt, retErr) }()
+	if account.IsOpenAISIWC() {
+		if !account.SIWCAllowed(ctx) {
+			return nil, errSIWCResponsesOnly
+		}
+		if openAIResponsesRequestPathSuffix(c) != "" {
+			err := errors.New("This request requires POST /v1/responses") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
+			writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+	}
 	triedProxyIDs := make(map[int64]struct{})
 	route := s.resolveOpenAIProxyRoute(ctx, account, triedProxyIDs)
 	for attempt := 0; attempt <= maxOpenAIProxyFailoverHops; attempt++ {
 		allowProxyRetry := attempt < maxOpenAIProxyFailoverHops
 		res, err := s.forwardWithProxyRoute(ctx, c, account, body, route, triedProxyIDs, allowProxyRetry)
 		var retrySig *openAIProxyFailoverRetrySignal
-		if errors.As(err, &retrySig) && retrySig != nil && !retrySig.nextRoute.Exhausted {
+		if !groupSmartWSDispatched(ctx) && errors.As(err, &retrySig) && retrySig != nil && !retrySig.nextRoute.Exhausted {
 			if retrySig.failedProxyID > 0 {
 				triedProxyIDs[retrySig.failedProxyID] = struct{}{}
 			}
@@ -120,8 +132,12 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 	restrictionResult := s.detectCodexClientRestriction(c, account, body)
 	apiKeyID := getAPIKeyIDFromContext(c)
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	// 仅允许 WS 入站请求走 WS 上游，避免出现 HTTP -> WS 协议混用。
+	// Keep HTTP clients on the HTTP response pipeline. SIWC can switch the
+	// upstream wire protocol after its HTTP payload has passed validation.
 	wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
+	if account.IsOpenAISIWC() {
+		wsDecision = openAIWSHTTPDecision("siwc_http")
+	}
 	// 执行作用域必须取自客户端原始身份：后面的账号 namespace 改写与指纹收敛会改掉
 	// 请求体里的 client_metadata / prompt_cache_key，用改写后的值取键会让不同会话
 	// 落到同一个键，也会与 WS 接入路径按原始报文算出的键对不上。
@@ -175,7 +191,7 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 		}
 	}
 	responsesLite := account.IsOpenAI() && isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
-	if responsesLite {
+	if responsesLite && !account.IsOpenAISIWC() {
 		liteBody, changed, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(body, account)
 		if liteErr != nil {
 			param := "tools"
@@ -193,9 +209,9 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 			body = liteBody
 		}
 	}
-	passthroughEnabled := account.IsOpenAIPassthroughEnabled()
+	passthroughEnabled := !account.IsOpenAISIWC() && account.IsOpenAIPassthroughEnabled()
 	compactPath := isOpenAIResponsesCompactPath(c)
-	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
+	if !account.IsOpenAISIWC() && shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
 		body, err = flattenOpenAIResponsesNamespaces(c, body)
 		if err != nil {
 			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
@@ -205,7 +221,7 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 			return nil, err
 		}
 	}
-	if shouldStripOpenAIResponsesInputNamespaces(account, wsDecision.Transport, passthroughEnabled) &&
+	if !account.IsOpenAISIWC() && shouldStripOpenAIResponsesInputNamespaces(account, wsDecision.Transport, passthroughEnabled) &&
 		bytes.Contains(body, openAIResponsesNamespaceFieldBytes) {
 		keepToolCallNamespaces := shouldKeepOpenAIResponsesToolCallNamespaces(
 			account, wsDecision.Transport, passthroughEnabled, compactPath, body,
@@ -492,7 +508,7 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 	if apiKey != nil {
 		imageGenerationAllowed = GroupAllowsImageGeneration(apiKey.Group)
 	}
-	codexImageGenerationBridgeEnabled := isCodexCLI &&
+	codexImageGenerationBridgeEnabled := !account.IsOpenAISIWC() && isCodexCLI &&
 		!isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) &&
 		imageGenerationAllowed &&
 		codexImageGenerationExplicitToolPolicy != codexImageGenerationExplicitToolPolicyStrip &&
@@ -799,7 +815,7 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 		}
 	}
 	if wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 &&
-		!account.IsOpenAIApiKey() && requestView.HasPreviousResponseID {
+		!account.IsOpenAISIWC() && !account.IsOpenAIApiKey() && requestView.HasPreviousResponseID {
 		markPatchDelete("previous_response_id")
 	}
 	if openAIRequestBodyMayContainEmptyBase64InputImage(body) {
@@ -1213,6 +1229,17 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 	for {
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		var siwcClient *siwcHTTPClient
+		if account.IsOpenAISIWC() {
+			// Only already-dispatched generations need detached usage reads.
+			siwcClient = &siwcHTTPClient{
+				registry: &s.siwcSockets,
+				ctx:      ctx,
+				scope:    siwcScope(ctx, c, account, token, route.ProxyURL),
+				session:  resolveOpenAIWSSessionHeaders(c, "").SessionID,
+			}
+			upstreamCtx = context.WithValue(upstreamCtx, siwcHTTPClientKey{}, siwcClient)
+		}
 		var headerGuard *openAIFirstOutputHeaderGuard
 		if firstOutputTimeout > 0 {
 			upstreamCtx, headerGuard = newOpenAIFirstOutputHeaderGuard(
@@ -1245,6 +1272,15 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 			allowProxyRetry:  allowProxyRetry,
 		})
 		resp, err := s.doOpenAIUpstreamOnRoute(ctx, upstreamReq, route, account)
+		if siwcClient != nil && siwcClient.lease != nil {
+			defer func() { _ = siwcClient.lease.Close() }()
+		}
+		if account.IsOpenAISIWC() && groupSmartWSDispatched(ctx) {
+			// The upstream may already be generating. Never replay over SSE.
+			connectionResetRetryUsed = true
+			c.Set("openai_ws_transport_decision", string(OpenAIUpstreamTransportResponsesWebsocketV2))
+			c.Set("openai_ws_transport_reason", "siwc_http_to_ws")
+		}
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {
@@ -1311,10 +1347,20 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close}
 		}
 
+		if account.IsOpenAISIWC() {
+			resp.Header = siwcPublicHeaders(resp.Header)
+		}
 		// Handle error response
+		if account.IsOpenAISIWC() && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			_ = resp.Body.Close()
+			return nil, s.writeSIWCError(ctx, c, account, resp.Header, http.StatusBadGateway, nil)
+		}
 		if resp.StatusCode >= 400 {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
+			if account.IsOpenAISIWC() {
+				return nil, s.writeSIWCError(ctx, c, account, resp.Header, resp.StatusCode, respBody)
+			}
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
@@ -1562,6 +1608,16 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 			searchCount = nonStreamResult.searchCount
 		}
 		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		requestID := resp.Header.Get("x-request-id")
+		if siwcClient != nil && siwcClient.lease != nil {
+			if id := siwcClient.terminalID.Load(); id != nil && OpenAIClientResponseID(*id) == responseID && ctx.Err() == nil {
+				s.parkSIWC(siwcClient.lease, *id)
+			}
+			if siwcClient.reused {
+				// The upgrade request ID is shared by every turn on the socket.
+				requestID = responseID
+			}
+		}
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
@@ -1578,7 +1634,7 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 		}
 
 		forwardResult := &OpenAIForwardResult{
-			RequestID:                     resp.Header.Get("x-request-id"),
+			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			ResponseID:                    responseID,
 			Usage:                         *usage,
@@ -1652,6 +1708,9 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
+	if account.IsOpenAISIWC() {
+		return buildSIWCRequest(ctx, c, account, body, token)
+	}
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {

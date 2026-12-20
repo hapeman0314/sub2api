@@ -1350,6 +1350,15 @@ type GatewayOpenAIProxyFailoverConfig struct {
 	MaxFailoverTTLSeconds int `mapstructure:"max_failover_ttl_seconds"`
 	// ProbeLeaseSeconds: 半开状态下单个探活请求的租约时间（秒）。
 	ProbeLeaseSeconds int `mapstructure:"probe_lease_seconds"`
+	// AdaptiveWeighting: 启用基于动态健康分与延迟的自适应权重代理链路由（默认开启）。
+	// 关闭时退回传统固定顺序 + 半开盲探首选状态机。
+	AdaptiveWeighting bool `mapstructure:"adaptive_weighting"`
+	// SwitchMargin: 粘性防抖滞回分差；备选代理得分需高于当前活跃代理该阈值才切换（默认 10）。
+	SwitchMargin float64 `mapstructure:"switch_margin"`
+	// PrimaryBonus: 主代理健康时的微弱偏好加分，用于同等健康度下优先走主代理（默认 5）。
+	PrimaryBonus float64 `mapstructure:"primary_bonus"`
+	// RecoveryHalfLifeSeconds: 冷却期满后受损代理健康分平滑回升的半衰期（秒，默认 900）。
+	RecoveryHalfLifeSeconds int `mapstructure:"recovery_half_life_seconds"`
 }
 
 // UserMessageQueueConfig 用户消息串行队列配置
@@ -2685,6 +2694,10 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_proxy_failover.failover_ttl_seconds", 300)
 	viper.SetDefault("gateway.openai_proxy_failover.max_failover_ttl_seconds", 1800)
 	viper.SetDefault("gateway.openai_proxy_failover.probe_lease_seconds", 30)
+	viper.SetDefault("gateway.openai_proxy_failover.adaptive_weighting", true)
+	viper.SetDefault("gateway.openai_proxy_failover.switch_margin", 10.0)
+	viper.SetDefault("gateway.openai_proxy_failover.primary_bonus", 5.0)
+	viper.SetDefault("gateway.openai_proxy_failover.recovery_half_life_seconds", 900)
 	// Grok free-tier local soft gate (scheduler-only; admin QueryQuota does not use this).
 	// Enabled by default because free detection requires an explicit free tier marker.
 	viper.SetDefault("gateway.grok.free_quota_soft_gate_enabled", true)
@@ -3831,6 +3844,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIProxyFailover.ProbeLeaseSeconds < 0 {
 		return fmt.Errorf("gateway.openai_proxy_failover.probe_lease_seconds must be non-negative")
+	}
+	if c.Gateway.OpenAIProxyFailover.SwitchMargin < 0 || math.IsNaN(c.Gateway.OpenAIProxyFailover.SwitchMargin) || math.IsInf(c.Gateway.OpenAIProxyFailover.SwitchMargin, 0) {
+		return fmt.Errorf("gateway.openai_proxy_failover.switch_margin must be non-negative and finite")
+	}
+	if c.Gateway.OpenAIProxyFailover.PrimaryBonus < 0 || math.IsNaN(c.Gateway.OpenAIProxyFailover.PrimaryBonus) || math.IsInf(c.Gateway.OpenAIProxyFailover.PrimaryBonus, 0) {
+		return fmt.Errorf("gateway.openai_proxy_failover.primary_bonus must be non-negative and finite")
+	}
+	if c.Gateway.OpenAIProxyFailover.RecoveryHalfLifeSeconds < 0 {
+		return fmt.Errorf("gateway.openai_proxy_failover.recovery_half_life_seconds must be non-negative")
 	}
 	weights := c.Gateway.OpenAIWS.SchedulerScoreWeights
 	for _, weight := range []float64{

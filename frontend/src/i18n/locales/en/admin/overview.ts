@@ -1198,6 +1198,22 @@ export default {
         selectAtLeastOne: 'Select at least one usage window when official reset sync is enabled',
         lastSynced: 'Last synced: {time} ({count} subscriptions reset)'
       },
+      antiDistillation: {
+        title: 'Anti-Distillation Protection (Non-Streaming Zero-Cache)',
+        rule: 'Pauses new non-streaming text requests when at least 18 of the last 20 valid requests for the same user, group, and model explicitly report 0 cached tokens. Streaming and WebSocket requests are always exempt.',
+        signalHint: 'Note: zero cache reads are a heuristic protection signal, not proof of distillation.',
+        enable: 'Enable group zero-cache protection',
+        pauseMinutes: 'Pause duration (minutes)',
+        minutesHint: 'Enter an integer between 1 and 1440 (default 5). Automatically resumes after expiry.',
+        invalidMinutes: 'Enter an integer between 1 and 1440',
+        scopeHint: 'Applies only to non-streaming requests for this group and model; never alters upstream account state.',
+        saveHint: 'Saved independently (takes effect within 10s) without submitting the main group form.',
+        save: 'Save Protection',
+        saved: 'Anti-distillation protection saved',
+        loadFailed: 'Failed to load anti-distillation protection settings',
+        saveFailed: 'Failed to save anti-distillation protection settings',
+        retry: 'Retry'
+      },
       compositeRoutes: {
         action: 'Routes',
         title: 'Composite Routes',

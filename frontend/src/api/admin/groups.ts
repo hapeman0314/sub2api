@@ -21,6 +21,11 @@ export interface LiveCapability {
   reason?: string
 }
 
+export interface GroupAntiDistillationConfig {
+  enabled: boolean
+  pause_minutes: number
+}
+
 /**
  * List all groups with pagination
  * @param page - Page number (default: 1)
@@ -470,6 +475,19 @@ export async function getCapacitySummary(): Promise<
   return data
 }
 
+export async function getAntiDistillation(id: number): Promise<GroupAntiDistillationConfig> {
+  const { data } = await apiClient.get<GroupAntiDistillationConfig>(`/admin/groups/${id}/anti-distillation`)
+  return data
+}
+
+export async function saveAntiDistillation(
+  id: number,
+  payload: GroupAntiDistillationConfig
+): Promise<GroupAntiDistillationConfig> {
+  const { data } = await apiClient.put<GroupAntiDistillationConfig>(`/admin/groups/${id}/anti-distillation`, payload)
+  return data
+}
+
 export const groupsAPI = {
   list,
   getAll,
@@ -478,6 +496,8 @@ export const groupsAPI = {
   getLiveCapability,
   getById,
   getModelAllowlistCandidates,
+  getAntiDistillation,
+  saveAntiDistillation,
   create,
   duplicate,
   update,

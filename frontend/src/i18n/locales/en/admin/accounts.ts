@@ -287,7 +287,7 @@ export default {
         ungrouped: 'Ungrouped',
         hint: 'Displayed as "group / base score / sticky bonus". The base score is computed within the current filtered candidate set and includes priority, load, queue depth, error rate, first-token latency, reset window, quota headroom, billing rate, and related factors. The sticky bonus applies only when sticky weighting is enabled for previous_response_id or session_hash. Higher scores are preferred.'
       },
-      usageWindowsHint: '"5h / 7d" are the upstream account\'s official rolling usage windows (e.g. OpenAI ChatGPT, Claude). They are imposed by the upstream provider on the account itself — not configured by sub2api, and unrelated to the models you map. Usage resets automatically once each window rolls over, and the limit cannot be lifted from within sub2api.',
+      usageWindowsHint: '5h and 7d mean five hours and seven days. Providers set plan limits and reset times independently of model mappings. SIWC counts only requests and tokens on this site over the last five hours and seven days. Its countdown shows when you can retry.',
       ollamaCloud: {
         title: 'Ollama Cloud usage',
         accountMode: {
@@ -1426,6 +1426,29 @@ export default {
         batchPartialSuccess: 'Partial success: {success} succeeded, {failed} failed',
         batchFailed: 'Batch creation failed',
         // OpenAI specific
+        siwc: {
+          title: 'Sign in with ChatGPT · SIWC',
+          personal: 'Any user in a group containing this account can use it. Eligible requests count toward the ChatGPT plan, so only share it with trusted users.',
+          agentName: 'Agent name',
+          agentNameHint: 'Use the actual name of your app, up to 512 UTF-8 bytes. ChatGPT displays it during authorization. It is separate from your local account name.',
+          agentNameRequired: 'Enter an agent name. Spaces alone are not allowed.',
+          agentNameTooLong: 'Shorten the agent name to 512 UTF-8 bytes or fewer.',
+          followSteps: 'Allow the app to use your ChatGPT plan.',
+          openUrlDesc: 'Sign in to your own ChatGPT account and check the app name and workspace before granting access to your plan.',
+          importantNotice: 'After approval, the browser redirects to 127.0.0.1. Copy the entire URL from the address bar even if the page fails to load.',
+          step3EnterCode: 'Paste the full callback URL',
+          authCodeDesc: 'Keep all query parameters. The first sign-in requires the client ID returned by OpenAI.',
+          authCode: 'Callback URL',
+          authCodePlaceholder: 'http://127.0.0.1:1455/auth/callback?…',
+          authCodeHint: 'This URL contains temporary authorization data. Keep it private.',
+          invalidCallback: 'Paste the full callback URL for this sign-in. If you generated a new link, sign in again.',
+          manage: 'Manage ChatGPT plan usage and access',
+          local: 'Local',
+          refreshFailed: 'Could not refresh local usage',
+          retryIn: 'Rate limited. Retry in {time}',
+          wsHint: 'When both the instance and account enable WebSocket, HTTP requests prefer it upstream and support prewarming. HTTP and WebSocket clients can resume on the original upstream socket using its latest response ID. Send the full history without an ID if the socket expires or the upstream uses SSE.',
+          revoke: 'After deleting a local account, revoke access in ChatGPT settings if needed.'
+        },
         openai: {
           title: 'OpenAI Account Authorization',
           followSteps: 'Follow these steps to complete OpenAI account authorization:',

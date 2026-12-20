@@ -472,6 +472,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	usage := OpenAIUsage{}
 	if parsed, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
 		usage = parsed
+		markOpenAIUsageAntiDistillationMeta(respBody, &usage)
 	}
 	return &ccResp, usage, nil
 }

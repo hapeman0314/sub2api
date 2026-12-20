@@ -38,6 +38,19 @@ const (
 	openAIProxyFailoverLookupTimeout             = 3 * time.Second
 	maxOpenAIProxyFailoverHops                   = 4
 
+	defaultOpenAIProxyAdaptiveSwitchMargin      = 10.0
+	defaultOpenAIProxyAdaptivePrimaryBonus      = 5.0
+	defaultOpenAIProxyAdaptiveRecoveryHalfLife  = 15 * time.Minute
+	openAIProxyAdaptiveBaseScore                = 100.0
+	openAIProxyAdaptivePassiveRecoveryCap       = 95.0
+	openAIProxyAdaptiveTransportPenalty         = 45.0
+	openAIProxyAdaptiveStreamPenalty            = 35.0
+	openAIProxyAdaptiveSuccessGain              = 15.0
+	openAIProxyAdaptiveLatencyFreeMs            = 800.0
+	openAIProxyAdaptiveLatencyPenaltyMsPerPoint = 200.0
+	openAIProxyAdaptiveLatencyMaxPenalty        = 20.0
+	openAIProxyAdaptiveLatencyEWMAAlpha         = 0.25
+
 	openAIProxyRouteContextKey           = "openai_proxy_route"
 	openAIProxyFailoverAttemptContextKey = "openai_proxy_failover_attempt"
 )
@@ -59,6 +72,7 @@ const (
 
 type openAIProxyFailoverSettings struct {
 	disabled                  bool
+	adaptiveWeighting         bool
 	transportFailureThreshold int
 	streamFailureThreshold    int
 	failureWindow             time.Duration
@@ -68,6 +82,9 @@ type openAIProxyFailoverSettings struct {
 	streamCollapseInterval    time.Duration
 	maxEntries                int
 	lookupTTL                 time.Duration
+	switchMargin              float64
+	primaryBonus              float64
+	recoveryHalfLife          time.Duration
 }
 
 type openAIProxyFailoverEntry struct {
@@ -80,6 +97,11 @@ type openAIProxyFailoverEntry struct {
 	probing           bool
 	probeLeaseUntil   time.Time
 	lastTouched       time.Time
+
+	scoreInitialized bool
+	score            float64
+	scoreUpdatedAt   time.Time
+	ewmaLatencyMs    float64
 }
 
 type openAIProxyCacheEntry struct {
@@ -145,9 +167,10 @@ func (e *openAIProxyFailoverRetrySignal) Unwrap() error {
 // openAIProxyFailoverRouter is a bounded, in-process, proxyID-keyed failover
 // state machine with a short-TTL proxy metadata cache.
 type openAIProxyFailoverRouter struct {
-	mu       sync.Mutex
-	settings openAIProxyFailoverSettings
-	entries  map[int64]openAIProxyFailoverEntry
+	mu                   sync.Mutex
+	settings             openAIProxyFailoverSettings
+	entries              map[int64]openAIProxyFailoverEntry
+	activeProxyByAccount map[int64]int64
 
 	cacheMu    sync.Mutex
 	proxyCache map[int64]openAIProxyCacheEntry
@@ -164,12 +187,16 @@ func resolveOpenAIProxyFailoverSettings(s *OpenAIGatewayService) openAIProxyFail
 		streamCollapseInterval:    defaultOpenAIProxyFailoverStreamCollapse,
 		maxEntries:                defaultOpenAIProxyFailoverMaxEntries,
 		lookupTTL:                 defaultOpenAIProxyFailoverLookupTTL,
+		switchMargin:              defaultOpenAIProxyAdaptiveSwitchMargin,
+		primaryBonus:              defaultOpenAIProxyAdaptivePrimaryBonus,
+		recoveryHalfLife:          defaultOpenAIProxyAdaptiveRecoveryHalfLife,
 	}
 	if s == nil || s.cfg == nil {
 		return settings
 	}
 	cfg := s.cfg.Gateway.OpenAIProxyFailover
 	settings.disabled = cfg.Disabled
+	settings.adaptiveWeighting = cfg.AdaptiveWeighting
 	if cfg.TransportFailureThreshold > 0 {
 		settings.transportFailureThreshold = cfg.TransportFailureThreshold
 	}
@@ -187,6 +214,15 @@ func resolveOpenAIProxyFailoverSettings(s *OpenAIGatewayService) openAIProxyFail
 	}
 	if cfg.ProbeLeaseSeconds > 0 {
 		settings.probeLease = time.Duration(cfg.ProbeLeaseSeconds) * time.Second
+	}
+	if cfg.SwitchMargin > 0 {
+		settings.switchMargin = cfg.SwitchMargin
+	}
+	if cfg.PrimaryBonus > 0 {
+		settings.primaryBonus = cfg.PrimaryBonus
+	}
+	if cfg.RecoveryHalfLifeSeconds > 0 {
+		settings.recoveryHalfLife = time.Duration(cfg.RecoveryHalfLifeSeconds) * time.Second
 	}
 	if settings.maxFailoverTTL < settings.failoverTTL {
 		settings.maxFailoverTTL = settings.failoverTTL
@@ -219,6 +255,15 @@ func newOpenAIProxyFailoverRouter(settings openAIProxyFailoverSettings) *openAIP
 	if settings.streamCollapseInterval < 0 {
 		settings.streamCollapseInterval = 0
 	}
+	if settings.switchMargin <= 0 {
+		settings.switchMargin = defaultOpenAIProxyAdaptiveSwitchMargin
+	}
+	if settings.primaryBonus < 0 {
+		settings.primaryBonus = 0
+	}
+	if settings.recoveryHalfLife <= 0 {
+		settings.recoveryHalfLife = defaultOpenAIProxyAdaptiveRecoveryHalfLife
+	}
 	if settings.maxEntries <= 0 {
 		settings.maxEntries = defaultOpenAIProxyFailoverMaxEntries
 	}
@@ -226,9 +271,10 @@ func newOpenAIProxyFailoverRouter(settings openAIProxyFailoverSettings) *openAIP
 		settings.lookupTTL = defaultOpenAIProxyFailoverLookupTTL
 	}
 	return &openAIProxyFailoverRouter{
-		settings:   settings,
-		entries:    make(map[int64]openAIProxyFailoverEntry),
-		proxyCache: make(map[int64]openAIProxyCacheEntry),
+		settings:             settings,
+		entries:              make(map[int64]openAIProxyFailoverEntry),
+		activeProxyByAccount: make(map[int64]int64),
+		proxyCache:           make(map[int64]openAIProxyCacheEntry),
 	}
 }
 
@@ -463,6 +509,20 @@ func (r *openAIProxyFailoverRouter) recordFailure(
 		r.ensureCapacityLocked(now)
 	}
 
+	if !entry.scoreInitialized {
+		entry.score = openAIProxyAdaptiveBaseScore
+		entry.scoreInitialized = true
+		entry.scoreUpdatedAt = now
+	} else {
+		entry.score = r.recoveredBaseScoreLocked(entry, now)
+	}
+	penalty := openAIProxyAdaptiveTransportPenalty
+	if kind == openAIProxyFailureKindStream {
+		penalty = openAIProxyAdaptiveStreamPenalty
+	}
+	entry.score = math.Max(0, entry.score-penalty)
+	entry.scoreUpdatedAt = now
+
 	if isProbe {
 		entry.consecutiveTrips++
 		ttl := r.computeBackoffTTL(entry.consecutiveTrips)
@@ -521,18 +581,120 @@ func (r *openAIProxyFailoverRouter) recordFailure(
 }
 
 func (r *openAIProxyFailoverRouter) recordSuccess(proxyID int64) bool {
+	return r.recordSuccessWithLatency(proxyID, 0, time.Now())
+}
+
+func (r *openAIProxyFailoverRouter) recordSuccessWithLatency(proxyID int64, latency time.Duration, now time.Time) bool {
 	if r == nil || proxyID <= 0 {
 		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, ok := r.entries[proxyID]
-	if !ok {
-		return false
+	if !r.settings.adaptiveWeighting {
+		if !ok {
+			return false
+		}
+		wasTripped := !entry.failoverUntil.IsZero() || entry.probing
+		delete(r.entries, proxyID)
+		return wasTripped
 	}
-	wasTripped := !entry.failoverUntil.IsZero() || entry.probing
-	delete(r.entries, proxyID)
+
+	wasTripped := ok && (!entry.failoverUntil.IsZero() || entry.probing)
+	if !ok {
+		r.ensureCapacityLocked(now)
+		entry = openAIProxyFailoverEntry{
+			scoreInitialized: true,
+			score:            openAIProxyAdaptiveBaseScore,
+			scoreUpdatedAt:   now,
+		}
+	} else {
+		base := r.recoveredBaseScoreLocked(entry, now)
+		entry.score = math.Min(openAIProxyAdaptiveBaseScore, base+openAIProxyAdaptiveSuccessGain)
+		entry.scoreInitialized = true
+		entry.scoreUpdatedAt = now
+	}
+	if latency > 0 {
+		ms := float64(latency.Milliseconds())
+		if ms < 1 {
+			ms = float64(latency.Microseconds()) / 1000.0
+		}
+		if entry.ewmaLatencyMs <= 0 {
+			entry.ewmaLatencyMs = ms
+		} else {
+			entry.ewmaLatencyMs = openAIProxyAdaptiveLatencyEWMAAlpha*ms + (1-openAIProxyAdaptiveLatencyEWMAAlpha)*entry.ewmaLatencyMs
+		}
+	}
+	entry.failoverUntil = time.Time{}
+	entry.probing = false
+	entry.probeLeaseUntil = time.Time{}
+	entry.transportFailures = 0
+	entry.streamFailures = 0
+	if entry.consecutiveTrips > 0 {
+		entry.consecutiveTrips--
+	}
+	entry.lastTouched = now
+	r.entries[proxyID] = entry
 	return wasTripped
+}
+
+func (r *openAIProxyFailoverRouter) recoveredBaseScoreLocked(entry openAIProxyFailoverEntry, now time.Time) float64 {
+	if !entry.scoreInitialized {
+		return openAIProxyAdaptiveBaseScore
+	}
+	score := entry.score
+	if score >= openAIProxyAdaptivePassiveRecoveryCap {
+		return score
+	}
+	// While still inside the failure cooldown, keep the penalized score frozen.
+	if !entry.failoverUntil.IsZero() && now.Before(entry.failoverUntil) {
+		return score
+	}
+	ref := entry.scoreUpdatedAt
+	if !entry.failoverUntil.IsZero() && entry.failoverUntil.After(ref) {
+		ref = entry.failoverUntil
+	}
+	if ref.IsZero() || !now.After(ref) || r.settings.recoveryHalfLife <= 0 {
+		return score
+	}
+	elapsed := now.Sub(ref).Seconds()
+	halfLife := r.settings.recoveryHalfLife.Seconds()
+	decay := math.Exp(-math.Ln2 * elapsed / halfLife)
+	return openAIProxyAdaptivePassiveRecoveryCap - (openAIProxyAdaptivePassiveRecoveryCap-score)*decay
+}
+
+func (r *openAIProxyFailoverRouter) effectiveScoreLocked(proxyID int64, isPrimary bool, now time.Time) float64 {
+	score := openAIProxyAdaptiveBaseScore
+	if entry, ok := r.entries[proxyID]; ok {
+		score = r.recoveredBaseScoreLocked(entry, now)
+		if entry.ewmaLatencyMs > openAIProxyAdaptiveLatencyFreeMs {
+			penalty := (entry.ewmaLatencyMs - openAIProxyAdaptiveLatencyFreeMs) / openAIProxyAdaptiveLatencyPenaltyMsPerPoint
+			if penalty > openAIProxyAdaptiveLatencyMaxPenalty {
+				penalty = openAIProxyAdaptiveLatencyMaxPenalty
+			}
+			score -= penalty
+		}
+	}
+	if isPrimary {
+		score += r.settings.primaryBonus
+	}
+	return score
+}
+
+func (r *openAIProxyFailoverRouter) setAccountActiveProxyLocked(accountID, proxyID int64) {
+	if accountID <= 0 || proxyID <= 0 {
+		return
+	}
+	if r.activeProxyByAccount == nil {
+		r.activeProxyByAccount = make(map[int64]int64)
+	}
+	if len(r.activeProxyByAccount) >= r.settings.maxEntries {
+		if _, exists := r.activeProxyByAccount[accountID]; !exists {
+			// Bounded memory: clear stale mapping when full; entries rebuild on demand.
+			clear(r.activeProxyByAccount)
+		}
+	}
+	r.activeProxyByAccount[accountID] = proxyID
 }
 
 func (r *openAIProxyFailoverRouter) releaseProbe(proxyID int64) {
@@ -945,6 +1107,9 @@ func (r *openAIProxyFailoverRouter) resolveRouteWithMode(
 	}
 
 	accountChain := account.GetProxyFailoverChain()
+	if r.settings.adaptiveWeighting {
+		return r.resolveAdaptiveRoute(ctx, repo, account, base, accountChain, triedProxyIDs, now, allowProbeClaim)
+	}
 
 	// Primary was already tried in this request: strictly search untried healthy backups.
 	if hasTriedProxyID(triedProxyIDs, base.PrimaryProxyID) {
@@ -996,6 +1161,223 @@ func (r *openAIProxyFailoverRouter) resolveRouteWithMode(
 	}
 }
 
+type adaptiveProxyCandidate struct {
+	id        int64
+	proxy     *Proxy
+	url       string
+	isPrimary bool
+}
+
+func (r *openAIProxyFailoverRouter) collectAdaptiveCandidates(
+	ctx context.Context,
+	repo ProxyRepository,
+	primaryID int64,
+	preloadedPrimary *Proxy,
+	baseProxyURL string,
+	accountChain []int64,
+	now time.Time,
+) []adaptiveProxyCandidate {
+	candidates := make([]adaptiveProxyCandidate, 0, 1+maxOpenAIProxyFailoverHops)
+	visited := map[int64]struct{}{primaryID: {}}
+
+	primary := preloadedPrimary
+	if primary == nil {
+		if fresh, ok := r.lookupProxy(ctx, repo, primaryID, now); ok && fresh != nil {
+			primary = fresh
+		}
+	}
+	if primary != nil {
+		if urlStr, valid := usableFailoverProxyURL(primary, now); valid {
+			candidates = append(candidates, adaptiveProxyCandidate{
+				id:        primaryID,
+				proxy:     primary,
+				url:       urlStr,
+				isPrimary: true,
+			})
+		}
+	} else if baseProxyURL != "" && baseProxyURL != FailClosedProxyURL {
+		candidates = append(candidates, adaptiveProxyCandidate{
+			id:        primaryID,
+			url:       baseProxyURL,
+			isPrimary: true,
+		})
+	}
+
+	if len(accountChain) > 0 {
+		checked := 0
+		for _, candidateID := range accountChain {
+			if candidateID <= 0 {
+				continue
+			}
+			if _, seen := visited[candidateID]; seen {
+				continue
+			}
+			visited[candidateID] = struct{}{}
+			checked++
+			if checked > maxOpenAIProxyFailoverHops {
+				break
+			}
+			candidate, ok := r.lookupProxy(ctx, repo, candidateID, now)
+			if !ok || candidate == nil {
+				continue
+			}
+			if urlStr, valid := usableFailoverProxyURL(candidate, now); valid {
+				candidates = append(candidates, adaptiveProxyCandidate{
+					id:    candidate.ID,
+					proxy: candidate,
+					url:   urlStr,
+				})
+			}
+		}
+		return candidates
+	}
+
+	if fresh, ok := r.lookupProxy(ctx, repo, primaryID, now); ok && fresh != nil {
+		primary = fresh
+	}
+	if primary == nil || primary.FallbackMode != FallbackModeProxy || primary.BackupProxyID == nil || *primary.BackupProxyID <= 0 {
+		return candidates
+	}
+	curID := *primary.BackupProxyID
+	for hop := 0; hop < maxOpenAIProxyFailoverHops; hop++ {
+		if curID <= 0 {
+			break
+		}
+		if _, seen := visited[curID]; seen {
+			break
+		}
+		visited[curID] = struct{}{}
+
+		candidate, ok := r.lookupProxy(ctx, repo, curID, now)
+		if !ok || candidate == nil {
+			break
+		}
+		if urlStr, valid := usableFailoverProxyURL(candidate, now); valid {
+			candidates = append(candidates, adaptiveProxyCandidate{
+				id:    candidate.ID,
+				proxy: candidate,
+				url:   urlStr,
+			})
+		}
+		if candidate.FallbackMode == FallbackModeProxy && candidate.BackupProxyID != nil && *candidate.BackupProxyID > 0 {
+			curID = *candidate.BackupProxyID
+			continue
+		}
+		break
+	}
+	return candidates
+}
+
+func (r *openAIProxyFailoverRouter) resolveAdaptiveRoute(
+	ctx context.Context,
+	repo ProxyRepository,
+	account *Account,
+	base openAIProxyRoute,
+	accountChain []int64,
+	triedProxyIDs map[int64]struct{},
+	now time.Time,
+	updateSticky bool,
+) openAIProxyRoute {
+	candidates := r.collectAdaptiveCandidates(ctx, repo, base.PrimaryProxyID, base.EffectiveProxy, base.ProxyURL, accountChain, now)
+	if len(candidates) == 0 {
+		if len(triedProxyIDs) > 0 {
+			base.Exhausted = true
+		}
+		return base
+	}
+
+	var accountID int64
+	if account != nil {
+		accountID = account.ID
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	type scoredCandidate struct {
+		cand          adaptiveProxyCandidate
+		score         float64
+		tripped       bool
+		failoverUntil time.Time
+	}
+	healthy := make([]scoredCandidate, 0, len(candidates))
+	tripped := make([]scoredCandidate, 0, len(candidates))
+
+	for _, cand := range candidates {
+		if hasTriedProxyID(triedProxyIDs, cand.id) {
+			continue
+		}
+		entry := r.entries[cand.id]
+		isTripped := !entry.failoverUntil.IsZero() && now.Before(entry.failoverUntil)
+		sc := scoredCandidate{
+			cand:          cand,
+			score:         r.effectiveScoreLocked(cand.id, cand.isPrimary, now),
+			tripped:       isTripped,
+			failoverUntil: entry.failoverUntil,
+		}
+		if isTripped {
+			tripped = append(tripped, sc)
+		} else {
+			healthy = append(healthy, sc)
+		}
+	}
+
+	if len(healthy) > 0 {
+		bestIdx := 0
+		for i := 1; i < len(healthy); i++ {
+			if healthy[i].score > healthy[bestIdx].score {
+				bestIdx = i
+			}
+		}
+		chosen := healthy[bestIdx]
+		if accountID > 0 {
+			if stickyID := r.activeProxyByAccount[accountID]; stickyID > 0 && stickyID != chosen.cand.id {
+				for i := range healthy {
+					if healthy[i].cand.id == stickyID {
+						if healthy[i].score+r.settings.switchMargin >= chosen.score {
+							chosen = healthy[i]
+						}
+						break
+					}
+				}
+			}
+			if updateSticky {
+				r.setAccountActiveProxyLocked(accountID, chosen.cand.id)
+			}
+		}
+		return openAIProxyRoute{
+			PrimaryProxyID: base.PrimaryProxyID,
+			EffectiveProxy: chosen.cand.proxy,
+			EffectiveID:    chosen.cand.id,
+			ProxyURL:       chosen.cand.url,
+			IsFailover:     chosen.cand.id != base.PrimaryProxyID,
+		}
+	}
+
+	if len(triedProxyIDs) > 0 || len(tripped) == 0 {
+		base.Exhausted = true
+		return base
+	}
+
+	// All candidates are currently cooling down on first attempt: degrade
+	// fail-closed to the candidate closest to recovery (tie-break by score).
+	bestIdx := 0
+	for i := 1; i < len(tripped); i++ {
+		if tripped[i].failoverUntil.Before(tripped[bestIdx].failoverUntil) ||
+			(tripped[i].failoverUntil.Equal(tripped[bestIdx].failoverUntil) && tripped[i].score > tripped[bestIdx].score) {
+			bestIdx = i
+		}
+	}
+	chosen := tripped[bestIdx]
+	return openAIProxyRoute{
+		PrimaryProxyID: base.PrimaryProxyID,
+		EffectiveProxy: chosen.cand.proxy,
+		EffectiveID:    chosen.cand.id,
+		ProxyURL:       chosen.cand.url,
+		IsFailover:     chosen.cand.id != base.PrimaryProxyID,
+	}
+}
+
 func (r *openAIProxyFailoverRouter) hasHealthyBackupProxy(
 	ctx context.Context,
 	repo ProxyRepository,
@@ -1010,6 +1392,15 @@ func (r *openAIProxyFailoverRouter) hasHealthyBackupProxy(
 	var preloaded *Proxy
 	if account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == primaryID) {
 		preloaded = account.Proxy
+	}
+	if r.settings.adaptiveWeighting {
+		candidates := r.collectAdaptiveCandidates(ctx, repo, primaryID, preloaded, AccountProxyURLFailClosed(account), account.GetProxyFailoverChain(), now)
+		for _, cand := range candidates {
+			if !hasTriedProxyID(excludeProxyIDs, cand.id) && !r.isProxyTripped(cand.id, now) {
+				return true
+			}
+		}
+		return false
 	}
 	_, _, ok := r.resolveBackupProxy(ctx, repo, primaryID, preloaded, account.GetProxyFailoverChain(), excludeProxyIDs, now)
 	return ok
@@ -1314,6 +1705,10 @@ func (s *OpenAIGatewayService) ResolveOpenAIProxyAccountView(ctx context.Context
 }
 
 func (s *OpenAIGatewayService) recordOpenAIProxyTransportSuccess(route openAIProxyRoute) {
+	s.recordOpenAIProxyTransportSuccessWithLatency(route, 0)
+}
+
+func (s *OpenAIGatewayService) recordOpenAIProxyTransportSuccessWithLatency(route openAIProxyRoute, latency time.Duration) {
 	if s == nil || route.EffectiveID <= 0 {
 		return
 	}
@@ -1321,7 +1716,7 @@ func (s *OpenAIGatewayService) recordOpenAIProxyTransportSuccess(route openAIPro
 	if router == nil {
 		return
 	}
-	if recovered := router.recordSuccess(route.EffectiveID); recovered {
+	if recovered := router.recordSuccessWithLatency(route.EffectiveID, latency, time.Now()); recovered {
 		logger.L().With(zap.String("component", "service.openai_gateway")).Info(
 			"openai.proxy_failover_recovered",
 			zap.Int64("proxy_id", route.EffectiveID),

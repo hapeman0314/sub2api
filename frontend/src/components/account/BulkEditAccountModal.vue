@@ -1114,7 +1114,7 @@
       </div>
 
       <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
-      <div v-if="allOpenAIOAuthOnly" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+      <div v-if="canEditCodexVideoReadBridge" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
           <label
             id="bulk-edit-codex-video-read-bridge-label"
@@ -1703,6 +1703,7 @@ interface Props {
     mode: 'selected' | 'filtered'
     filters?: Record<string, unknown>
     previewCount?: number
+    hasSIWC?: boolean
     selectedPlatforms?: AccountPlatform[]
     selectedTypes?: AccountType[]
   }
@@ -1770,6 +1771,8 @@ const allOpenAIOAuthOnly = computed(() => {
     targetSelectedTypes.value.every(t => t === 'oauth')
   )
 })
+
+const canEditCodexVideoReadBridge = computed(() => allOpenAIOAuthOnly.value && !props.target?.hasSIWC)
 
 const allOpenAIAPIKey = computed(() => {
   return (
@@ -2329,7 +2332,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.codex_cli_only_allow_app_server = codexCLIOnlyAppServerEnabled.value
   }
 
-  if (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) {
+  if (enableCodexVideoReadBridge.value && canEditCodexVideoReadBridge.value) {
     const extra = ensureExtra()
     // 批量更新走 JSONB 合并：inherit 时显式写 null 清除账号级覆盖并回退到渠道/全局策略。
     extra.codex_video_read_bridge_enabled = null
@@ -2479,7 +2482,7 @@ const handleSubmit = async () => {
     enableUpstreamBillingAutoProbe.value ||
     enableCodexCLIOnly.value ||
     enableCodexCLIOnlyAppServer.value ||
-    (enableCodexVideoReadBridge.value && allOpenAIOAuthOnly.value) ||
+    (enableCodexVideoReadBridge.value && canEditCodexVideoReadBridge.value) ||
     enableCodexFingerprintMode.value ||
     enableOpenAICompactMode.value ||
     enableOpenAICompactModelMapping.value ||

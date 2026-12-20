@@ -188,6 +188,10 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 	dataAccounts := make([]DataAccount, 0, len(accounts))
 	for i := range accounts {
 		acc := accounts[i]
+		if acc.IsOpenAISIWC() {
+			response.BadRequest(c, "SIWC credentials cannot be exported. Exclude SIWC accounts and sign in again on the destination.")
+			return
+		}
 		var proxyKey *string
 		if acc.ProxyID != nil {
 			if key, ok := proxyKeyByID[*acc.ProxyID]; ok {

@@ -125,6 +125,14 @@
       </ClaudeResetCreditsCell>
     </template>
 
+    <SIWCUsageCell
+      v-else-if="isSIWCAccount(account)"
+      :usage="usageInfo"
+      :loading="loading"
+      :failed="!!(error || usageInfo?.error || usageInfo?.error_code)"
+      :retry-at="account.rate_limit_reset_at"
+    />
+
     <!-- OpenAI OAuth and CPR share the same quota layout; their APIs stay separate. -->
     <template v-else-if="isOpenAICodexUsageAccount">
       <div
@@ -800,6 +808,7 @@
 </template>
 
 <script setup lang="ts">
+import { isSIWCAccount } from '@/utils/siwc'
 import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
@@ -814,6 +823,7 @@ import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import CPRAccountInfo from './CPRAccountInfo.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
 import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
+import SIWCUsageCell from './SIWCUsageCell.vue'
 import GrokQuotaProbeCell from './GrokQuotaProbeCell.vue'
 import CNProviderQuotaCell from './CNProviderQuotaCell.vue'
 import CNProviderBalanceCell from './CNProviderBalanceCell.vue'
@@ -835,6 +845,7 @@ const props = withDefaults(
     todayStats?: WindowStats | null
     todayStatsLoading?: boolean
     manualRefreshToken?: number
+    rollingRefreshToken?: number
     batchedUsage?: AccountUsageInfo | null
     batchedUsageError?: string | null
     batchedUsageLoading?: boolean
@@ -844,6 +855,7 @@ const props = withDefaults(
     todayStats: null,
     todayStatsLoading: false,
     manualRefreshToken: 0,
+    rollingRefreshToken: 0,
     batchedUsage: null,
     batchedUsageError: null,
     batchedUsageLoading: false,
@@ -1597,8 +1609,12 @@ const copyValidationURL = async () => {
   }
 }
 
-const isAnthropicOAuthOrSetupToken = computed(() => {
-  return props.account.platform === 'anthropic' && (props.account.type === 'oauth' || props.account.type === 'setup-token')
+const autoUsageSource = computed(() => {
+  const { platform, type } = props.account
+  if (isSIWCAccount(props.account) || (platform === 'anthropic' && (type === 'oauth' || type === 'setup-token'))) {
+    return 'passive' as const
+  }
+  return undefined
 })
 
 const requestParentBatchUsage = (options?: { force?: boolean }) => {
@@ -1854,8 +1870,7 @@ onMounted(() => {
   }
 
   if (!shouldAutoLoadUsageOnMount.value) return
-  const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
-  requestAutoLoad(source)
+  requestAutoLoad(autoUsageSource.value)
 })
 
 watch(
@@ -1890,17 +1905,24 @@ watch(
   { flush: 'post' }
 )
 
-watch(usageRefreshKey, (nextKey, prevKey) => {
-  if (!prevKey || nextKey === prevKey) return
+watch([usageRefreshKey, () => props.rollingRefreshToken], ([nextKey], [prevKey]) => {
+  if (!prevKey) return
   if (!shouldFetchUsage.value) return
 
+  if (nextKey === prevKey) {
+    // Respect the cache TTL and mobile visibility on a timer-only refresh.
+    if (isSIWCAccount(props.account) && !loading.value) requestAutoLoad('passive')
+    return
+  }
+
   if (isBatchManaged.value) {
-    requestParentBatchUsage(props.account.platform === 'openai' ? { force: true } : undefined)
+    const forceCodex = props.account.platform === 'openai' && !isSIWCAccount(props.account)
+    requestParentBatchUsage(forceCodex ? { force: true } : undefined)
     return
   }
 
   _usageCache.delete(props.account.id)
-  requestAutoLoad(isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined)
+  requestAutoLoad(autoUsageSource.value)
 })
 
 watch(
@@ -1914,9 +1936,8 @@ watch(
       return
     }
 
-    const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
     _usageCache.delete(props.account.id)
-    loadUsage({ source, bypassCache: true }).catch((e) => {
+    loadUsage({ source: autoUsageSource.value, bypassCache: true }).catch((e) => {
       console.error('Failed to refresh usage after manual refresh:', e)
     })
   }

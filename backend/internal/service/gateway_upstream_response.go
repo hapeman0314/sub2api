@@ -1482,8 +1482,11 @@ func mergeSSEUsagePatch(usage *ClaudeUsage, patch *sseUsagePatch) {
 		usage.cacheCreationInputTokensPresent = true
 		usage.cacheCreationInputTokensFromDetails = false
 	}
-	if patch.hasCacheReadInput && (patch.cacheReadInputTokens > 0 || usage.CacheReadInputTokens <= 0) {
-		usage.CacheReadInputTokens = patch.cacheReadInputTokens
+	if patch.hasCacheReadInput {
+		usage.antiDistillationCacheKnown = true
+		if patch.cacheReadInputTokens > 0 || usage.CacheReadInputTokens <= 0 {
+			usage.CacheReadInputTokens = patch.cacheReadInputTokens
+		}
 	}
 	if patch.hasOutputTokens {
 		usage.OutputTokens = patch.outputTokens
@@ -1616,6 +1619,14 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 
 	mergeRawAnthropicCacheCreationUsage(gjson.GetBytes(body, "usage"), &response.Usage)
 	normalizeAnthropicCompatiblePromptUsage(gjson.GetBytes(body, "usage"), &response.Usage)
+
+	usageNode := gjson.GetBytes(body, "usage")
+	if usageNode.Get("cache_read_input_tokens").Type == gjson.Number ||
+		usageNode.Get("cached_tokens").Type == gjson.Number ||
+		usageNode.Get("prompt_tokens_details.cached_tokens").Type == gjson.Number ||
+		usageNode.Get("prompt_cache_hit_tokens").Type == gjson.Number {
+		response.Usage.antiDistillationCacheKnown = true
+	}
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if response.Usage.CacheReadInputTokens == 0 {

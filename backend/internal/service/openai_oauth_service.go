@@ -14,6 +14,8 @@ import (
 
 // OpenAIOAuthService handles OpenAI OAuth authentication flows
 type OpenAIOAuthService struct {
+	siwcTokenRequest     siwcTokenRequest
+	siwcRefreshAPI       *OAuthRefreshAPI
 	sessionStore         *openai.SessionStore
 	proxyRepo            ProxyRepository
 	oauthClient          OpenAIOAuthClient
@@ -23,9 +25,10 @@ type OpenAIOAuthService struct {
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
 func NewOpenAIOAuthService(proxyRepo ProxyRepository, oauthClient OpenAIOAuthClient) *OpenAIOAuthService {
 	return &OpenAIOAuthService{
-		sessionStore: openai.NewSessionStore(),
-		proxyRepo:    proxyRepo,
-		oauthClient:  oauthClient,
+		sessionStore:     openai.NewSessionStore(),
+		siwcTokenRequest: openai.SIWCTokenRequest,
+		proxyRepo:        proxyRepo,
+		oauthClient:      oauthClient,
 	}
 }
 
@@ -42,7 +45,29 @@ type OpenAIAuthURLResult struct {
 }
 
 // GenerateAuthURL generates an OpenAI OAuth authorization URL
-func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64, redirectURI, platform string) (*OpenAIAuthURLResult, error) {
+func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64, redirectURI, platform string, oauthClient ...string) (*OpenAIAuthURLResult, error) {
+	// Get proxy URL if specified
+	var proxyURL string
+	if proxyID != nil {
+		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
+		if err != nil || proxy == nil {
+			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
+		}
+		proxyURL = proxy.URL()
+	}
+	return s.GenerateAuthURLWithProxyURL(ctx, proxyURL, redirectURI, platform, oauthClient...)
+}
+
+// GenerateAuthURLWithProxyURL creates a session with an already resolved egress URL.
+func (s *OpenAIOAuthService) GenerateAuthURLWithProxyURL(ctx context.Context, proxyURL, redirectURI, platform string, oauthClient ...string) (*OpenAIAuthURLResult, error) {
+	profile := "codex"
+	if len(oauthClient) > 0 && strings.TrimSpace(oauthClient[0]) != "" {
+		profile = strings.TrimSpace(oauthClient[0])
+	}
+	if profile != "codex" {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_CLIENT", "unsupported OAuth client")
+	}
+
 	// Generate PKCE values
 	state, err := openai.GenerateState()
 	if err != nil {
@@ -62,16 +87,6 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_OAUTH_SESSION_FAILED", "failed to generate session ID: %v", err)
 	}
 
-	// Get proxy URL if specified
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err != nil || proxy == nil {
-			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
-		}
-		proxyURL = proxy.URL()
-	}
-
 	// Use default redirect URI if not specified
 	if redirectURI == "" {
 		redirectURI = openai.DefaultRedirectURI
@@ -85,7 +100,7 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 		CodeVerifier: codeVerifier,
 		ClientID:     clientID,
 		RedirectURI:  redirectURI,
-		ProxyURL:     proxyURL,
+		ProxyURL:     strings.TrimSpace(proxyURL),
 		CreatedAt:    time.Now(),
 	}
 	s.sessionStore.Set(sessionID, session)
@@ -101,6 +116,8 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 
 // OpenAIExchangeCodeInput represents the input for code exchange
 type OpenAIExchangeCodeInput struct {
+	OwnerID     int64
+	ClientID    string
 	SessionID   string
 	Code        string
 	State       string
@@ -110,6 +127,9 @@ type OpenAIExchangeCodeInput struct {
 
 // OpenAITokenInfo represents the token information for OpenAI
 type OpenAITokenInfo struct {
+	OAuthClient           string `json:"oauth_client,omitempty"`
+	SIWCGrant             string `json:"siwc_grant,omitempty"`
+	siwcCredentials       map[string]any
 	AccessToken           string `json:"access_token"`
 	RefreshToken          string `json:"refresh_token"`
 	IDToken               string `json:"id_token,omitempty"`
@@ -139,6 +159,10 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 	}
 	if subtle.ConstantTimeCompare([]byte(input.State), []byte(session.State)) != 1 {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_STATE", "invalid oauth state")
+	}
+
+	if session.SIWC != nil {
+		return s.exchangeSIWC(ctx, input, session)
 	}
 
 	// Get proxy URL: prefer input.ProxyID, fallback to session.ProxyURL
@@ -345,6 +369,10 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		proxyURL = ResolveProxyIDURLFailClosed(ctx, s.proxyRepo, account.ID, account.ProxyID)
 	}
 
+	if account.IsOpenAISIWC() {
+		return s.refreshSIWC(ctx, account, proxyURL)
+	}
+
 	accessToken := account.GetCredential("access_token")
 	if account.IsOpenAIPersonalAccessToken() {
 		if accessToken == "" {
@@ -382,10 +410,34 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	return s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 }
 
+// resolveOpenAIAccountProxyURL resolves the outbound proxy URL for an OpenAI
+// account, failing closed when a bound proxy cannot be loaded.
+func resolveOpenAIAccountProxyURL(ctx context.Context, repo ProxyRepository, account *Account) (string, error) {
+	if account == nil || account.ProxyID == nil {
+		return "", nil
+	}
+	if account.Proxy != nil && (account.Proxy.ID == 0 || account.Proxy.ID == *account.ProxyID) {
+		if u := strings.TrimSpace(account.Proxy.URL()); u != "" && strings.TrimSpace(account.Proxy.Host) != "" {
+			return u, nil
+		}
+	}
+	if repo == nil {
+		return "", infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy repository unavailable")
+	}
+	proxy, err := repo.GetByID(ctx, *account.ProxyID)
+	if err != nil || proxy == nil || (proxy.ID != 0 && proxy.ID != *account.ProxyID) || strings.TrimSpace(proxy.Host) == "" {
+		return "", infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
+	}
+	return strings.TrimSpace(proxy.URL()), nil
+}
+
 // BuildAccountCredentials builds credentials map from token info
 func (s *OpenAIOAuthService) BuildAccountCredentials(tokenInfo *OpenAITokenInfo) map[string]any {
 	creds := map[string]any{
 		"access_token": tokenInfo.AccessToken,
+	}
+	for k, v := range tokenInfo.siwcCredentials {
+		creds[k] = v
 	}
 	if tokenInfo.ExpiresAt > 0 {
 		creds["expires_at"] = time.Unix(tokenInfo.ExpiresAt, 0).Format(time.RFC3339)

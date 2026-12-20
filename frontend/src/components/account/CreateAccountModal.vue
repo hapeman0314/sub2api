@@ -426,13 +426,13 @@
       <!-- Account Type Selection (OpenAI) -->
       <div v-if="form.platform === 'openai'">
         <label class="input-label">{{ t('admin.accounts.accountType') }}</label>
-        <div class="mt-2 grid grid-cols-2 gap-3" data-tour="account-form-type">
+        <div class="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-3" data-tour="account-form-type">
           <button
             type="button"
-            @click="accountCategory = 'oauth-based'"
+            @click="selectOpenAIOAuth()"
             :class="[
               'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
-              accountCategory === 'oauth-based'
+              accountCategory === 'oauth-based' && !isSIWC
                 ? 'border-green-500 bg-green-50 dark:bg-green-900/20'
                 : 'border-gray-200 hover:border-green-300 dark:border-dark-600 dark:hover:border-green-700'
             ]"
@@ -440,7 +440,7 @@
             <div
               :class="[
                 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
-                accountCategory === 'oauth-based'
+                accountCategory === 'oauth-based' && !isSIWC
                   ? 'bg-green-500 text-white'
                   : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
               ]"
@@ -450,6 +450,34 @@
             <div>
               <span class="block text-sm font-medium text-gray-900 dark:text-white">OAuth</span>
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.types.chatgptOauth') }}</span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            data-testid="openai-siwc"
+            :aria-pressed="isSIWC"
+            @click="selectOpenAIOAuth('siwc')"
+            :class="[
+              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              isSIWC
+                ? 'border-green-500 bg-green-50 dark:bg-green-900/20'
+                : 'border-gray-200 hover:border-green-300 dark:border-dark-600 dark:hover:border-green-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                isSIWC
+                  ? 'bg-green-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="user" size="sm" />
+            </div>
+            <div>
+              <span class="block text-sm font-medium text-gray-900 dark:text-white">SIWC</span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">Sign in with ChatGPT</span>
             </div>
           </button>
 
@@ -506,6 +534,29 @@
           </button>
 
         </div>
+        <p v-if="isSIWC" class="input-hint">{{ t('admin.accounts.oauth.siwc.personal') }}</p>
+      </div>
+
+      <div v-if="isSIWC">
+        <label for="siwc-agent-name" class="input-label">
+          {{ t('admin.accounts.oauth.siwc.agentName') }} <span aria-hidden="true" class="text-red-500">*</span>
+        </label>
+        <input
+          id="siwc-agent-name"
+          ref="siwcAgentNameInput"
+          v-model="siwcAgentName"
+          type="text"
+          required
+          class="input"
+          :aria-invalid="siwcAgentNameTouched && !!siwcAgentNameError"
+          aria-describedby="siwc-agent-name-hint siwc-agent-name-error"
+          @blur="siwcAgentNameTouched = true"
+          @invalid="siwcAgentNameTouched = true"
+        />
+        <p id="siwc-agent-name-hint" class="input-hint">{{ t('admin.accounts.oauth.siwc.agentNameHint') }}</p>
+        <p id="siwc-agent-name-error" class="text-sm text-red-600 dark:text-red-400" aria-live="polite">
+          {{ siwcAgentNameTouched ? siwcAgentNameError : '' }}
+        </p>
       </div>
 
       <!-- CPR 中继：一个账号对应 CPR 里的一个 OpenAI 账号（单账号分组 + 专属 client key）。 -->
@@ -3418,7 +3469,7 @@
         </div>
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
         <ProxyFailoverChainSelector
-          v-if="form.platform === 'openai' && form.proxy_id !== null"
+          v-if="!isSIWC && form.platform === 'openai' && form.proxy_id !== null"
           v-model="openAIProxyFailoverChain"
           :proxies="proxies"
           :primary-proxy-id="form.proxy_id"
@@ -3480,7 +3531,7 @@
 
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
-        v-if="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
+        v-if="!isSIWC && form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -3525,7 +3576,7 @@
 
       <!-- OpenAI Codex namespace 工具摊平（兼容开关，仅 OAuth） -->
       <div
-        v-if="form.platform === 'openai' && form.type === 'oauth'"
+        v-if="!isSIWC && form.platform === 'openai' && form.type === 'oauth'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -3564,9 +3615,9 @@
           <div>
             <label class="input-label mb-0">{{ t('admin.accounts.openai.wsMode') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.openai.wsModeDesc') }}
+              {{ t(isSIWC ? 'admin.accounts.oauth.siwc.wsHint' : 'admin.accounts.openai.wsModeDesc') }}
             </p>
-            <p v-if="openAIWSModeHintKey" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            <p v-if="!isSIWC && openAIWSModeHintKey" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
               {{ t(openAIWSModeHintKey) }}
             </p>
           </div>
@@ -3726,7 +3777,7 @@
       </div>
 
       <div
-        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        v-if="!isSIWC && form.platform === 'openai' && accountCategory === 'oauth-based'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -3781,7 +3832,7 @@
       </div>
 
       <div
-        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        v-if="!isSIWC && form.platform === 'openai' && accountCategory === 'oauth-based'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -3814,7 +3865,7 @@
 
       <!-- Codex 视频读取桥接（仅 OpenAI OAuth） -->
       <div
-        v-if="form.platform === 'openai' && form.type === 'oauth'"
+        v-if="!isSIWC && form.platform === 'openai' && form.type === 'oauth'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between gap-4">
@@ -3836,7 +3887,7 @@
 
       <!-- Codex 指纹收敛模式（仅 OpenAI OAuth） -->
       <div
-        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        v-if="!isSIWC && form.platform === 'openai' && accountCategory === 'oauth-based'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between gap-4">
@@ -3854,7 +3905,7 @@
 
       <!-- Codex 伪装与连接设置（客户端预设 / 出口时区对齐 / TLS 指纹，仅 OpenAI OAuth/SetupToken） -->
       <div
-        v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
+        v-if="!isSIWC && form.platform === 'openai' && accountCategory === 'oauth-based'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <CodexWireSettingsSection
@@ -3870,7 +3921,7 @@
 
       <!-- OpenAI Compact 能力配置 -->
       <div
-        v-if="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
+        v-if="!isSIWC && form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
       >
         <div class="flex items-center justify-between">
@@ -3990,7 +4041,7 @@
 
       <!-- OpenAI images: size tier routing -->
       <div
-        v-if="form.platform === 'openai'"
+        v-if="!isSIWC && form.platform === 'openai'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <OpenAIImageSizeTiersField v-model="openAIImageSizeTiers" />
@@ -4090,17 +4141,18 @@
         :session-id="currentSessionId"
         :loading="currentOAuthLoading"
         :error="currentOAuthError"
+        :siwc="isSIWC"
         :show-help="form.platform === 'anthropic'"
         :show-proxy-warning="form.platform !== 'openai' && form.platform !== 'grok' && !!form.proxy_id"
         :allow-multiple="form.platform === 'anthropic'"
         :show-cookie-option="form.platform === 'anthropic'"
-        :show-refresh-token-option="form.platform === 'openai' || form.platform === 'antigravity' || form.platform === 'grok'"
-        :show-mobile-refresh-token-option="form.platform === 'openai'"
+        :show-refresh-token-option="(form.platform === 'openai' && !isSIWC) || form.platform === 'antigravity' || form.platform === 'grok'"
+        :show-mobile-refresh-token-option="form.platform === 'openai' && !isSIWC"
         :show-session-token-option="false"
         :show-access-token-option="false"
-        :show-codex-session-import-option="form.platform === 'openai'"
-        :show-agent-identity-option="form.platform === 'openai'"
-        :show-codex-pat-option="form.platform === 'openai'"
+        :show-codex-session-import-option="form.platform === 'openai' && !isSIWC"
+        :show-agent-identity-option="form.platform === 'openai' && !isSIWC"
+        :show-codex-pat-option="form.platform === 'openai' && !isSIWC"
         :show-sso-option="form.platform === 'grok'"
         :show-email-password-option="false"
         :show-manual-option="true"
@@ -4584,6 +4636,7 @@ const { t } = useI18n()
 const browserTimeZone = getBrowserTimeZone()
 
 const oauthStepTitle = computed(() => {
+  if (isSIWC.value) return t('admin.accounts.oauth.siwc.title')
   if (form.platform === 'openai') return t('admin.accounts.oauth.openai.title')
   if (form.platform === 'gemini') return t('admin.accounts.oauth.gemini.title')
   if (form.platform === 'antigravity') return t('admin.accounts.oauth.antigravity.title')
@@ -4671,6 +4724,26 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
+const openAIProfile = ref<'codex' | 'siwc'>('codex')
+const isSIWC = computed(() => form.platform === 'openai' && accountCategory.value === 'oauth-based' && openAIProfile.value === 'siwc')
+const siwcAgentName = ref('')
+const siwcAgentNameTouched = ref(false)
+const siwcAgentNameInput = ref<HTMLInputElement | null>(null)
+const siwcAgentNameError = computed(() => {
+  const name = siwcAgentName.value.trim()
+  if (!name) return t('admin.accounts.oauth.siwc.agentNameRequired')
+  if (new TextEncoder().encode(name).byteLength > 512) return t('admin.accounts.oauth.siwc.agentNameTooLong')
+  return ''
+})
+const selectOpenAIOAuth = (profile: 'codex' | 'siwc' = 'codex') => {
+  if (openAIProfile.value !== profile) {
+    openaiOAuthResponsesWebSocketV2Mode.value = profile === 'siwc' ? OPENAI_WS_MODE_PASSTHROUGH : OPENAI_WS_MODE_OFF
+  }
+  openAIProfile.value = profile
+  accountCategory.value = 'oauth-based'
+  openaiOAuth.resetState()
+  oauthFlowRef.value?.reset()
+}
 
 const hideAccountLongContextBilling = computed(() => {
   return allSelectedGroupsEnableLongContextPricing(form.group_ids, props.groups)
@@ -5400,7 +5473,7 @@ const openAIWSModeOptions = computed(() => [
   { value: OPENAI_WS_MODE_CTX_POOL, label: t('admin.accounts.openai.wsModeCtxPool') },
   { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') },
   { value: OPENAI_WS_MODE_HTTP_BRIDGE, label: t('admin.accounts.openai.wsModeHttpBridge') }
-])
+].filter(({ value }) => !isSIWC.value || value === OPENAI_WS_MODE_OFF || value === OPENAI_WS_MODE_PASSTHROUGH))
 
 const openaiResponsesWebSocketV2Mode = computed({
   get: () => {
@@ -5423,7 +5496,7 @@ const openAIWSModeHintKey = computed(() =>
 )
 
 const isOpenAIModelRestrictionDisabled = computed(() =>
-  form.platform === 'openai' && openaiPassthroughEnabled.value && !openaiPassthroughModelFilterEnabled.value
+  form.platform === 'openai' && !isSIWC.value && openaiPassthroughEnabled.value && !openaiPassthroughModelFilterEnabled.value
 )
 
 const mixedChannelWarningMessageText = computed(() => {
@@ -5709,6 +5782,7 @@ watch(
       interceptWarmupRequests.value = false
     }
     if (newPlatform !== 'openai') {
+      openAIProfile.value = 'codex'
       openaiPassthroughEnabled.value = false
       openaiPassthroughModelFilterEnabled.value = false
       openaiFlattenNamespacesEnabled.value = false
@@ -6203,6 +6277,9 @@ const resetForm = () => {
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+  openAIProfile.value = 'codex'
+  siwcAgentName.value = ''
+  siwcAgentNameTouched.value = false
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyEnabled.value = false
@@ -6285,6 +6362,10 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   if (accountCategory.value === 'oauth-based') {
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
     extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
+    if (isSIWC.value) {
+      extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
+      return extra
+    }
   } else if (accountCategory.value === 'apikey') {
     extra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
     extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
@@ -6530,7 +6611,13 @@ const handleSubmit = async () => {
       appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
       return
     }
+    if (isSIWC.value && siwcAgentNameError.value) {
+      siwcAgentNameTouched.value = true
+      siwcAgentNameInput.value?.focus()
+      return
+    }
     if (
+      !isSIWC.value &&
       form.platform === 'openai' &&
       accountCategory.value === 'oauth-based' &&
       codexWireTimezoneMode.value === 'manual' &&
@@ -6890,7 +6977,8 @@ const goBackToBasicInfo = () => {
 
 const handleGenerateUrl = async () => {
   if (form.platform === 'openai') {
-    await openaiOAuth.generateAuthUrl(form.proxy_id)
+    const registration = isSIWC.value ? { agent_name: siwcAgentName.value.trim() } : undefined
+    await openaiOAuth.generateAuthUrl(form.proxy_id, undefined, registration)
   } else if (form.platform === 'gemini') {
     await geminiOAuth.generateAuthUrl(
       form.proxy_id,
@@ -7320,7 +7408,7 @@ const handleOpenAIExchange = async (authCode: string) => {
         credentials.model_mapping = modelMapping
       }
     }
-    if (shouldCreateOpenAI) {
+    if (shouldCreateOpenAI && !isSIWC.value) {
       const compactModelMapping = buildOpenAICompactModelMapping()
       if (compactModelMapping) {
         credentials.compact_model_mapping = compactModelMapping

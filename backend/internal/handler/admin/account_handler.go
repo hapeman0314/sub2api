@@ -1461,6 +1461,11 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			"cannot refresh spark shadow account; its credentials are managed by the parent account")
 	}
 
+	if account.IsOpenAISIWC() {
+		updated, err := h.openaiOAuthService.RefreshSIWCAccount(ctx, account)
+		return updated, "", err
+	}
+
 	var newCredentials map[string]any
 
 	if account.IsOpenAI() {
@@ -3151,7 +3156,13 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	catalog, err := h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), account)
+	var catalog *service.UpstreamModelCatalog
+	if c.Query("replace") == "true" {
+		catalog, err = h.accountTestService.ReplaceModelMappingWithUpstream(c.Request.Context(), account)
+	} else {
+		// Form previews and capability enrichment keep their existing mappings.
+		catalog, err = h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), account)
+	}
 	if err != nil {
 		var syncErr *service.UpstreamModelSyncError
 		if errors.As(err, &syncErr) {

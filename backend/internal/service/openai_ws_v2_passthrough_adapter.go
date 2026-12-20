@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 type openAIWSClientFrameConn struct {
@@ -754,7 +755,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	}
 	defer releaseProbeIfUnsettled()
 	s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
-	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
+	if !account.IsOpenAISIWC() && isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(firstClientMessage, account)
 		if liteErr != nil {
 			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, liteErr.Error(), liteErr)
@@ -816,6 +817,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	} else {
 		firstClientMessage = next
 	}
+	var siwcHistory siwcWSHistory
 	preGeoFirstClientMessage := firstClientMessage
 	prepareFirstClientMessage := func(activeRoute openAIProxyRoute) ([]byte, error) {
 		msg := preGeoFirstClientMessage
@@ -832,7 +834,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 		} else if compatibilityChanged {
 			msg = normalized
 		}
-		if account.IsOpenAIOAuthLike() {
+		if account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() {
 			aliasedBody, reverse, aliased, aliasErr := aliasOpenAIOAuthReservedToolNamesBody(msg)
 			if aliasErr != nil {
 				return nil, aliasErr
@@ -945,6 +947,22 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
+	var siwcLease *siwcSocketLease
+	var searchSource siwcSearchSource
+	var scope siwcSocketScope
+	var sessionID string
+	if account.IsOpenAISIWC() {
+		scope = siwcScope(ctx, c, account, token, route.ProxyURL)
+		sessionID = resolveOpenAIWSSessionHeaders(c, "").SessionID
+		// Validate the input before claiming the old downstream's socket.
+		// The ID is only usable after take has verified the exact lease.
+		siwcHistory.lastID = siwcPreviousID(firstClientMessage)
+		siwcHistory.searchCalls = s.siwcSockets.searchCalls(scope, siwcHistory.lastID, &searchSource)
+		firstClientMessage, err = prepareSIWCRequest(ctx, c, firstClientMessage, &siwcHistory)
+		if err != nil {
+			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
+		}
+	}
 	dialer := s.getOpenAIWSPassthroughDialer()
 	if dialer == nil {
 		return errors.New("openai ws passthrough dialer is nil")
@@ -955,16 +973,40 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	var upstreamConn openAIWSClientConn
 	statusCode := 0
 	var handshakeHeaders http.Header
-	for {
+	if account.IsOpenAISIWC() {
+		siwcLease, err = s.siwcSockets.take(scope, sessionID, siwcPreviousID(firstClientMessage), len(firstClientMessage), searchSource)
+		if errors.Is(err, errSIWCFrameTooLarge) {
+			return NewOpenAIWSClientCloseError(coderws.StatusMessageTooBig, err.Error(), err)
+		}
+		if err != nil {
+			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, errSIWCContinuation.Error(), err)
+		}
+		if siwcLease != nil {
+			upstreamConn, handshakeHeaders = siwcLease, siwcLease.socket.handshakeHeaders
+			statusCode = http.StatusSwitchingProtocols
+		}
+	}
+	for siwcLease == nil {
 		headers, err = s.refreshOpenAIAgentIdentityHeaders(ctx, account, headers)
 		if err != nil {
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
+		dialStarted := time.Now()
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+		if account.IsOpenAISIWC() {
+			dialCtx = WithHTTPUpstreamRedirectsDisabled(dialCtx)
+		}
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, route.ProxyURL)
 		cancelDial()
 		if err == nil {
-			s.recordOpenAIProxyTransportSuccess(route)
+			if upstreamConn == nil {
+				return errOpenAIWSConnClosed
+			}
+			if account.IsOpenAISIWC() && scope.valid() {
+				siwcLease = s.newSIWCLease(upstreamConn, handshakeHeaders, scope, sessionID)
+				upstreamConn = siwcLease
+			}
+			s.recordOpenAIProxyTransportSuccessWithLatency(route, time.Since(dialStarted))
 			routeSettled = true
 			route.IsProbe = false
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
@@ -993,7 +1035,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 						effectiveAccount = route.accountView(account)
 						proxyFailoverRetries++
 						s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
-						if updatedFirst, prepErr := prepareFirstClientMessage(route); prepErr == nil {
+						if account.IsOpenAISIWC() {
+							scope = siwcScope(ctx, c, account, token, route.ProxyURL)
+						} else if updatedFirst, prepErr := prepareFirstClientMessage(route); prepErr == nil {
 							if fastUpdated, _, fastErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, capturedSessionModel, updatedFirst); fastErr == nil {
 								updatedFirst = fastUpdated
 							}
@@ -1029,6 +1073,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 			statusCode,
 			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
 		)
+		if account.IsOpenAISIWC() && statusCode == http.StatusTooManyRequests {
+			s.recordSIWCLimit(ctx, account, handshakeHeaders)
+			return NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "Rate limit exceeded", err)
+		}
 		s.handleOpenAIWSDialTransientFailure(ctx, account, capturedSessionModel, dialErr)
 		if statusCode == http.StatusTooManyRequests {
 			s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), capturedSessionModel)
@@ -1128,6 +1176,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 			}
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			isResponseCreate := eventType == "response.create"
+			if account.IsOpenAISIWC() && !isResponseCreate {
+				return nil, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "Expected a response.create frame", nil)
+			}
 			responseCreateAt := time.Time{}
 			acceptedTurn := false
 			if isResponseCreate {
@@ -1157,7 +1208,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 					payload = normalized
 				}
 			}
-			if account.IsOpenAIOAuthLike() && (isResponseCreate || eventType == "session.update") {
+			if account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() && (isResponseCreate || eventType == "session.update") {
 				aliasedBody, reverse, aliased, aliasErr := aliasOpenAIOAuthReservedToolNamesBody(payload)
 				if aliasErr != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, aliasErr.Error(), aliasErr)
@@ -1178,7 +1229,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 				payload = s.guardOpenAICodexWSFrameTurnState(c, account, payload)
 			}
 			if isResponseCreate {
-				if responsesLite {
+				if responsesLite && !account.IsOpenAISIWC() {
 					litePayload, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(payload, account)
 					if liteErr != nil {
 						return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, liteErr.Error(), liteErr)
@@ -1272,6 +1323,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 			//     覆盖（Store(nil)），因为 OpenAI 上游对该帧实际不传
 			//     service_tier 时按 default 处理，billing 应如实反映。
 			if policyErr == nil && blocked == nil && isResponseCreate {
+				if account.IsOpenAISIWC() {
+					var siwcErr error
+					out, siwcErr = prepareSIWCRequest(ctx, c, out, &siwcHistory)
+					if siwcErr != nil {
+						return nil, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, siwcErr.Error(), siwcErr)
+					}
+				}
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame)
 				_, actualModel := usageMeta.turnModels(requestModelForThisFrame)
 				SetOpsUpstreamModel(c, actualModel)
@@ -1331,6 +1389,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
 	failureAccountSideEffectsApplied := false
+	// These callbacks run serially on the upstream relay goroutine. Validate
+	// the client event before the write and keep accounting on the original.
+	var clientWriteUpstreamPayload, siwcClientPayload []byte
 	stagedUpstream := &openAIWSPassthroughPreludeConn{FrameConn: relayUpstreamFrameConn}
 	canRetryClose := func(exit openaiwsv2.RelayExit) bool {
 		return retryAvailable && exit.Stage == "read_upstream" && IsOpenAIWSUpstreamNormalClose(exit.Err) &&
@@ -1427,12 +1488,38 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 				}
 			},
 			AfterClientWrite: func(msgType coderws.MessageType, payload []byte, writeErr error) {
-				if msgType == coderws.MessageText && writeErr == nil {
-					s.noteOpenAICodexTurnStateFromWSEvent(c, account, payload)
-					s.noteOpenAICodexRateLimitsFromWSEvent(ctx, account, payload)
-					eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
-					markOpenAIWSClientVisibleFailure(c, eventType, payload)
+				if (msgType == coderws.MessageText || msgType == coderws.MessageBinary) && writeErr == nil {
+					upstreamPayload := clientWriteUpstreamPayload
+					if upstreamPayload == nil {
+						upstreamPayload = payload
+					}
+					if msgType == coderws.MessageText {
+						s.noteOpenAICodexTurnStateFromWSEvent(c, account, upstreamPayload)
+						s.noteOpenAICodexRateLimitsFromWSEvent(ctx, account, upstreamPayload)
+					}
+					eventType, _, _ := parseOpenAIWSEventEnvelope(upstreamPayload)
+					if account.IsOpenAISIWC() {
+						id := siwcHistory.observe(upstreamPayload)
+						if siwcLease != nil && openAIStreamEventTypeIsTerminal(eventType) {
+							siwcHistory.mu.Lock()
+							var calls siwcSearchCalls
+							if id != "" && siwcHistory.searchEnabled {
+								calls = siwcTerminalSearchCalls(upstreamPayload)
+							}
+							siwcHistory.searchCalls = calls
+							siwcHistory.mu.Unlock()
+							if len(calls) > 0 {
+								siwcLease.stageSearchCalls(calls)
+							}
+							s.parkSIWC(siwcLease, id)
+							if id != "" {
+								s.bindHTTPResponseAccount(ctx, c, account, OpenAIClientResponseID(id))
+							}
+						}
+					}
+					markOpenAIWSClientVisibleFailure(c, eventType, upstreamPayload)
 				}
+				clientWriteUpstreamPayload = nil
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
 					turnLifecycle.finishTerminalWrite(writeErr == nil, clientFrameConn.markTurnCompleted)
 					activeResponseID.Store("")
@@ -1467,12 +1554,32 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 				_ = clientConn.CloseNow()
 			},
 			BeforeWriteClient: func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error {
+				if account.IsOpenAISIWC() && (msgType == coderws.MessageText || msgType == coderws.MessageBinary) {
+					var restoreErr error
+					siwcClientPayload, restoreErr = siwcHistory.restoreSearch(payload)
+					if restoreErr != nil {
+						return restoreErr
+					}
+				}
 				if msgType != coderws.MessageText {
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
+				}
+				if account.IsOpenAISIWC() {
+					if (eventType == "error" || eventType == "response.failed") && siwcInputRejection(payload) {
+						siwcHistory.mu.Lock()
+						stats := siwcHistory.stats
+						siwcHistory.mu.Unlock()
+						logger.FromContext(ctx).Warn("openai.siwc.upstream_rejected", zap.Bool("ws", true), zap.Any("shape", stats))
+					}
+					if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && siwcPlanErrorStatus(payload) == http.StatusTooManyRequests {
+						s.recordSIWCLimit(ctx, account, handshakeHeaders)
+						failureAccountSideEffectsApplied = true
+					}
+					return nil
 				}
 				if (eventType == "error" || eventType == "response.failed") && markOpenAIWSV2PassthroughCyberPolicy(c, payload) {
 					return nil
@@ -1504,6 +1611,23 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 					)
 				}
 				return s.newOpenAIWSRateLimitFailoverError(account, handshakeHeaders, payload, errMsgRaw)
+			},
+			TransformClientPayload: func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) []byte {
+				if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
+					return payload
+				}
+				original := payload
+				if account.IsOpenAISIWC() {
+					payload, siwcClientPayload = siwcClientPayload, nil
+					if payload == nil {
+						return nil
+					}
+				}
+				clientWriteUpstreamPayload = original
+				if account.IsOpenAISIWC() {
+					return siwcPublicPayload(payload)
+				}
+				return payload
 			},
 			OnTrace: func(event openaiwsv2.RelayTraceEvent) {
 				logOpenAIWSV2Passthrough(
