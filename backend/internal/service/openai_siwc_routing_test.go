@@ -66,12 +66,47 @@ func TestSIWCInitialRoute(t *testing.T) {
 	}
 }
 
+type siwcRoutingAccountRepo struct {
+	schedulerTestOpenAIAccountRepo
+}
+
+func (r *siwcRoutingAccountRepo) ListByGroup(_ context.Context, groupID int64) ([]Account, error) {
+	var out []Account
+	for _, a := range r.accounts {
+		if a.IsActive() && a.matchesSchedulingGroup(&groupID) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func siwcRoutingFixture() (*Group, *siwcRoutingAccountRepo) {
+	g := &Group{ID: 75, Name: "siwc-routing", Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true}
+	r := &siwcRoutingAccountRepo{}
+	for _, id := range []int64{1, 2, 3, 4} {
+		r.accounts = append(r.accounts, Account{
+			ID:            id,
+			Name:          "account",
+			Platform:      PlatformOpenAI,
+			Type:          AccountTypeAPIKey,
+			Status:        StatusActive,
+			Schedulable:   true,
+			Priority:      int(id),
+			Concurrency:   1,
+			GroupIDs:      []int64{75},
+			AccountGroups: []AccountGroup{{AccountID: id, GroupID: 75}},
+			Credentials:   map[string]any{"model_mapping": map[string]any{"gpt-5.1": "gpt-5.1"}},
+		})
+	}
+	return g, r
+}
+
 func TestSIWCCompatibilitySelection(t *testing.T) {
 	for _, advanced := range []bool{false, true} {
 		t.Run(strconv.FormatBool(advanced), func(t *testing.T) {
 			t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
-			g, repo := strictFixture()
-			ctx := WithSIWCResponses(context.WithValue(strictContext(g), ctxkey.UserID, int64(42)))
+			g, repo := siwcRoutingFixture()
+			ctx := WithSIWCResponses(context.WithValue(context.WithValue(context.Background(), ctxkey.Group, g), ctxkey.UserID, int64(42)))
 			owner := &repo.accounts[0]
 			owner.Type = AccountTypeOAuth
 			owner.Credentials["oauth_client"] = "siwc"

@@ -172,3 +172,20 @@ func TestSIWCRoutingWebSocket(t *testing.T) {
 		})
 	}
 }
+
+func installWSFixtureKey(t *testing.T, h *OpenAIGatewayHandler, key *service.APIKey) *service.APIKey {
+	t.Helper()
+	repo := newWSGroupPricingAPIKeyRepoStub(1)
+	if key.Group != nil {
+		repo.group = *key.Group
+	}
+	repo.group.ID = *key.GroupID
+	repo.group.Status, repo.group.Hydrated = service.StatusActive, true
+	repo.apiKey = *key
+	repo.apiKey.Key, repo.apiKey.Status = wsGroupPricingKey, service.StatusActive
+	repo.apiKey.UserID = key.User.ID
+	h.apiKeyService = newWSGroupPricingAPIKeyService(repo)
+	loaded, err := h.apiKeyService.GetByKey(context.Background(), wsGroupPricingKey)
+	require.NoError(t, err)
+	return loaded
+}
