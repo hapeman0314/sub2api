@@ -1019,15 +1019,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		usageNode := gjson.GetBytes(body, "usage")
-	if usageNode.Get("cache_read_input_tokens").Type == gjson.Number ||
-		usageNode.Get("cached_tokens").Type == gjson.Number ||
-		usageNode.Get("prompt_tokens_details.cached_tokens").Type == gjson.Number ||
-		usageNode.Get("prompt_cache_hit_tokens").Type == gjson.Number {
-		response.Usage.antiDistillationCacheKnown = true
-	}
-
-	// 兼容 Kimi cached_tokens → cache_read_input_tokens
+		// 兼容 Kimi cached_tokens → cache_read_input_tokens
 		if eventType == "message_start" {
 			if msg, ok := event["message"].(map[string]any); ok {
 				if u, ok := msg["usage"].(map[string]any); ok {

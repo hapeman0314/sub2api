@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
@@ -30,7 +29,7 @@ func (s *OpenAIGatewayService) ObserveGroupAntiDistillationUsage(ctx context.Con
 		return
 	}
 	if startedAt.IsZero() {
-		startedAt, _ = ctx.Value(ctxkey.RequestStartTime).(time.Time)
+		startedAt, _ = ctx.Value(groupAntiDistillationRequestStartKey{}).(time.Time)
 	}
 	if startedAt.IsZero() {
 		startedAt = time.Now().Add(-result.Duration)

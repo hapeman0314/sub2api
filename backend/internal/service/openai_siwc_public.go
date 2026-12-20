@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 // Old diagnostics may contain JSON, including partially escaped identifiers.
@@ -181,4 +183,21 @@ func siwcPublicSSEBody(body []byte) []byte {
 		}
 	}
 	return out.Bytes()
+}
+
+// IsUpstreamErrorPayload reports whether a JSON payload represents an upstream
+// error object or failed Responses event.
+func IsUpstreamErrorPayload(payload []byte, eventType string) bool {
+	if eventType == "error" || eventType == "response.failed" {
+		return true
+	}
+	if !gjson.ValidBytes(payload) {
+		return false
+	}
+	root := gjson.ParseBytes(payload)
+	typ := root.Get("type").String()
+	return typ == "error" || typ == "response.failed" ||
+		(root.Get("error").Exists() && root.Get("error").Type != gjson.Null) ||
+		root.Get("status").String() == "failed" ||
+		(root.Get("response.status").String() == "failed" && root.Get("response.error").Exists())
 }
