@@ -1050,6 +1050,18 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					pendingClientMessages = nil
 					pendingClientMessageBytes = 0
 				}
+				// Bind response-to-account sticky state before writing the terminal
+				// event to the client so an immediate continuation on a new socket
+				// cannot race ahead of post-turn billing/cleanup.
+				if upstreamEventErr == nil && responseID != "" &&
+					(eventType == "response.completed" || eventType == "response.done") &&
+					openAIWSPayloadBoolFromRaw(payload, "generate", true) {
+					if stateStore := s.getOpenAIWSStateStore(); stateStore != nil {
+						groupID := getOpenAIGroupIDFromContext(c)
+						ttl := s.openAIWSResponseStickyTTL()
+						logOpenAIWSBindResponseAccountWarn(groupID, account.ID, responseID, stateStore.BindResponseAccount(ctx, groupID, responseID, account.ID, ttl))
+					}
+				}
 				messages = append(messages, clientMessage)
 				for _, message := range messages {
 					if err := writeClientMessage(message); err != nil {
