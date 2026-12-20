@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -44,9 +45,10 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamOnRoute(
 	account *Account,
 ) (*http.Response, error) {
 	effectiveAccount := route.accountView(account)
+	startedAt := time.Now()
 	resp, err := s.doOpenAIUpstreamOnce(request, route.ProxyURL, effectiveAccount)
 	if err == nil {
-		s.recordOpenAIProxyTransportSuccess(route)
+		s.recordOpenAIProxyTransportSuccessWithLatency(route, time.Since(startedAt))
 		return resp, nil
 	}
 	if route.IsProbe && !shouldTriggerOpenAIProxyTransportFailover(ctx, err) {

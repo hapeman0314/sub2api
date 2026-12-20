@@ -960,11 +960,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 		if err != nil {
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
+		dialStarted := time.Now()
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, route.ProxyURL)
 		cancelDial()
 		if err == nil {
-			s.recordOpenAIProxyTransportSuccess(route)
+			s.recordOpenAIProxyTransportSuccessWithLatency(route, time.Since(dialStarted))
 			routeSettled = true
 			route.IsProbe = false
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
