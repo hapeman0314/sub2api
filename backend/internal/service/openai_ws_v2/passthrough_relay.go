@@ -80,7 +80,10 @@ type RelayOptions struct {
 	FirstMessageType                coderws.MessageType
 	FirstMessageSent                bool
 	StartClientAfterFirstDownstream bool
-	OnUsageParseFailure             func(eventType string, usageRaw string)
+	// BareErrorEndsTurn settles a bare top-level "error" event as a terminal
+	// turn immediately instead of deferring until a follow-up response.failed.
+	BareErrorEndsTurn   bool
+	OnUsageParseFailure func(eventType string, usageRaw string)
 	OnTurnComplete                  func(turn RelayTurnResult)
 	BeforeWriteClient               func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error
 	BeforeClientWrite               func(msgType coderws.MessageType, payload []byte)
@@ -120,6 +123,7 @@ type relayState struct {
 	turnTimingByID          map[string]*relayTurnTiming
 	activeTurn              *relayTurnTiming
 	pendingBareError        *observedUpstreamEvent
+	bareErrorEndsTurn       bool
 	isFirstTokenEvent       func(eventType string, message []byte) bool
 }
 
@@ -186,7 +190,11 @@ func Relay(
 		firstMessageType = coderws.MessageText
 	}
 	startAt := nowFn()
-	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent}
+	state := &relayState{
+		requestModel:      result.RequestModel,
+		bareErrorEndsTurn: options.BareErrorEndsTurn,
+		isFirstTokenEvent: options.IsFirstTokenEvent,
+	}
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
@@ -817,9 +825,11 @@ func observeUpstreamMessage(
 		if observed.responseID == "" {
 			observed.responseID = openAIWSRelayActiveTurnID(state)
 		}
-		pending := observed
-		state.pendingBareError = &pending
-		return observed
+		if !state.bareErrorEndsTurn {
+			pending := observed
+			state.pendingBareError = &pending
+			return observed
+		}
 	}
 	state.pendingBareError = nil
 	return finalizeObservedRelayTerminal(state, observed, now)

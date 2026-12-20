@@ -60,6 +60,10 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesWSURL(account *Account) (stri
 		targetURL = openaiPlatformAPIURL
 	}
 
+	return openAIWSURLFromHTTP(targetURL)
+}
+
+func openAIWSURLFromHTTP(targetURL string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(targetURL))
 	if err != nil {
 		return "", fmt.Errorf("invalid target url: %w", err)
