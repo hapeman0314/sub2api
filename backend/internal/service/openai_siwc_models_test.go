@@ -54,7 +54,8 @@ func TestSIWCModelCatalogSync(t *testing.T) {
 	require.Len(t, catalog.Metadata, 2)
 	require.EqualValues(t, 64000, catalog.Metadata["first"].ContextWindow)
 	require.EqualValues(t, 96000, catalog.Metadata["second"].ContextWindow)
-	saved := repo.updates[UpstreamModelMetadataExtraKey].(UpstreamModelMetadataSnapshot)
+	saved, ok := repo.updates[UpstreamModelMetadataExtraKey].(UpstreamModelMetadataSnapshot)
+	require.True(t, ok)
 	require.Equal(t, catalog.Metadata, saved.Models)
 	require.Len(t, upstream.requests, 1)
 }

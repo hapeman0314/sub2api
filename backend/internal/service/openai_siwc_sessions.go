@@ -43,7 +43,7 @@ func siwcScope(ctx context.Context, c *gin.Context, account *Account, token, pro
 func (k siwcSocketScope) valid() bool { return k.user > 0 && k.key > 0 && k.account > 0 }
 
 var errSIWCContinuation = errors.New("Original connection unavailable or response ID superseded. Resend full input without previous_response_id.") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
-var errSIWCFrameTooLarge = errors.New("Request exceeds the WebSocket message limit. Reduce the input size and retry.")                           //nolint:staticcheck // ST1005: client-facing OpenAI API error message
+var errSIWCFrameTooLarge = errors.New("Request exceeds the WebSocket message limit. Reduce the input size and retry.") //nolint:staticcheck // ST1005: client-facing OpenAI API error message
 
 // Only sockets with an acknowledged terminal response are discoverable. A
 // single mutex serializes checkout against another turn on an attached WS.

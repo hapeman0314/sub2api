@@ -185,7 +185,10 @@ func ResolveSIWCGrant(ctx context.Context, accountID int64, credentials map[stri
 	if !ok || credentials["oauth_client"] != "siwc" {
 		return false, errSIWCRegistration
 	}
-	grant := v.(*pendingSIWCGrant)
+	grant, ok := v.(*pendingSIWCGrant)
+	if !ok {
+		return false, errSIWCRegistration
+	}
 	owner, _ := ctx.Value(ctxkey.UserID).(int64)
 	if owner <= 0 || owner != grant.ownerID || grant.accountID != accountID {
 		return false, errSIWCOwner
