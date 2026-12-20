@@ -173,7 +173,13 @@ func wsLeaseRefreshDelay(retry bool, remaining time.Duration) time.Duration {
 	if remaining <= 0 {
 		return 10 * time.Millisecond
 	}
-	return max(min(remaining, delay), 10*time.Millisecond)
+	if remaining < delay {
+		delay = remaining
+	}
+	if delay < 10*time.Millisecond {
+		return 10 * time.Millisecond
+	}
+	return delay
 }
 
 // refresh confirms the lease is still owned. A missing member is an immediate

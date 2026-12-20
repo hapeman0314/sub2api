@@ -13,8 +13,10 @@ import (
 type concurrencyCacheMock struct {
 	acquireUserSlotFn     func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error)
 	acquireAccountSlotFn  func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error)
+	releaseAccountSlotFn  func(ctx context.Context, accountID int64, requestID string) error
 	acquireIngressLeaseFn func(ctx context.Context, apiKeyID int64, maxConnections int, leaseID string) (bool, error)
 	releaseIngressLeaseFn func(ctx context.Context, apiKeyID int64, leaseID string) error
+	accountWaiting        int32
 	releaseUserCalled     int32
 	releaseAccountCalled  int32
 	releaseIngressCalled  int32
@@ -29,6 +31,9 @@ func (m *concurrencyCacheMock) AcquireAccountSlot(ctx context.Context, accountID
 
 func (m *concurrencyCacheMock) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
 	atomic.AddInt32(&m.releaseAccountCalled, 1)
+	if m.releaseAccountSlotFn != nil {
+		return m.releaseAccountSlotFn(ctx, accountID, requestID)
+	}
 	return nil
 }
 
@@ -45,15 +50,17 @@ func (m *concurrencyCacheMock) GetAccountConcurrencyBatch(ctx context.Context, a
 }
 
 func (m *concurrencyCacheMock) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+	atomic.AddInt32(&m.accountWaiting, 1)
 	return true, nil
 }
 
 func (m *concurrencyCacheMock) DecrementAccountWaitCount(ctx context.Context, accountID int64) error {
+	atomic.AddInt32(&m.accountWaiting, -1)
 	return nil
 }
 
 func (m *concurrencyCacheMock) GetAccountWaitingCount(ctx context.Context, accountID int64) (int, error) {
-	return 0, nil
+	return int(atomic.LoadInt32(&m.accountWaiting)), nil
 }
 
 func (m *concurrencyCacheMock) AcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {

@@ -2196,6 +2196,9 @@ type openAIResponsesWSUsageLogCase struct {
 	midPayload                string
 	secondPayload             string
 	userAgent                 *string
+	clientHeaders             map[string]string
+	rawRelay                  bool
+	cpr                       bool
 	ingressMode               string
 	channelMapping            map[string]string
 	billingModelSource        string
@@ -2222,6 +2225,7 @@ type openAIResponsesWSUsageLogResult struct {
 	logs                 []*service.UsageLog
 	upstreamFirstPayload []byte
 	upstreamPayloads     [][]byte
+	upstreamHeader       http.Header
 	clientEvents         [][]byte
 }
 
@@ -3231,8 +3235,13 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	}
 	upstreamPayloadCh := make(chan []byte, turnCount)
 	upstreamErrCh := make(chan error, 1)
+	upstreamHeaderCh := make(chan http.Header, 1)
 	var channelSvc *service.ChannelService
 	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case upstreamHeaderCh <- r.Header.Clone():
+		default:
+		}
 		if tc.accountPlatform == service.PlatformGrok {
 			payload, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -3313,6 +3322,12 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	}
 	if tc.accountPlatform != "" {
 		account.Platform = tc.accountPlatform
+	}
+	if tc.cpr {
+		account.Type = service.AccountTypeCPR
+	}
+	if tc.rawRelay {
+		account.Extra["openai_raw_relay"] = true
 	}
 	account.RateMultiplier = tc.accountRateMultiplier
 	if strings.TrimSpace(tc.ingressMode) != "" {
@@ -3431,6 +3446,9 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	headers := http.Header{}
 	if tc.userAgent != nil {
 		headers.Set("User-Agent", *tc.userAgent)
+	}
+	for k, v := range tc.clientHeaders {
+		headers.Set(k, v)
 	}
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
 	clientConn, _, err := coderws.Dial(
@@ -3568,11 +3586,18 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		t.Fatal("等待上游 WebSocket 结束超时")
 	}
 
+	var upstreamHeader http.Header
+	select {
+	case upstreamHeader = <-upstreamHeaderCh:
+	default:
+	}
+
 	return openAIResponsesWSUsageLogResult{
 		log:                  usageLogs[0],
 		logs:                 usageLogs,
 		upstreamFirstPayload: upstreamPayloads[0],
 		upstreamPayloads:     upstreamPayloads,
+		upstreamHeader:       upstreamHeader,
 		clientEvents:         clientEvents,
 	}
 }
