@@ -244,7 +244,7 @@ func monitorAccountQuotaCapability(account *Account) error {
 		}
 		return ErrChannelMonitorAccountNotSupportable
 	case PlatformOpenAI:
-		if account.Type == AccountTypeOAuth {
+		if account.Type == AccountTypeOAuth || account.IsCPR() {
 			return nil
 		}
 		return ErrChannelMonitorAccountNotSupportable

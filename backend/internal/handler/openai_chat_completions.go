@@ -80,9 +80,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
+	var reasoningPolicyErr error
 	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
-		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
-		return
+		// CPR owns reasoning effort policy; defer rejection until the selected account is known.
+		reasoningPolicyErr = err
 	} else if changed {
 		body = cappedBody
 	}
@@ -248,6 +249,15 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}
+		if reasoningPolicyErr != nil && !account.IsCPR() {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			respondOpenAIReasoningEffortPolicyError(c, reasoningPolicyErr, func(cc *gin.Context, status int, code, message string) {
+				h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+			})
+			return
+		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		_ = scheduleDecision
@@ -256,14 +266,16 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		// composite 账号池请求的组 effort 策略在账号选定后按账号平台补齐；
 		// 放在槽位获取前，deny/over-limit 可直接终止而不占槽。
 		poolPolicyBody := body
-		if cappedBody, changed, err := applyCompositePoolReasoningEffortPolicyForSelectedAccount(c, apiKey, account, body); err != nil {
-			releaseCompositePoolSelection(selection)
-			respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
-				h.handleStreamingAwareError(cc, status, code, message, streamStarted)
-			})
-			return
-		} else if changed {
-			poolPolicyBody = cappedBody
+		if !account.IsCPR() {
+			if cappedBody, changed, err := applyCompositePoolReasoningEffortPolicyForSelectedAccount(c, apiKey, account, body); err != nil {
+				releaseCompositePoolSelection(selection)
+				respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
+					h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+				})
+				return
+			} else if changed {
+				poolPolicyBody = cappedBody
+			}
 		}
 
 		// composite 账号池 per-attempt 平台策略：对实际选中平台补做 user×platform

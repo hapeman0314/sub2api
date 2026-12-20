@@ -272,7 +272,7 @@ func normalizeOpenAIResponsesLitePayloadForAccount(body []byte, account *Account
 	if account == nil || !account.IsOpenAI() {
 		return body, false, nil
 	}
-	if account.IsOpenAIOAuthLike() {
+	if account.TargetsChatGPTCodexUpstream() {
 		return normalizeOpenAIResponsesLiteToolsPayload(body)
 	}
 	return normalizeOpenAIResponsesLiteParallelToolCallsPayload(body)

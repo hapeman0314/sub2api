@@ -750,6 +750,17 @@ func (s *OpenAIGatewayService) ForwardImages(
 	parsed *OpenAIImagesRequest,
 	channelMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	if account.IsCPR() {
+		beginUpstreamResponseModelObservation(c)
+		result, err := s.forwardOpenAIRawRelay(ctx, c, account, body)
+		if result != nil && parsed != nil {
+			result.Model = parsed.Model
+			result.Stream = parsed.Stream
+			result.ImageSize = parsed.SizeTier
+			result.ImageInputSize = parsed.Size
+		}
+		return result, err
+	}
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
@@ -969,6 +980,9 @@ func (s *OpenAIGatewayService) buildOpenAIImagesRequest(
 		targetURL = openAIImagesEditsURL
 	}
 	baseURL := account.GetOpenAIBaseURL()
+	if baseURL == "" && account.Type == AccountTypeCPR {
+		return nil, errors.New("cpr account requires credentials.base_url")
+	}
 	if baseURL != "" {
 		validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 		if err != nil {

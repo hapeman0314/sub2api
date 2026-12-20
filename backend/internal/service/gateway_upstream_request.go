@@ -766,7 +766,7 @@ func (s *GatewayService) evaluateBetaPolicy(ctx context.Context, betaHeader stri
 	isBedrock := account.IsBedrock()
 	var result betaPolicyResult
 	for _, rule := range settings.Rules {
-		if !betaPolicyScopeMatches(rule.Scope, isOAuth, isBedrock) {
+		if !betaPolicyScopeMatches(rule.Scope, isOAuth, isBedrock, false) {
 			continue
 		}
 		effectiveAction, effectiveErrMsg := resolveRuleAction(rule, model)
@@ -827,16 +827,18 @@ func (s *GatewayService) getBetaPolicyFilterSet(ctx context.Context, c *gin.Cont
 }
 
 // betaPolicyScopeMatches checks whether a rule's scope matches the current account type.
-func betaPolicyScopeMatches(scope string, isOAuth bool, isBedrock bool) bool {
+func betaPolicyScopeMatches(scope string, isOAuth bool, isBedrock bool, isCPR bool) bool {
 	switch scope {
 	case BetaPolicyScopeAll:
 		return true
 	case BetaPolicyScopeOAuth:
 		return isOAuth
 	case BetaPolicyScopeAPIKey:
-		return !isOAuth && !isBedrock
+		return !isOAuth && !isBedrock && !isCPR
 	case BetaPolicyScopeBedrock:
 		return isBedrock
+	case OpenAIFastPolicyScopeCPR:
+		return isCPR
 	default:
 		return true // unknown scope → match all (fail-open)
 	}
@@ -952,7 +954,7 @@ func (s *GatewayService) checkBetaPolicyBlockForTokens(ctx context.Context, toke
 		if effectiveAction != BetaPolicyActionBlock {
 			continue
 		}
-		if !betaPolicyScopeMatches(rule.Scope, isOAuth, isBedrock) {
+		if !betaPolicyScopeMatches(rule.Scope, isOAuth, isBedrock, false) {
 			continue
 		}
 		if _, present := tokenSet[rule.BetaToken]; present {

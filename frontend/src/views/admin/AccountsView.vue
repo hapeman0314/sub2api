@@ -360,6 +360,14 @@
                 </span>
               </div>
               <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
+              <div
+                v-if="cprOutboundProxy(row)"
+                class="flex items-center gap-1 text-xs"
+                data-testid="account-cpr-outbound"
+              >
+                <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.cprOutbound') }}</span>
+                <span class="font-mono text-gray-700 dark:text-gray-300">{{ cprOutboundProxy(row) }}</span>
+              </div>
               <div v-if="row.proxy && row.proxy.expires_at" class="flex items-center gap-2 text-xs">
                 <span class="text-gray-600 dark:text-gray-300">{{ formatDateTime(row.proxy.expires_at) }}</span>
                 <span :class="proxyExpiryBadge(row.proxy)">{{ proxyExpiryText(row.proxy) }}</span>
@@ -585,6 +593,8 @@ import { sanitizeUrl } from '@/utils/url'
 import { getFloatingPanelPosition } from '@/utils/floatingPanel'
 import { formatMultiplier } from '@/utils/formatters'
 import { supportsDubiasProbe } from '@/utils/dubiasProbe'
+import { cprOutboundProxy } from '@/utils/cprResetRequest'
+import { isOpenAICodexUsageAccount } from '@/utils/accountUsageRefresh'
 import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
 
 const { t } = useI18n()
@@ -855,7 +865,7 @@ const accountSupportsBatchUsage = (account: Account) => {
   }
   if (account.platform === 'gemini') return true
   if (account.platform === 'antigravity') return account.type === 'oauth'
-  if (account.platform === 'openai') return account.type === 'oauth'
+  if (account.platform === 'openai') return isOpenAICodexUsageAccount(account)
   if (account.platform === 'grok') return account.type === 'oauth'
   return false
 }
@@ -1809,7 +1819,11 @@ function getAccountPlanType(row: any): string | undefined {
       row.parent_plan_type
     )
   }
-  return firstNonBlankString(row.credentials?.plan_type, row.parent_plan_type)
+  return firstNonBlankString(
+    row.credentials?.plan_type,
+    row.type === 'cpr' ? (row.extra as Record<string, any> | undefined)?.cpr_plan_type : undefined,
+    row.parent_plan_type
+  )
 }
 
 function getOpenAIAuthMode(row: any): string | undefined {
@@ -1857,7 +1871,7 @@ function accountHomepageUrl(row: Account): string {
 type OpenAICompactBadgeState = 'active' | 'blocked' | 'auto'
 
 function getOpenAICompactState(row: any): OpenAICompactBadgeState | null {
-  if (row.platform !== 'openai' || (row.type !== 'oauth' && row.type !== 'apikey')) return null
+  if (row.platform !== 'openai' || !['oauth', 'apikey', 'cpr'].includes(row.type)) return null
   const extra = row.extra as Record<string, unknown> | undefined
   const mode = typeof extra?.openai_compact_mode === 'string' ? extra.openai_compact_mode : 'auto'
   if (mode === 'force_on') return 'active'

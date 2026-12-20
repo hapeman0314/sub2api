@@ -71,6 +71,8 @@ var schedulerNeutralExtraKeys = map[string]struct{}{
 	"codex_referral_snapshot":    {},
 	"grok_billing_snapshot":      {},
 	"session_window_utilization": {},
+	"cpr_outbound_proxy":         {},
+	"cpr_account_snapshot":       {},
 }
 
 const postgresParameterBatchSize = 50000

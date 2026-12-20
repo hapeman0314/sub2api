@@ -675,6 +675,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 			// 回落它会把第三方 key 明文发到 api.openai.com。
 			return nil, fmt.Errorf("account %d has no openai responses base url", account.ID)
 		}
+	case AccountTypeCPR:
+		validatedURL, err := s.validatedCPRBaseURL(account)
+		if err != nil {
+			return nil, err
+		}
+		targetURL = buildOpenAIResponsesURL(validatedURL)
 	}
 	targetURL = appendOpenAIResponsesRequestPathSuffix(targetURL, openAIResponsesRequestPathSuffix(c))
 

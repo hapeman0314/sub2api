@@ -623,7 +623,7 @@ func grokQuotaSnapshotStaleForPause(snapshot *xai.QuotaSnapshot, now time.Time) 
 }
 
 func shouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *Account) (bool, openAIQuotaAutoPauseDecision) {
-	if account == nil || !account.IsOpenAI() {
+	if account == nil || !account.IsOpenAI() || account.IsCPR() {
 		return false, openAIQuotaAutoPauseDecision{}
 	}
 	// codex/images 只消耗生图额度，不受 5h/7d 文字额度的自动暂停影响。

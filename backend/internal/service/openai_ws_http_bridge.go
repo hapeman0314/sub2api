@@ -100,6 +100,9 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeEnabled() bool {
 // OpenAIWSNeedsBridgeReader starts a session reader before admission. The
 // actual bridge decision remains in ingress, after request normalization.
 func (s *OpenAIGatewayService) OpenAIWSNeedsBridgeReader(account *Account, frame []byte, parent string) bool {
+	if account.UsesOpenAIRawRelay() {
+		return false
+	}
 	if s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled &&
 		account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault) == OpenAIWSIngressModeHTTPBridge {
 		return true

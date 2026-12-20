@@ -992,3 +992,133 @@ func TestAdminGroupOfficialResetSync_CRUDValidationAndLifecycle(t *testing.T) {
 	_, err = settingRepo.GetValue(ctx, subscriptionOfficialResetStateKey(created.ID))
 	require.ErrorIs(t, err, ErrSettingNotFound)
 }
+
+type officialResetCPRProberStub struct {
+	mu           sync.Mutex
+	states       []*CPRAccountState
+	fetchCalls   int
+	refreshCalls int
+}
+
+func (p *officialResetCPRProberStub) FetchAccountState(_ context.Context, _ *Account) (*CPRAccountState, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	idx := p.fetchCalls
+	p.fetchCalls++
+	if len(p.states) == 0 {
+		return nil, nil
+	}
+	if idx >= len(p.states) {
+		idx = len(p.states) - 1
+	}
+	return p.states[idx], nil
+}
+
+func (p *officialResetCPRProberStub) RefreshQuota(_ context.Context, _ *Account) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refreshCalls++
+	return nil
+}
+
+func TestOfficialResetSync_CPRAccountNotificationAndActiveTickProbe(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 3}
+
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	groupID := int64(5099)
+	t0 := now.Add(2 * time.Hour)
+	t1 := t0.Add(7 * 24 * time.Hour)
+
+	cprAccount := &Account{
+		ID:       91,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_91",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_91",
+				SevenDay:  &UsageProgress{Utilization: 42, ResetsAt: &t0},
+			},
+		},
+	}
+	require.True(t, isEligibleOfficialResetAccount(cprAccount))
+	require.False(t, isEligibleOfficialResetAccount(&Account{ID: 92, Platform: PlatformAnthropic, Type: AccountTypeCPR, Status: StatusActive}))
+	require.False(t, isEligibleOfficialResetAccount(&Account{ID: 93, Platform: PlatformOpenAI, Type: AccountTypeCPR, Status: StatusDisabled}))
+
+	accountRepo.putAccount(cprAccount, groupID)
+
+	// 1. Enabling policy seeds baseline from CPR snapshot's 7d resets_at.
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, accountRepo, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetDaily:  true,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+
+	seededState, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, t0.Format(time.RFC3339), seededState.ObservedResetAt["91"])
+
+	// 2. Active tick after t0 probes CPR, calls RefreshQuota because the first cached
+	// snapshot is still stale (<= now), persists the rolled-over snapshot, and resets subscriptions.
+	now = t0.Add(5 * time.Minute)
+	prober := &officialResetCPRProberStub{
+		states: []*CPRAccountState{
+			{
+				AccountID:    "acct_cpr_91",
+				FetchedAt:    now,
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        100,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            t0.Unix(),
+					},
+				},
+			},
+			{
+				AccountID:    "acct_cpr_91",
+				FetchedAt:    now,
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        0,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            t1.Unix(),
+					},
+				},
+			},
+		},
+	}
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer.SetCPRQuotaProber(prober)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	syncer.runActiveTick(ctx)
+
+	require.Equal(t, 1, prober.refreshCalls, "stale CPR 7d window must trigger RefreshQuota")
+	require.Equal(t, 2, prober.fetchCalls, "syncer must re-fetch CPR state after RefreshQuota")
+	require.Len(t, target.calls, 1)
+	require.Equal(t, officialResetCall{GroupID: groupID, ResetDaily: true, ResetWeekly: true}, target.calls[0])
+
+	// 3. Notification path also triggers when CPR snapshot advances again after cooldown.
+	now = now.Add(25 * time.Hour)
+	t2 := t1.Add(7 * 24 * time.Hour)
+	cprAccount.Extra[CPRAccountSnapshotExtraKey] = &CPRAccountSnapshot{
+		AccountID: "acct_cpr_91",
+		SevenDay:  &UsageProgress{Utilization: 5, ResetsAt: &t2},
+	}
+	accountRepo.putAccount(cprAccount, groupID)
+
+	require.NoError(t, syncer.handleAccountNotification(ctx, cprAccount.ID))
+	require.Len(t, target.calls, 2)
+}

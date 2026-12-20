@@ -295,6 +295,9 @@ func (a *Account) IsOAuth() bool {
 func (a *Account) IsPrivacySet() bool {
 	switch a.Platform {
 	case PlatformOpenAI:
+		if a.Type == AccountTypeCPR {
+			return true
+		}
 		return a.getExtraString("privacy_mode") == PrivacyModeTrainingOff
 	case PlatformAntigravity:
 		return a.getExtraString("privacy_mode") == AntigravityPrivacySet
@@ -1081,7 +1084,7 @@ func (a *Account) isModelMappingSupported(requestedModel string) bool {
 	}
 	mapping := a.GetModelMapping()
 	if len(mapping) == 0 {
-		if a.IsOpenAIOAuth() {
+		if a.IsOpenAIOAuth() || a.IsCPR() {
 			return isOpenAIOAuthServableModel(requestedModel)
 		}
 		if a.Platform == PlatformDeepseek {
@@ -1644,11 +1647,28 @@ func (a *Account) UsesOpenAICodexProtocol() bool {
 	return a != nil && (a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike())
 }
 
+// TargetsChatGPTCodexUpstream 表示这个账号的请求最终会落到 ChatGPT 的 Codex
+// 后端：oauth / setup-token 直连，cpr 经 codex-proxy-rs 中继。
+func (a *Account) TargetsChatGPTCodexUpstream() bool {
+	return a.IsOpenAIOAuthLike() || a.IsCPR()
+}
+
 func (a *Account) IsOpenAIChatGPTSubscription() bool {
+	if a.IsCPR() {
+		plan := a.GetCredential("plan_type")
+		if strings.TrimSpace(plan) == "" {
+			plan = a.GetExtraString(CPRPlanTypeExtraKey)
+		}
+		return isOpenAIChatGPTSubscriptionPlan(plan)
+	}
 	if !a.IsOpenAIOAuth() {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(a.GetCredential("plan_type"))) {
+	return isOpenAIChatGPTSubscriptionPlan(a.GetCredential("plan_type"))
+}
+
+func isOpenAIChatGPTSubscriptionPlan(planType string) bool {
+	switch strings.ToLower(strings.TrimSpace(planType)) {
 	case "", "free", "abnormal":
 		return false
 	default:
@@ -1681,6 +1701,9 @@ func (a *Account) GetOpenAIBaseURL() string {
 				return strings.TrimSpace(baseURL)
 			}
 		}
+	}
+	if a.Type == AccountTypeCPR {
+		return strings.TrimSpace(a.GetCredential(cprCredentialBaseURL))
 	}
 	if a.Type == AccountTypeAPIKey || a.Type == AccountTypeUpstream {
 		if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
@@ -2152,10 +2175,9 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		capability = OpenAIEndpointCapabilityChatCompletions
 	case OpenAIEndpointCapabilityAlphaSearch:
 		// alpha/search 的转发按账号类型分流：OAuth/PAT 走
-		// chatgpt.com/backend-api/codex/alpha/search，API key 走
-		// {base_url}/v1/alpha/search（见 openAIAlphaSearchURL），两类账号
-		// 都可承接独立搜索请求。上游不支持该端点时由转发层 failover 兜底。
-		if a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey {
+		// chatgpt.com/backend-api/codex/alpha/search，API key / CPR 走
+		// {base_url}/v1/alpha/search（见 openAIAlphaSearchURL）。
+		if a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey && a.Type != AccountTypeCPR {
 			return false
 		}
 	case OpenAIEndpointCapabilityEmbeddings:
@@ -2301,7 +2323,8 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 	case OpenAIImagesCapabilityAPIKey:
 		return a.Type == AccountTypeAPIKey
 	case OpenAIImagesCapabilityBasic, OpenAIImagesCapabilityNative:
-		return a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken || a.Type == AccountTypeAPIKey
+		return a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken ||
+			a.Type == AccountTypeAPIKey || a.Type == AccountTypeCPR
 	default:
 		return true
 	}
@@ -2378,6 +2401,9 @@ func (a *Account) IsOpenAIPassthroughEnabled() bool {
 	if a == nil || !a.IsOpenAI() || a.Extra == nil {
 		return false
 	}
+	if a.IsCPR() {
+		return false
+	}
 	if enabled, ok := a.Extra["openai_passthrough"].(bool); ok {
 		return enabled
 	}
@@ -2409,6 +2435,9 @@ func (a *Account) IsOpenAIPassthroughModelFilterEnabled() bool {
 // 2. 分类型字段缺失时，回退兼容字段
 func (a *Account) IsOpenAIResponsesWebSocketV2Enabled() bool {
 	if a == nil || !a.IsOpenAI() || a.Extra == nil {
+		return false
+	}
+	if a.IsCPR() {
 		return false
 	}
 	if a.IsOpenAIOAuthLike() {

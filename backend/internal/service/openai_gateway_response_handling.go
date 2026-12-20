@@ -260,7 +260,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	clientOutputStarted := false
-	codexFailureTerminal := account != nil && account.IsOpenAIOAuthLike()
+	codexFailureTerminal := openAICodexFailureTerminal(account)
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamEarlyErr error
 	terminalFailurePending := false
@@ -2761,4 +2761,10 @@ func (s *OpenAIGatewayService) replaceModelInSSEBody(body, fromModel, toModel st
 		lines[i] = s.replaceModelInSSELine(line, fromModel, toModel)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// openAICodexFailureTerminal 判定流里的 error / response.failed 是否按 ChatGPT
+// Codex 后端的终态语义处理（oauth 直连与 cpr 中继同源）。
+func openAICodexFailureTerminal(account *Account) bool {
+	return account != nil && account.TargetsChatGPTCodexUpstream()
 }

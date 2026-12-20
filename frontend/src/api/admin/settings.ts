@@ -1515,7 +1515,7 @@ export async function updateRectifierSettings(
 export interface OpenAIFastPolicyRule {
   service_tier: "all" | "priority" | "flex" | "ultrafast" | "missing";
   action: "pass" | "filter" | "block" | "force_priority";
-  scope: "all" | "oauth" | "apikey" | "bedrock";
+  scope: "all" | "oauth" | "apikey" | "bedrock" | "cpr";
   user_ids?: number[];
   error_message?: string;
   model_whitelist?: string[];

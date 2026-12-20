@@ -54,6 +54,8 @@ func (s *OpenAIGatewayService) buildOpenAIResponsesWSURL(account *Account) (stri
 			}
 			targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
 		}
+	case AccountTypeCPR:
+		return "", errors.New("cpr account does not support native OpenAI WS v2")
 	default:
 		targetURL = openaiPlatformAPIURL
 	}

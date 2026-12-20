@@ -1366,6 +1366,12 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 			return "", "", errors.New("api_key not found in credentials")
 		}
 		return apiKey, "apikey", nil
+	case AccountTypeCPR:
+		clientKey := account.GetCPRClientKey()
+		if clientKey == "" {
+			return "", "", errors.New("api_key not found in credentials")
+		}
+		return clientKey, "apikey", nil
 	default:
 		return "", "", fmt.Errorf("unsupported account type: %s", account.Type)
 	}

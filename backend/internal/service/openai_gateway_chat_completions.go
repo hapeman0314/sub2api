@@ -96,6 +96,10 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	if account.IsCPR() {
+		beginUpstreamResponseModelObservation(c)
+		return s.forwardOpenAIRawRelay(ctx, c, account, body)
+	}
 	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
 }
 

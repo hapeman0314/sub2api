@@ -227,7 +227,7 @@ func validateBulkOpenAISettingsTargets(
 
 func supportsOpenAILongContextBilling(accountType string) bool {
 	switch accountType {
-	case AccountTypeOAuth, AccountTypeSetupToken, AccountTypeAPIKey:
+	case AccountTypeOAuth, AccountTypeSetupToken, AccountTypeAPIKey, AccountTypeCPR:
 		return true
 	default:
 		return false

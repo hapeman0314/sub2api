@@ -47,7 +47,7 @@ func shouldFlattenOpenAIResponsesNamespaces(
 	passthroughEnabled bool,
 	compactPath bool,
 ) bool {
-	if account == nil || !account.IsOpenAIOAuthLike() {
+	if account == nil || !account.TargetsChatGPTCodexUpstream() {
 		return false
 	}
 	if !compactPath && !account.IsOpenAIResponsesFlattenNamespacesEnabled() {
@@ -63,7 +63,7 @@ func shouldFlattenOpenAIResponsesNamespaces(
 // namespaces for OpenAI OAuth and API Key HTTP forwarding. Native WSv2 keeps
 // namespaces because that protocol supports them and does not restore payloads.
 func shouldStripOpenAIResponsesInputNamespaces(account *Account, transport OpenAIUpstreamTransport, passthroughEnabled bool) bool {
-	if account == nil || (!account.IsOpenAIOAuthLike() && !account.IsOpenAIApiKey()) {
+	if account == nil || (!account.TargetsChatGPTCodexUpstream() && !account.IsOpenAIApiKey()) {
 		return false
 	}
 	if transport == OpenAIUpstreamTransportResponsesWebsocketV2 && !passthroughEnabled {
@@ -103,7 +103,7 @@ func shouldKeepOpenAIResponsesToolCallNamespaces(
 	if account.IsOpenAIApiKey() {
 		return hasOpenAIResponsesNamespaceToolDeclaration(body)
 	}
-	if !account.IsOpenAIOAuthLike() {
+	if !account.TargetsChatGPTCodexUpstream() {
 		return false
 	}
 	return !shouldFlattenOpenAIResponsesNamespaces(account, transport, passthroughEnabled, compactPath)
@@ -185,7 +185,7 @@ func shouldKeepOpenAIResponsesExternalMessageNamespaces(
 	if account.IsOpenAIApiKey() {
 		return true
 	}
-	if !account.IsOpenAIOAuthLike() {
+	if !account.TargetsChatGPTCodexUpstream() {
 		return false
 	}
 	return !shouldFlattenOpenAIResponsesNamespaces(account, transport, passthroughEnabled, compactPath)

@@ -177,6 +177,9 @@ func (s *OpenAIGatewayService) openAIChatCompletionsTargetURL(account *Account) 
 			// 明文发到 api.openai.com。
 			return "", fmt.Errorf("account %d has no openai base url", account.ID)
 		}
+		if account.Type == AccountTypeCPR {
+			return "", errors.New("cpr account requires credentials.base_url")
+		}
 		baseURL = "https://api.openai.com"
 	}
 	validatedURL, err := s.validateUpstreamBaseURL(baseURL)

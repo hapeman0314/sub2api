@@ -86,7 +86,7 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
 	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) && !errors.Is(err, service.ErrOpenAIWSLocalCapacity) &&
 		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err) &&
-		!service.IsOpenAIWSUpstreamNormalClose(err)
+		!service.IsOpenAIWSUpstreamNormalClose(err) && !errors.Is(err, service.ErrOpenAIRawRelayNotAccountFault)
 }
 
 // openAIWSIngressEndedByClient reports whether a finished ingress WebSocket turn
@@ -517,12 +517,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	ingressBodyChanged := false
+	var reasoningPolicyErr error
 	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequestWithFields(
 		c, apiKey, body, reqModel,
 		ingressFields.ReasoningEffort, ingressFields.ReasoningEffortTop, ingressFields.OutputConfigEffort,
 	); err != nil {
-		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
-		return
+		// The selected account is not known yet. CPR owns effort policy; keep
+		// the rejection for local upstreams without denying CPR requests here.
+		reasoningPolicyErr = err
 	} else if changed {
 		body = cappedBody
 		ingressBodyChanged = true
@@ -914,7 +916,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 仅实际 openai 平台账号要求 API-key 才支持 HTTP continuation；
 		// pool 请求的 requestPlatform 归一化恒为 openai，不得作为判据
 		// （否则 sticky 命中的 CN/OpenCode 账号会被误排除）。
-		if previousResponseID != "" && account.Platform == service.PlatformOpenAI && !account.IsOpenAIApiKey() {
+		if previousResponseID != "" && account.Platform == service.PlatformOpenAI && !account.IsOpenAIApiKey() && !account.UsesOpenAIRawRelay() {
 			// The public Responses HTTP API supports previous_response_id on API-key
 			// accounts. OAuth/SetupToken upstreams do not, so keep searching instead
 			// of silently deleting continuation state from a mixed account pool.
@@ -940,6 +942,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}
+		if reasoningPolicyErr != nil && !account.IsCPR() {
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			respondOpenAIReasoningEffortPolicyError(c, reasoningPolicyErr, func(cc *gin.Context, status int, code, message string) {
+				h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+			})
+			return
+		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
@@ -948,14 +959,16 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 放在槽位获取前，deny/over-limit 可直接终止而不占槽。canonical
 		// forwardBody 保持不可变，策略结果只用于本次尝试的派生。
 		poolPolicyBody := forwardBody
-		if cappedBody, changed, err := applyCompositePoolReasoningEffortPolicyForSelectedAccount(c, apiKey, account, forwardBody); err != nil {
-			releaseCompositePoolSelection(selection)
-			respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
-				h.handleStreamingAwareError(cc, status, code, message, streamStarted)
-			})
-			return
-		} else if changed {
-			poolPolicyBody = cappedBody
+		if !account.IsCPR() {
+			if cappedBody, changed, err := applyCompositePoolReasoningEffortPolicyForSelectedAccount(c, apiKey, account, forwardBody); err != nil {
+				releaseCompositePoolSelection(selection)
+				respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
+					h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+				})
+				return
+			} else if changed {
+				poolPolicyBody = cappedBody
+			}
 		}
 
 		// composite 账号池 per-attempt 平台策略：对实际选中平台补做 user×platform
@@ -1236,7 +1249,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					reqLog.Warn("openai.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
-				if !shouldSkipOpenAIAccountFailureReport(c, err) {
+				if !shouldSkipOpenAIAccountFailureReport(c, err) && !errors.Is(err, service.ErrOpenAIRawRelayNotAccountFault) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -4303,6 +4316,11 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
 		return
 	}
+	if failoverErr.RawRelayResponse {
+		// 原样中继：换号耗尽就把最后一个上游的响应原样交给客户端，等同直连上游。
+		service.WriteOpenAIRawRelayUpstreamResponse(c, failoverErr.StatusCode, failoverErr.ResponseHeaders, failoverErr.ResponseBody)
+		return
+	}
 	applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
 		// An operator-configured passthrough rule wins over the built-in body
@@ -4832,6 +4850,10 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 	message := "upstream websocket proxy failed"
 	closeStatus := coderws.StatusInternalError
 
+	if failoverErr != nil && failoverErr.RawRelayResponse {
+		// 原样中继：把最后一次的上游错误（已是客户端能认的错误帧）原样发出，关闭码照下面映射。
+		service.WriteOpenAIRawRelayWSError(c, conn, failoverErr.ResponseBody)
+	}
 	if failoverErr != nil {
 		if reason := strings.TrimSpace(string(failoverErr.Reason)); reason != "" {
 			errorCode = reason

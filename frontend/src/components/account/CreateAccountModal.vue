@@ -479,8 +479,45 @@
             </div>
           </button>
 
+          <button
+            type="button"
+            @click="accountCategory = 'cpr'"
+            :class="[
+              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              accountCategory === 'cpr'
+                ? 'border-orange-500 bg-orange-50 dark:bg-orange-900/20'
+                : 'border-gray-200 hover:border-orange-300 dark:border-dark-600 dark:hover:border-orange-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                accountCategory === 'cpr'
+                  ? 'bg-orange-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="key" size="sm" />
+            </div>
+            <div>
+              <span class="block text-sm font-medium text-gray-900 dark:text-white">CPR</span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.cpr.typeHint') }}</span>
+            </div>
+          </button>
+
         </div>
       </div>
+
+      <!-- CPR 中继：一个账号对应 CPR 里的一个 OpenAI 账号（单账号分组 + 专属 client key）。 -->
+      <CPRConnectionForm
+        v-if="form.platform === 'openai' && accountCategory === 'cpr'"
+        v-model:base-url="cprBaseUrl"
+        v-model:admin-key="cprAdminApiKey"
+        v-model:admin-base-url="cprAdminBaseUrl"
+        v-model:account-id="cprAccountId"
+        @selected="onCPRSelected"
+        @invalidated="cprConnected = false"
+      />
 
       <!-- Account Type Selection (Grok) -->
       <div v-if="form.platform === 'grok'">
@@ -3443,7 +3480,7 @@
 
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
-        v-if="form.platform === 'openai'"
+        v-if="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -4513,6 +4550,8 @@ import {
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
+import CPRConnectionForm from './CPRConnectionForm.vue'
+import type { CPRConnectAccount } from '@/types'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -4698,7 +4737,7 @@ interface TempUnschedRuleForm {
 // State
 const step = ref(1)
 const submitting = ref(false)
-const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account'>('oauth-based') // UI selection for account category
+const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account' | 'cpr'>('oauth-based') // UI selection for account category
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
@@ -4979,6 +5018,9 @@ const upstreamGroupSource = computed(() => {
 })
 
 const syncPreviewCredentials = computed(() => {
+  if (accountCategory.value === 'cpr') {
+    return undefined // Client Key is resolved server-side only when saving.
+  }
   if (!apiKeyValue.value) return undefined
   const modelMapping = buildModelMappingObject(
     modelRestrictionMode.value,
@@ -5173,6 +5215,19 @@ const antigravityAccountType = ref<'oauth' | 'upstream'>('oauth') // For antigra
 const antigravityProjectId = ref('')
 const upstreamBaseUrl = ref('') // For upstream type: base URL
 const upstreamApiKey = ref('') // For upstream type: API key
+// CPR 中继：base_url/api_key 是 CPR 网关的，admin_* 用于拉额度，cpr_account_id 指定绑定哪个 CPR 账号。
+const cprBaseUrl = ref('')
+const cprConnected = ref(false)
+const cprAccountId = ref('')
+const cprAdminApiKey = ref('')
+const cprAdminBaseUrl = ref('')
+const onCPRSelected = (account: CPRConnectAccount) => {
+  cprConnected.value = true
+  form.name = account.name || account.email || account.id
+  if (account.concurrency_limit != null && account.concurrency_limit > 0) {
+    form.concurrency = account.concurrency_limit
+  }
+}
 const antigravityModelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const antigravityWhitelistModels = ref<string[]>([])
 const antigravityModelMappings = ref<ModelMapping[]>([])
@@ -5553,6 +5608,10 @@ watch(
       form.type = 'bedrock' as AccountType
       return
     }
+    if (form.platform === 'openai' && category === 'cpr') {
+      form.type = 'cpr' as AccountType
+      return
+    }
     if ((form.platform === 'gemini' || form.platform === 'anthropic') && category === 'service_account') {
       form.type = 'service_account' as AccountType
     } else if (category === 'oauth-based') {
@@ -5626,6 +5685,9 @@ watch(
       accountCategory.value = 'oauth-based'
     }
     if (newPlatform !== 'anthropic' && accountCategory.value === 'bedrock') {
+      accountCategory.value = 'oauth-based'
+    }
+    if (newPlatform !== 'openai' && accountCategory.value === 'cpr') {
       accountCategory.value = 'oauth-based'
     }
     // Reset Bedrock fields when switching platforms
@@ -6179,6 +6241,11 @@ const resetForm = () => {
   antigravityAccountType.value = 'oauth'
   antigravityProjectId.value = ''
   upstreamBaseUrl.value = ''
+  cprBaseUrl.value = ''
+  cprConnected.value = false
+  cprAccountId.value = ''
+  cprAdminApiKey.value = ''
+  cprAdminBaseUrl.value = ''
   upstreamApiKey.value = ''
   vertexServiceAccountJson.value = ''
   vertexProjectId.value = ''
@@ -6479,6 +6546,45 @@ const handleSubmit = async () => {
       return
     }
     step.value = 2
+    return
+  }
+
+  // CPR 中继：直接创建。凭据全部是 CPR 的，不含任何 OpenAI 凭据——
+  // 真实的 OAuth token 由 CPR 自己持有，sub2api 从不接触。
+  if (form.platform === 'openai' && accountCategory.value === 'cpr') {
+    if (!form.name.trim()) {
+      appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+      return
+    }
+    if (!cprBaseUrl.value.trim()) {
+      appStore.showError(t('admin.accounts.cpr.baseUrlRequired'))
+      return
+    }
+    if (!cprConnected.value) {
+      appStore.showError(t('admin.accounts.cpr.selectAccount'))
+      return
+    }
+    if (!cprAccountId.value.trim()) {
+      appStore.showError(t('admin.accounts.cpr.accountIdRequired'))
+      return
+    }
+    if (!cprAdminApiKey.value.trim()) {
+      appStore.showError(t('admin.accounts.cpr.adminApiKeyRequired'))
+      return
+    }
+
+    const credentials: Record<string, unknown> = {
+      base_url: cprBaseUrl.value.trim().replace(/\/+$/, ''),
+      cpr_account_id: cprAccountId.value.trim(),
+      admin_api_key: cprAdminApiKey.value.trim()
+    }
+    if (cprAdminBaseUrl.value.trim()) {
+      credentials.admin_base_url = cprAdminBaseUrl.value.trim().replace(/\/+$/, '')
+    }
+
+    const extra: Record<string, unknown> = {}
+    applyOpenAIImageSizeTiersToExtra(extra, openAIImageSizeTiers.value)
+    await createAccountAndFinish('openai', 'cpr' as AccountType, credentials, Object.keys(extra).length ? extra : undefined)
     return
   }
 
@@ -6883,6 +6989,7 @@ const createAccountAndFinish = async (
     }
   }
   await doCreateAccount({
+    cpr_auto_configure: type === 'cpr' ? true : undefined,
     name: form.name,
     notes: form.notes,
     platform,

@@ -400,7 +400,7 @@ func seedOfficialResetBaselines(ctx context.Context, accountRepo AccountReposito
 		if !isEligibleOfficialResetAccount(acc) {
 			continue
 		}
-		resetAt, ok := extractCodex7dResetAt(acc.Extra)
+		resetAt, ok := extractAccountOfficial7dResetAt(acc)
 		if !ok || !resetAt.After(now) {
 			continue
 		}
@@ -468,9 +468,26 @@ func deleteGroupOfficialResetConfig(ctx context.Context, settingRepo SettingRepo
 func isEligibleOfficialResetAccount(acc *Account) bool {
 	return acc != nil &&
 		acc.Platform == PlatformOpenAI &&
-		acc.Type == AccountTypeOAuth &&
+		(acc.Type == AccountTypeOAuth || acc.Type == AccountTypeCPR) &&
 		acc.Status == StatusActive &&
 		!acc.IsShadow()
+}
+
+// extractAccountOfficial7dResetAt extracts the authoritative 7-day official
+// reset timestamp for eligible OpenAI accounts.
+//   - OAuth accounts store codex_7d_reset_at directly in extra.
+//   - CPR accounts store their read-only quota window in extra.cpr_account_snapshot
+//     (and may also receive codex_7d_reset_at from relay response headers).
+func extractAccountOfficial7dResetAt(acc *Account) (time.Time, bool) {
+	if acc == nil {
+		return time.Time{}, false
+	}
+	if acc.IsCPR() {
+		if snap := readCPRAccountSnapshot(acc); snap != nil && snap.SevenDay != nil && snap.SevenDay.ResetsAt != nil && !snap.SevenDay.ResetsAt.IsZero() {
+			return snap.SevenDay.ResetsAt.UTC(), true
+		}
+	}
+	return extractCodex7dResetAt(acc.Extra)
 }
 
 func extractCodex7dResetAt(extra map[string]any) (time.Time, bool) {
@@ -532,6 +549,11 @@ type subscriptionGroupQuotaResetter interface {
 
 type subscriptionOfficialResetQuotaProber interface {
 	QueryUsage(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error)
+}
+
+type subscriptionOfficialResetCPRProber interface {
+	FetchAccountState(ctx context.Context, account *Account) (*CPRAccountState, error)
+	RefreshQuota(ctx context.Context, account *Account) error
 }
 
 var subscriptionOfficialResetTargetRegistry struct {
@@ -601,11 +623,12 @@ func refreshSubscriptionOfficialResetEnabledGroups(ctx context.Context) {
 // eligible OAuth accounts bound to enabled OpenAI subscription groups and
 // synchronizes active user subscriptions when an official rollover is confirmed.
 type SubscriptionOfficialResetSyncer struct {
-	accountRepo AccountRepository
-	settingRepo SettingRepository
-	groupReader DefaultSubscriptionGroupReader
-	quotaProber subscriptionOfficialResetQuotaProber
-	resetter    subscriptionGroupQuotaResetter // optional override for tests; falls back to global registry
+	accountRepo    AccountRepository
+	settingRepo    SettingRepository
+	groupReader    DefaultSubscriptionGroupReader
+	quotaProber    subscriptionOfficialResetQuotaProber
+	cprQuotaProber subscriptionOfficialResetCPRProber
+	resetter       subscriptionGroupQuotaResetter // optional override for tests; falls back to global registry
 	audit       *AuditLogService
 	leaderLock  LeaderLockCache
 
@@ -650,6 +673,13 @@ func NewSubscriptionOfficialResetSyncer(
 		cancel:        cancel,
 		queue:         make(chan int64, subscriptionOfficialResetQueueCapacity),
 	}
+}
+
+func (s *SubscriptionOfficialResetSyncer) SetCPRQuotaProber(prober subscriptionOfficialResetCPRProber) {
+	if s == nil {
+		return
+	}
+	s.cprQuotaProber = prober
 }
 
 func (s *SubscriptionOfficialResetSyncer) Start() {
@@ -781,7 +811,7 @@ func (s *SubscriptionOfficialResetSyncer) handleAccountNotification(ctx context.
 	if !isEligibleOfficialResetAccount(account) {
 		return nil
 	}
-	newResetAt, ok := extractCodex7dResetAt(account.Extra)
+	newResetAt, ok := extractAccountOfficial7dResetAt(account)
 	if !ok {
 		return nil
 	}
@@ -871,20 +901,28 @@ func (s *SubscriptionOfficialResetSyncer) runActiveTick(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			resetAt, hasResetAt := extractCodex7dResetAt(acc.Extra)
-			if (!hasResetAt || !resetAt.After(now)) && s.quotaProber != nil && s.canProbeAccount(acc.ID, now) {
-				s.markAccountProbed(acc.ID, now)
-				usage, probeErr := s.quotaProber.QueryUsage(withOpenAIAutoResetContext(ctx), acc.ID)
-				if probeErr != nil {
-					slog.Warn("subscription_official_reset_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", probeErr)
-				} else if usage != nil {
-					updates := buildOpenAIAutoResetUsageUpdates(usage, now)
-					if len(updates) > 0 {
-						if updErr := s.accountRepo.UpdateExtra(ctx, acc.ID, updates); updErr != nil {
-							slog.Warn("subscription_official_reset_persist_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", updErr)
-						} else if freshResetAt, ok := extractCodex7dResetAt(updates); ok {
-							resetAt = freshResetAt
-							hasResetAt = true
+			resetAt, hasResetAt := extractAccountOfficial7dResetAt(acc)
+			if (!hasResetAt || !resetAt.After(now)) && s.canProbeAccount(acc.ID, now) {
+				if acc.IsCPR() && s.cprQuotaProber != nil {
+					s.markAccountProbed(acc.ID, now)
+					if freshResetAt, ok := s.probeCPRAccountForOfficialReset(ctx, groupID, acc, now); ok {
+						resetAt = freshResetAt
+						hasResetAt = true
+					}
+				} else if !acc.IsCPR() && s.quotaProber != nil {
+					s.markAccountProbed(acc.ID, now)
+					usage, probeErr := s.quotaProber.QueryUsage(withOpenAIAutoResetContext(ctx), acc.ID)
+					if probeErr != nil {
+						slog.Warn("subscription_official_reset_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", probeErr)
+					} else if usage != nil {
+						updates := buildOpenAIAutoResetUsageUpdates(usage, now)
+						if len(updates) > 0 {
+							if updErr := s.accountRepo.UpdateExtra(ctx, acc.ID, updates); updErr != nil {
+								slog.Warn("subscription_official_reset_persist_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", updErr)
+							} else if freshResetAt, ok := extractCodex7dResetAt(updates); ok {
+								resetAt = freshResetAt
+								hasResetAt = true
+							}
 						}
 					}
 				}
@@ -896,6 +934,54 @@ func (s *SubscriptionOfficialResetSyncer) runActiveTick(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (s *SubscriptionOfficialResetSyncer) probeCPRAccountForOfficialReset(
+	ctx context.Context,
+	groupID int64,
+	acc *Account,
+	now time.Time,
+) (time.Time, bool) {
+	if s == nil || s.cprQuotaProber == nil || acc == nil {
+		return time.Time{}, false
+	}
+	state, err := s.cprQuotaProber.FetchAccountState(ctx, acc)
+	if err != nil || state == nil {
+		if err != nil {
+			slog.Warn("subscription_official_reset_cpr_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", err)
+		}
+		return time.Time{}, false
+	}
+	snap := cprSnapshotFromState(state)
+	// If CPR's cached 7d window has already passed (or is absent) and CPR supports
+	// active quota refresh, ask CPR to refresh from upstream and re-fetch once.
+	if state.Capabilities.QuotaRefresh && (snap.SevenDay == nil || snap.SevenDay.ResetsAt == nil || !snap.SevenDay.ResetsAt.After(now)) {
+		if refreshErr := s.cprQuotaProber.RefreshQuota(ctx, acc); refreshErr != nil {
+			slog.Warn("subscription_official_reset_cpr_refresh_failed", "group_id", groupID, "account_id", acc.ID, "error", refreshErr)
+		} else if refreshed, refetchErr := s.cprQuotaProber.FetchAccountState(ctx, acc); refetchErr == nil && refreshed != nil {
+			state = refreshed
+			snap = cprSnapshotFromState(state)
+		}
+	}
+	if prev := readCPRAccountSnapshot(acc); prev != nil && state.Capabilities.ResetCredits {
+		snap.ResetCredits = prev.ResetCredits
+	}
+	updates := map[string]any{
+		CPRAccountSnapshotExtraKey: snap,
+	}
+	metadata := *state
+	metadata.RateLimit = nil
+	for k, v := range buildCPRCodexExtraUpdates(acc, &metadata) {
+		updates[k] = v
+	}
+	if updErr := s.accountRepo.UpdateExtra(ctx, acc.ID, updates); updErr != nil {
+		slog.Warn("subscription_official_reset_persist_cpr_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", updErr)
+		return time.Time{}, false
+	}
+	if snap.SevenDay != nil && snap.SevenDay.ResetsAt != nil && !snap.SevenDay.ResetsAt.IsZero() {
+		return snap.SevenDay.ResetsAt.UTC(), true
+	}
+	return time.Time{}, false
 }
 
 func (s *SubscriptionOfficialResetSyncer) isActiveOpenAISubscriptionGroup(ctx context.Context, groupID int64) bool {

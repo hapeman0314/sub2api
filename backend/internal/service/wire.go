@@ -271,6 +271,7 @@ func ProvideOpenAIQuotaAutoResetService(
 	audit *AuditLogService,
 	settingService *SettingService,
 	leaderLock LeaderLockCache,
+	cfg *config.Config,
 ) *OpenAIQuotaAutoResetService {
 	service := NewOpenAIQuotaAutoResetService(
 		accountRepo,
@@ -290,6 +291,7 @@ func ProvideOpenAIQuotaAutoResetService(
 			audit,
 			leaderLock,
 		)
+		syncer.SetCPRQuotaProber(NewCPRQuotaService(cfg))
 		service.officialResetSyncer = syncer
 		syncer.Start()
 	}
@@ -311,6 +313,7 @@ func ProvideAccountUsageService(
 	tlsFPProfileService *TLSFingerprintProfileService,
 	openAIGatewayService *OpenAIGatewayService,
 	opsService *OpsService,
+	cfg *config.Config,
 ) *AccountUsageService {
 	service := NewAccountUsageService(
 		accountRepo,
@@ -325,6 +328,7 @@ func ProvideAccountUsageService(
 		identityCache,
 		tlsFPProfileService,
 	)
+	service.cprQuotaService = NewCPRQuotaService(cfg)
 	service.agentIdentityWS = openAIGatewayService
 	if opsService != nil {
 		service.opsMonitoring = opsService

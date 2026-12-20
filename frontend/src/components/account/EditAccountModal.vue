@@ -904,7 +904,7 @@
 
       <!-- OpenAI/Grok OAuth Model Mapping (OAuth 类型没有 apikey 容器，需要独立的模型映射区域) -->
       <div
-        v-if="(account.platform === 'openai' || account.platform === 'grok') && account.type === 'oauth'"
+        v-if="((account.platform === 'openai' || account.platform === 'grok') && account.type === 'oauth') || (account.platform === 'openai' && account.type === 'cpr')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
         :data-testid="account.platform === 'grok' ? 'grok-model-settings' : undefined"
       >
@@ -1134,6 +1134,19 @@
           <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
         </div>
       </div>
+
+      <!-- CPR 中继（密钥留空表示不修改） -->
+      <CPRConnectionForm
+        v-if="account.type === 'cpr'"
+        :key="account.id"
+        v-model:base-url="editCprBaseUrl"
+        v-model:admin-key="editCprAdminApiKey"
+        v-model:admin-base-url="editCprAdminBaseUrl"
+        v-model:account-id="editCprAccountId"
+        :existing-account-id="account.id"
+        @selected="onCPRSelected"
+        @invalidated="editCprConnected = false"
+      />
 
       <!-- Vertex Service Account -->
       <div v-if="(account.platform === 'gemini' || account.platform === 'anthropic') && account.type === 'service_account'" class="space-y-4">
@@ -1952,6 +1965,13 @@
           <ProxyAdBanner />
         </div>
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+        <p
+          v-if="cprOutboundProxy"
+          class="mt-1 text-xs text-amber-600 dark:text-amber-400"
+          data-testid="edit-account-cpr-outbound"
+        >
+          {{ t('admin.accounts.cprOutboundHint', { endpoint: cprOutboundProxy }) }}
+        </p>
         <ProxyFailoverChainSelector
           v-if="account?.platform === 'openai' && form.proxy_id !== null"
           v-model="openAIProxyFailoverChain"
@@ -3689,6 +3709,9 @@ import {
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import OllamaCloudUsageSettings from '@/components/account/OllamaCloudUsageSettings.vue'
+import CPRConnectionForm from './CPRConnectionForm.vue'
+import { cprOutboundProxy as readCPROutboundProxy } from '@/utils/cprResetRequest'
+import type { CPRConnectAccount } from '@/types'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -3793,6 +3816,19 @@ const selectableGroups = computed(() => {
 // Spark 影子账号(parent_account_id 非空):代理恒继承母账号,不可独立编辑(外审 B/P1),
 // 故隐藏代理选择器。
 const isSparkShadow = computed(() => props.account?.parent_account_id != null)
+const editCprBaseUrl = ref('')
+const editCprAccountId = ref('')
+const editCprConnected = ref(false)
+const editCprAdminApiKey = ref('')
+const editCprAdminBaseUrl = ref('')
+const onCPRSelected = (account: CPRConnectAccount) => {
+  editCprConnected.value = true
+  form.name = account.name || account.email || account.id
+  if (account.concurrency_limit != null && account.concurrency_limit > 0) {
+    form.concurrency = account.concurrency_limit
+  }
+}
+const cprOutboundProxy = computed(() => readCPROutboundProxy(props.account))
 
 const hideAccountLongContextBilling = computed(() => {
   return allSelectedGroupsEnableLongContextPricing(form.group_ids, props.groups)
@@ -5114,7 +5150,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
   openAIProxyFailoverChain.value = []
-  if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
+  if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey' || newAccount.type === 'cpr')) {
     openAIProxyFailoverChain.value = normalizeProxyFailoverChain(extra?.proxy_failover_chain, newAccount.proxy_id)
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
     openaiPassthroughModelFilterEnabled.value = extra?.openai_passthrough_model_filter === true
@@ -5491,6 +5527,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   } else if (newAccount.type === 'upstream' && newAccount.credentials) {
     const credentials = newAccount.credentials as Record<string, unknown>
     editBaseUrl.value = (credentials.base_url as string) || ''
+  } else if (newAccount.type === 'cpr' && newAccount.credentials) {
+    const credentials = newAccount.credentials as Record<string, unknown>
+    editCprBaseUrl.value = (credentials.base_url as string) || ''
+    editCprAccountId.value = (credentials.cpr_account_id as string) || ''
+    editCprAdminBaseUrl.value = (credentials.admin_base_url as string) || ''
+    editCprConnected.value = false
+    editCprAdminApiKey.value = ''
+    loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined)
   } else if ((newAccount.platform === 'gemini' || newAccount.platform === 'anthropic') && newAccount.type === 'service_account' && newAccount.credentials) {
     const credentials = newAccount.credentials as Record<string, unknown>
     editVertexProjectId.value = (credentials.project_id as string) || ''
@@ -6428,6 +6472,36 @@ const handleSubmit = async () => {
       }
 
       updatePayload.credentials = newCredentials
+    } else if (props.account.type === 'cpr') {
+      const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
+      const newCredentials: Record<string, unknown> = { ...currentCredentials }
+      const normalize = (value: unknown) => String(value || '').trim().replace(/\/+$/, '')
+      const changed = normalize(currentCredentials.base_url) !== normalize(editCprBaseUrl.value)
+        || normalize(currentCredentials.admin_base_url) !== normalize(editCprAdminBaseUrl.value)
+        || currentCredentials.cpr_account_id !== editCprAccountId.value.trim()
+        || !!editCprAdminApiKey.value.trim()
+      if (changed && (!editCprConnected.value || !editCprAccountId.value)) {
+        appStore.showError(t('admin.accounts.cpr.selectAccount'))
+        return
+      }
+      updatePayload.cpr_auto_configure = changed
+
+      newCredentials.base_url = editCprBaseUrl.value.trim().replace(/\/+$/, '')
+      newCredentials.cpr_account_id = editCprAccountId.value.trim()
+      if (editCprAdminBaseUrl.value.trim()) {
+        newCredentials.admin_base_url = editCprAdminBaseUrl.value.trim().replace(/\/+$/, '')
+      } else {
+        delete newCredentials.admin_base_url
+      }
+      if (editCprAdminApiKey.value.trim()) {
+        newCredentials.admin_api_key = editCprAdminApiKey.value.trim()
+      }
+
+      applyAccountSchedulingThresholdOverridePatch(newCredentials, currentCredentials)
+      if (!applyTempUnschedConfig(newCredentials)) {
+        return
+      }
+      updatePayload.credentials = newCredentials
     } else if ((props.account.platform === 'gemini' || props.account.platform === 'anthropic') && props.account.type === 'service_account') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newCredentials: Record<string, unknown> = { ...currentCredentials }
@@ -6575,8 +6649,11 @@ const handleSubmit = async () => {
       updatePayload.credentials = newCredentials
     }
 
-    // OpenAI/Grok OAuth: persist model mapping to credentials
-    if ((props.account.platform === 'openai' || props.account.platform === 'grok') && props.account.type === 'oauth') {
+    // OpenAI/Grok OAuth & OpenAI CPR: persist model mapping to credentials
+    if (
+      ((props.account.platform === 'openai' || props.account.platform === 'grok') && props.account.type === 'oauth') ||
+      (props.account.platform === 'openai' && props.account.type === 'cpr')
+    ) {
       const currentCredentials = isSparkShadow.value
         ? {}
         : (updatePayload.credentials as Record<string, unknown>) ||
@@ -6806,8 +6883,8 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // For OpenAI OAuth/SetupToken/API Key accounts, handle passthrough mode in extra
-    if (props.account.platform === 'openai' && (props.account.type === 'oauth' || props.account.type === 'setup-token' || props.account.type === 'apikey')) {
+    // For OpenAI OAuth/SetupToken/API Key/CPR accounts, handle extra settings
+    if (props.account.platform === 'openai' && (props.account.type === 'oauth' || props.account.type === 'setup-token' || props.account.type === 'apikey' || props.account.type === 'cpr')) {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
@@ -6835,7 +6912,7 @@ const handleSubmit = async () => {
       // 缺省即保留 namespace，不写空值，避免 extra 里堆积默认项
       if (props.account.type === 'oauth' && openaiFlattenNamespacesEnabled.value) {
         newExtra.openai_responses_flatten_namespaces = true
-      } else {
+      } else if (props.account.type !== 'cpr') {
         delete newExtra.openai_responses_flatten_namespaces
       }
       if (isSparkShadow.value) {

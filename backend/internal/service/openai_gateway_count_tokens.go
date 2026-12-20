@@ -54,6 +54,10 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("responses input_tokens: missing account")
 	}
+	if account.IsCPR() {
+		_, err := s.forwardOpenAIRawRelay(ctx, c, account, body)
+		return err
+	}
 
 	prepared, err := prepareNativeOpenAIInputTokensCountRequest(body, account)
 	if err != nil {
@@ -148,6 +152,9 @@ func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (
 
 func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
 	if account == nil || account.IsGrok() || account.IsMultiProtocolAPIKey() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
+		return true
+	}
+	if account.Type == AccountTypeCPR {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -259,6 +266,10 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	if account == nil {
 		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("count_tokens: missing account")
+	}
+	if account.IsCPR() {
+		_, err := s.forwardOpenAIRawRelay(ctx, c, account, body)
+		return err
 	}
 
 	// 多协议 API Key 供应商（国产厂商与聚合平台，全部协议，含 anthropic）：一律本地估算，不发上游请求。
@@ -434,7 +445,8 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 	token string,
 ) (*http.Request, error) {
 	targetURL := openaiPlatformAPIInputTokensURL
-	if account.Type == AccountTypeAPIKey {
+	switch account.Type {
+	case AccountTypeAPIKey:
 		if baseURL := account.GetOpenAIBaseURL(); strings.TrimSpace(baseURL) != "" {
 			validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 			if err != nil {
@@ -442,6 +454,12 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 			}
 			targetURL = buildOpenAIResponsesInputTokensURL(validatedURL)
 		}
+	case AccountTypeCPR:
+		validatedURL, err := s.validatedCPRBaseURL(account)
+		if err != nil {
+			return nil, err
+		}
+		targetURL = buildOpenAIResponsesInputTokensURL(validatedURL)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))

@@ -702,6 +702,9 @@ const (
 	// OpenAIFastPolicyActionForcePriority 会保留 service_tier 字段并强制写成
 	// priority，用于把 flex/auto/default/scale 等已识别 tier 收敛为 fast。
 	OpenAIFastPolicyActionForcePriority = "force_priority"
+
+	// OpenAIFastPolicyScopeCPR 仅匹配 cpr 中继账号，只在本策略可用
+	OpenAIFastPolicyScopeCPR = "cpr"
 )
 
 // OpenAIFastPolicyRule 单条 OpenAI fast/flex 策略规则

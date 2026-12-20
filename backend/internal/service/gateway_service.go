@@ -816,6 +816,9 @@ type UpstreamFailoverError struct {
 	// account over a fresh connection; the reset is not an account failure and
 	// must not trigger sticky-session escape or a schedule-result failure.
 	ConnectionResetBeforeOutput bool
+	// RawRelayResponse：原样中继账号整体不可用。换号耗尽时 handler 把 StatusCode/
+	// ResponseHeaders/ResponseBody 原样交给客户端，不做错误映射。
+	RawRelayResponse bool
 }
 
 func (e *UpstreamFailoverError) Error() string {
