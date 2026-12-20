@@ -5824,6 +5824,9 @@
                 <Toggle v-model="form.openai_codex_version_auto_sync_enabled" />
               </div>
 
+              <!-- Codex 客户端身份预设与官方发布状态（自带保存，不随整页提交） -->
+              <CodexClientProfileSettings />
+
               <!-- Claude Code 客户端版本号 -->
               <div>
                 <label
@@ -8944,6 +8947,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, watch } from "vue";
 import { listPlatformIds } from "@/constants/platformCatalog";
+import CodexClientProfileSettings from "@/components/admin/settings/CodexClientProfileSettings.vue";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
 import {

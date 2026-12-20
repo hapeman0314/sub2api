@@ -685,6 +685,13 @@ func (s *SettingService) PreviewOpenAICodexClientProfile(raw json.RawMessage) (C
 	return previewCodexIdentity(profile.identity(codexPublishedReleases())), nil
 }
 
+// TriggerOpenAICodexReleasesRefresh 触发后台立即检查官方 Codex Desktop/OS 发布状态。
+func (s *SettingService) TriggerOpenAICodexReleasesRefresh() {
+	if syncSvc := activeCodexVersionSyncService.Load(); syncSvc != nil {
+		syncSvc.TriggerReleaseRefresh()
+	}
+}
+
 // GetOpenAICodexClientProfileView 返回当前全局预设、生效身份、6 个平台预设与版本同步状态。
 func (s *SettingService) GetOpenAICodexClientProfileView(ctx context.Context) CodexClientProfileView {
 	rt := codexProfileRuntimeState.Load()
