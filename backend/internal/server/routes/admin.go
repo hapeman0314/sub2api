@@ -630,6 +630,10 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.PUT("/web-search-emulation", h.Admin.Setting.UpdateWebSearchEmulationConfig)
 		adminSettings.POST("/web-search-emulation/test", h.Admin.Setting.TestWebSearchEmulation)
 		adminSettings.POST("/web-search-emulation/reset-usage", h.Admin.Setting.ResetWebSearchUsage)
+		adminSettings.GET("/codex-client-profile", h.Admin.Setting.GetCodexClientProfile)
+		adminSettings.PUT("/codex-client-profile", h.Admin.Setting.UpdateCodexClientProfile)
+		adminSettings.POST("/codex-client-profile/preview", h.Admin.Setting.PreviewCodexClientProfile)
+		adminSettings.POST("/codex-client-profile/refresh", h.Admin.Setting.RefreshCodexReleases)
 	}
 }
 

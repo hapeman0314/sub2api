@@ -2946,6 +2946,23 @@
         </div>
       </div>
 
+      <!-- 账号级 Codex 客户端身份预设（完整版：支持固定版本 / 滞后版本 / 系统信息覆盖 / 实时预览） -->
+      <div
+        v-if="!isSIWC && !isSparkShadow && account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token') && codexProfileView"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+        data-testid="edit-codex-client-profile"
+      >
+        <CodexClientProfileFields
+          v-model="codexClientProfileFull"
+          :presets="codexProfileView.presets"
+          :max-version-lag="codexProfileView.max_version_lag"
+          :title="t('admin.codexClientProfile.accountTitle')"
+          :description="t('admin.codexClientProfile.accountDescription')"
+          :inherit-label="t('admin.codexClientProfile.accountInherit')"
+          :inherit-preview="codexProfileView.effective.user_agent"
+        />
+      </div>
+
       <!-- Codex 伪装与连接设置（客户端预设 / 出口时区对齐 / TLS 指纹，仅 OpenAI OAuth/SetupToken） -->
       <div
         v-if="!isSIWC && account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
@@ -2954,7 +2971,7 @@
         <CodexWireSettingsSection
           v-model:client-profile="codexClientProfileSelection"
           :custom-client-profile-summary="codexClientProfileCustomSummary"
-          :hide-client-profile="isSparkShadow"
+          :hide-client-profile="isSparkShadow || codexProfileView !== null"
           v-model:wire-timezone-mode="codexWireTimezoneMode"
           v-model:wire-timezone-manual="codexWireTimezoneManual"
           :wire-resolved-info="codexWireResolvedInfo"
@@ -3736,6 +3753,13 @@
 
 <script setup lang="ts">
 import { isSIWCAccount } from '@/utils/siwc'
+import CodexClientProfileFields from '@/components/account/CodexClientProfileFields.vue'
+import {
+  asCodexClientProfile,
+  getCodexClientProfile,
+  type CodexClientProfile,
+  type CodexClientProfileView
+} from '@/api/admin/codexClientProfile'
 import {
   DEFAULT_OPENAI_EXCEL_BPS_MODELS,
   OPENAI_EXCEL_OAUTH_CLIENT_ID
@@ -4658,6 +4682,8 @@ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexClientProfileSelection = ref<CodexClientProfilePresetKey>('default')
 const codexClientProfileCustomRaw = ref<unknown | null>(null)
 const codexClientProfileCustomSummary = ref('')
+const codexClientProfileFull = ref<CodexClientProfile | null>(null)
+const codexProfileView = ref<CodexClientProfileView | null>(null)
 const codexWireTimezoneMode = ref<CodexWireTimezoneMode>('auto')
 const codexWireTimezoneManual = ref('')
 const codexWireResolvedInfo = ref<CodexWireResolvedInfo | null>(null)
@@ -5289,6 +5315,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexClientProfileSelection.value = 'default'
   codexClientProfileCustomRaw.value = null
   codexClientProfileCustomSummary.value = ''
+  codexClientProfileFull.value = null
+  codexProfileView.value = null
   codexWireTimezoneMode.value = 'auto'
   codexWireTimezoneManual.value = ''
   codexWireResolvedInfo.value = null
@@ -5398,6 +5426,16 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       codexClientProfileSelection.value = hydratedProfile.selection
       codexClientProfileCustomRaw.value = hydratedProfile.customRaw
       codexClientProfileCustomSummary.value = hydratedProfile.customSummary
+      codexClientProfileFull.value = asCodexClientProfile(extra?.codex_client_profile)
+      if (!isSIWCAccount(newAccount) && !newAccount.parent_account_id) {
+        getCodexClientProfile()
+          .then((view) => {
+            if (props.account?.id === newAccount.id) {
+              codexProfileView.value = view
+            }
+          })
+          .catch(() => {})
+      }
 
       const hydratedTimezone = hydrateCodexWireTimezone(extra)
       codexWireTimezoneMode.value = hydratedTimezone.mode
@@ -7269,12 +7307,20 @@ const handleSubmit = async () => {
         } else {
           delete newExtra.codex_request_compression
         }
-        applyCodexClientProfileToExtra(
-          newExtra,
-          codexClientProfileSelection.value,
-          codexClientProfileCustomRaw.value,
-          { isShadow: isSparkShadow.value }
-        )
+        if (codexProfileView.value !== null && !isSparkShadow.value) {
+          if (codexClientProfileFull.value) {
+            newExtra.codex_client_profile = { ...codexClientProfileFull.value }
+          } else {
+            delete newExtra.codex_client_profile
+          }
+        } else {
+          applyCodexClientProfileToExtra(
+            newExtra,
+            codexClientProfileSelection.value,
+            codexClientProfileCustomRaw.value,
+            { isShadow: isSparkShadow.value }
+          )
+        }
         applyCodexWireTimezoneToExtra(
           newExtra,
           codexWireTimezoneMode.value,
