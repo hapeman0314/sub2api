@@ -243,6 +243,7 @@ type OpenAIRefreshTokenRequest struct {
 	RefreshToken string `json:"refresh_token"`
 	RT           string `json:"rt"`
 	ClientID     string `json:"client_id"`
+	OAuthClient  string `json:"oauth_client"`
 	ProxyID      *int64 `json:"proxy_id"`
 }
 
@@ -303,8 +304,11 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		proxyURL = proxy.URL()
 	}
 
-	// 未指定 client_id 时，根据请求路径平台自动设置默认值，避免 repository 层盲猜
+	// 未指定 client_id 时，优先按 oauth_client 识别，其次根据请求路径平台自动设置默认值，避免 repository 层盲猜
 	clientID := strings.TrimSpace(req.ClientID)
+	if clientID == "" && strings.EqualFold(strings.TrimSpace(req.OAuthClient), "excel") {
+		clientID = openai.ExcelClientID
+	}
 	if clientID == "" {
 		platform := oauthPlatformFromPath(c)
 		clientID, _ = openai.OAuthClientConfigByPlatform(platform)

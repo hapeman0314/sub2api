@@ -32,6 +32,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/service/basispoints"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -979,10 +980,12 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
+	useExcelBPS := isOAuth && !account.IsOpenAISIWC() && (account.IsExcelBPSEnabledForModel(testModelID) || account.IsExcelOAuth())
+
 	// Create OpenAI Responses API payload. OAuth accounts use ChatGPT Codex
 	// upstream and must apply the same model normalization as real forwarding.
 	upstreamTestModelID := testModelID
-	if isOAuth && !account.IsOpenAISIWC() {
+	if isOAuth && !account.IsOpenAISIWC() && !useExcelBPS {
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
 	// A standard Platform API connectivity test must not identify as Codex:
@@ -992,10 +995,20 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if officialAPIKey {
 		delete(payload, "instructions")
 	}
-	if account.IsOpenAISIWC() {
+	if account.IsOpenAISIWC() || useExcelBPS {
 		delete(payload, "max_output_tokens")
 	}
 	payloadBytes, _ := json.Marshal(payload)
+
+	var bpsBridge *basispoints.Bridge
+	if useExcelBPS {
+		wireBody, bridge, prepErr := basispoints.Prepare(payloadBytes, "", nil)
+		if prepErr != nil {
+			return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to prepare Excel BPS test request: %s", prepErr.Error()))
+		}
+		payloadBytes = wireBody
+		bpsBridge = bridge
+	}
 
 	// Send test_start event once. A task-invalid Agent Identity response may
 	// restart this probe after registering a replacement task.
@@ -1003,57 +1016,68 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 	}
 
-	if account.IsOpenAISIWC() {
+	if account.IsOpenAISIWC() || useExcelBPS {
 		ctx = WithHTTPUpstreamRedirectsDisabled(ctx)
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(payloadBytes))
+	var req *http.Request
+	if useExcelBPS {
+		bpsAccountID := excelBPSAccountID(credentialAccount, authToken)
+		if bpsAccountID == "" {
+			return s.sendErrorAndEnd(c, "Excel BPS test requires chatgpt_account_id")
+		}
+		req, err = newExcelBPSRequest(ctx, payloadBytes, authToken, bpsAccountID)
+	} else {
+		req, err = http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(payloadBytes))
+	}
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 
-	// Set common headers
-	req.Header.Set("Content-Type", "application/json")
-	if !isOAuth && !officialAPIKey {
-		applyOpenAICodexProbeHeaders(req.Header)
-	}
-	if credentialAccount.IsOpenAIAgentIdentity() {
-		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
-		if authErr != nil {
-			return s.sendErrorAndEnd(c, "Failed to build Agent Identity authentication")
+	// Set common headers (Excel BPS request already carries its exact official header set)
+	if !useExcelBPS {
+		req.Header.Set("Content-Type", "application/json")
+		if !isOAuth && !officialAPIKey {
+			applyOpenAICodexProbeHeaders(req.Header)
 		}
-		for key, values := range authHeaders {
-			for _, value := range values {
-				req.Header.Add(key, value)
+		if credentialAccount.IsOpenAIAgentIdentity() {
+			authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
+			if authErr != nil {
+				return s.sendErrorAndEnd(c, "Failed to build Agent Identity authentication")
 			}
-		}
-	} else {
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	}
-
-	// Set OAuth-specific headers for ChatGPT internal API
-	if account.IsOpenAISIWC() {
-		req.Header.Set("Accept", "text/event-stream")
-	} else if isOAuth {
-		req.Host = "chatgpt.com"
-		req.Header.Set("accept", "text/event-stream")
-		req.Header.Set("OpenAI-Beta", "responses=experimental")
-		canonical := resolveCodexOutboundIdentity("")
-		req.Header.Set("Originator", canonical.originator)
-		if customUA := strings.TrimSpace(credentialAccount.GetOpenAIUserAgent()); customUA != "" {
-			req.Header.Set("User-Agent", customUA)
+			for key, values := range authHeaders {
+				for _, value := range values {
+					req.Header.Add(key, value)
+				}
+			}
 		} else {
-			req.Header.Set("User-Agent", canonical.userAgent)
+			req.Header.Set("Authorization", "Bearer "+authToken)
 		}
-		setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
-		// 与真实转发一致：优先采用账号级客户端身份预设，其次采用自定义 UA，
-		// 确保测试与真实出站使用同一套客户端身份（issue #3901 的配对不变式由收口保证）。
-		enforceCodexClientIdentityHeaders(req.Header, credentialAccount, credentialAccount)
-	}
 
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	if !account.IsOpenAISIWC() {
-		credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		// Set OAuth-specific headers for ChatGPT internal API
+		if account.IsOpenAISIWC() {
+			req.Header.Set("Accept", "text/event-stream")
+		} else if isOAuth {
+			req.Host = "chatgpt.com"
+			req.Header.Set("accept", "text/event-stream")
+			req.Header.Set("OpenAI-Beta", "responses=experimental")
+			canonical := resolveCodexOutboundIdentity("")
+			req.Header.Set("Originator", canonical.originator)
+			if customUA := strings.TrimSpace(credentialAccount.GetOpenAIUserAgent()); customUA != "" {
+				req.Header.Set("User-Agent", customUA)
+			} else {
+				req.Header.Set("User-Agent", canonical.userAgent)
+			}
+			setOpenAIChatGPTAccountHeaders(req.Header, credentialAccount)
+			// 与真实转发一致：优先采用账号级客户端身份预设，其次采用自定义 UA，
+			// 确保测试与真实出站使用同一套客户端身份（issue #3901 的配对不变式由收口保证）。
+			enforceCodexClientIdentityHeaders(req.Header, credentialAccount, credentialAccount)
+		}
+
+		// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
+		if !account.IsOpenAISIWC() {
+			credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		}
 	}
 
 	// Get proxy URL
@@ -1099,14 +1123,20 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	// Process SSE stream
+	streamReader := io.Reader(resp.Body)
+	if bpsBridge != nil {
+		converted := bpsBridge.Stream(resp.Body)
+		defer func() { _ = converted.Close() }()
+		streamReader = converted
+	}
 	if degradationSpec != nil {
-		responseText, observedModel, streamErr := s.processOpenAIStreamWithCapture(c, resp.Body, true)
+		responseText, observedModel, streamErr := s.processOpenAIStreamWithCapture(c, streamReader, true)
 		if streamErr != nil {
 			return streamErr
 		}
 		return s.finalizeOpenAIDegradationCheck(ctx, c, account, upstreamTestModelID, observedModel, responseText, degradationSpec)
 	}
-	return s.processOpenAIStream(c, resp.Body)
+	return s.processOpenAIStream(c, streamReader)
 }
 
 // testGrokAccountConnection routes Grok admin connectivity tests by explicit mode first,

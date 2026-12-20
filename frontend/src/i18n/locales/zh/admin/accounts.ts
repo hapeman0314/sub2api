@@ -1543,6 +1543,22 @@ export default {
         batchPartialSuccess: '部分成功：{success} 个成功，{failed} 个失败',
         batchFailed: '批量创建失败',
         // OpenAI specific
+        excelBps: {
+          title: 'BPS OAuth',
+          subtitle: '官方 Excel 通道登录',
+          hint: '通过官方 Excel 插件 OAuth 获取高权重 BPS 凭据。授权后浏览器会跳转到 bps.openai.com/.../auth/callback?code=...&state=...（独立浏览器显示"无法登录"属正常现象），复制完整回调 URL 粘贴到下方即可完成兑换。',
+          protocolTitle: 'Excel / BPS 协议',
+          protocolDesc: '将指定模型或全部 Responses 请求转发至官方 bps.openai.com 通道（强制 HTTP/SSE，优先于 WS 与自动透传）。',
+          excelCredentialBadge: 'Excel OAuth 凭据',
+          freePlanBlocked: 'Free 套餐账号不支持开启 Excel / BPS 协议。',
+          scopeLabel: 'BPS 路由范围',
+          scopeSelected: '仅指定模型走 BPS（推荐）',
+          scopeAll: '全部模型走 BPS',
+          modelsLabel: '走 BPS 的上游模型（逗号分隔）',
+          modelsPlaceholder: 'gpt-6.3-astra, gpt-5.6-sol, gpt-5.6-terra',
+          modelsHint: '命中列表中的映射后模型走 BPS 通道，其余模型继续走常规 Codex 通道。',
+          reauthBanner: '该账号当前使用官方 Excel OAuth 凭据，本次重新授权将自动沿用 Excel 流程（bps.openai.com 回调），避免覆盖为普通 Codex 凭据。'
+        },
         siwc: {
           title: 'Sign in with ChatGPT · SIWC',
           personal: '由管理员授权并加入分组后，分组内用户均可调用。符合条件的请求会消耗该 ChatGPT 套餐额度，请仅向可信用户开放。',

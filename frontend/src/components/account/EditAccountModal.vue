@@ -2274,6 +2274,88 @@
         </div>
       </div>
 
+      <!-- Excel / BPS Protocol (OpenAI OAuth, non-SIWC, non-shadow) -->
+      <div
+        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSIWC && !isSparkShadow"
+        data-testid="edit-excel-bps-section"
+        class="space-y-3 border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-start justify-between gap-4">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="input-label mb-0">{{ t('admin.accounts.oauth.excelBps.protocolTitle') }}</label>
+              <span
+                v-if="isExcelOAuthAccount"
+                data-testid="edit-excel-oauth-badge"
+                class="inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300"
+              >
+                {{ t('admin.accounts.oauth.excelBps.excelCredentialBadge') }}
+              </span>
+            </div>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.oauth.excelBps.protocolDesc') }}
+            </p>
+            <p
+              v-if="isFreePlanOpenAI"
+              data-testid="edit-excel-bps-free-blocked"
+              class="mt-1 text-xs text-amber-600 dark:text-amber-400"
+            >
+              {{ t('admin.accounts.oauth.excelBps.freePlanBlocked') }}
+            </p>
+          </div>
+          <label class="relative inline-flex cursor-pointer items-center">
+            <input
+              v-model="openaiExcelBPSEnabled"
+              type="checkbox"
+              data-testid="edit-excel-bps-toggle"
+              :disabled="isFreePlanOpenAI"
+              class="peer sr-only"
+            />
+            <div
+              class="peer h-6 w-11 rounded-full bg-gray-200 after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:border after:border-gray-300 after:bg-white after:transition-all after:content-[''] peer-checked:bg-emerald-600 peer-checked:after:translate-x-full peer-checked:after:border-white peer-disabled:cursor-not-allowed peer-disabled:opacity-50 dark:border-dark-600 dark:bg-dark-700"
+            />
+          </label>
+        </div>
+
+        <div
+          v-if="openaiExcelBPSEnabled && !isFreePlanOpenAI"
+          data-testid="edit-excel-bps-options"
+          class="space-y-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-800/50 dark:bg-emerald-900/15"
+        >
+          <div class="flex flex-wrap items-center gap-4">
+            <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-gray-800 dark:text-gray-200">
+              <input
+                v-model="openaiExcelBPSAllModels"
+                type="radio"
+                :value="false"
+                class="text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>{{ t('admin.accounts.oauth.excelBps.scopeSelected') }}</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-gray-800 dark:text-gray-200">
+              <input
+                v-model="openaiExcelBPSAllModels"
+                type="radio"
+                :value="true"
+                class="text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>{{ t('admin.accounts.oauth.excelBps.scopeAll') }}</span>
+            </label>
+          </div>
+          <div v-if="!openaiExcelBPSAllModels">
+            <label class="input-label text-xs">{{ t('admin.accounts.oauth.excelBps.modelsLabel') }}</label>
+            <input
+              v-model="openaiExcelBPSModelsText"
+              type="text"
+              class="input text-xs"
+              data-testid="edit-excel-bps-models-input"
+              :placeholder="t('admin.accounts.oauth.excelBps.modelsPlaceholder')"
+            />
+            <p class="input-hint">{{ t('admin.accounts.oauth.excelBps.modelsHint') }}</p>
+          </div>
+        </div>
+      </div>
+
       <!-- OpenAI WS Mode 三态（off/ctx_pool/passthrough） -->
       <div
         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
@@ -3646,6 +3728,10 @@
 
 <script setup lang="ts">
 import { isSIWCAccount } from '@/utils/siwc'
+import {
+  DEFAULT_OPENAI_EXCEL_BPS_MODELS,
+  OPENAI_EXCEL_OAUTH_CLIENT_ID
+} from '@/composables/useOpenAIOAuth'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -4522,6 +4608,32 @@ const normalizeProxyFailoverChain = (raw: unknown, primaryProxyId: number | null
 // OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
 // 存于 credentials.plan_type;'' 表示清空/自动识别
 const editPlanType = ref<string>('')
+const openaiExcelBPSEnabled = ref(false)
+const openaiExcelBPSAllModels = ref(false)
+const openaiExcelBPSModelsText = ref(DEFAULT_OPENAI_EXCEL_BPS_MODELS.join(', '))
+const isExcelOAuthAccount = computed(() => {
+  if (!props.account || props.account.platform !== 'openai' || props.account.type !== 'oauth' || isSIWC.value) {
+    return false
+  }
+  const creds = (props.account.credentials || {}) as Record<string, unknown>
+  return typeof creds.client_id === 'string' && creds.client_id.trim() === OPENAI_EXCEL_OAUTH_CLIENT_ID
+})
+const isFreePlanOpenAI = computed(() => {
+  const effectivePlan = (editPlanType.value || readPlanType(props.account?.credentials as Record<string, unknown> | undefined) || '').trim().toLowerCase()
+  return effectivePlan === 'free'
+})
+const parseEditExcelBPSModels = (raw: string): string[] => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
@@ -5162,8 +5274,23 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
   openAIProxyFailoverChain.value = []
+  openaiExcelBPSEnabled.value = false
+  openaiExcelBPSAllModels.value = false
+  openaiExcelBPSModelsText.value = DEFAULT_OPENAI_EXCEL_BPS_MODELS.join(', ')
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey' || newAccount.type === 'cpr')) {
     openAIProxyFailoverChain.value = normalizeProxyFailoverChain(extra?.proxy_failover_chain, newAccount.proxy_id)
+    if (newAccount.type === 'oauth' && !isSIWCAccount(newAccount)) {
+      openaiExcelBPSEnabled.value = extra?.openai_excel_bps === true
+      if (Array.isArray(extra?.openai_excel_bps_models)) {
+        openaiExcelBPSAllModels.value = false
+        const list = (extra.openai_excel_bps_models as unknown[])
+          .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+          .map((item) => item.trim())
+        openaiExcelBPSModelsText.value = list.length > 0 ? list.join(', ') : DEFAULT_OPENAI_EXCEL_BPS_MODELS.join(', ')
+      } else if (openaiExcelBPSEnabled.value) {
+        openaiExcelBPSAllModels.value = true
+      }
+    }
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
     openaiPassthroughModelFilterEnabled.value = extra?.openai_passthrough_model_filter === true
     openaiFlattenNamespacesEnabled.value =
@@ -6951,6 +7078,22 @@ const handleSubmit = async () => {
         newExtra.proxy_failover_chain = cleanedProxyFailoverChain
       } else {
         delete newExtra.proxy_failover_chain
+      }
+      if (props.account.type === 'oauth' && !isSIWC.value && !isSparkShadow.value && openaiExcelBPSEnabled.value && !isFreePlanOpenAI.value) {
+        newExtra.openai_excel_bps = true
+        if (openaiExcelBPSAllModels.value) {
+          delete newExtra.openai_excel_bps_models
+        } else {
+          const models = parseEditExcelBPSModels(openaiExcelBPSModelsText.value)
+          if (models.length > 0) {
+            newExtra.openai_excel_bps_models = models
+          } else {
+            delete newExtra.openai_excel_bps_models
+          }
+        }
+      } else {
+        delete newExtra.openai_excel_bps
+        delete newExtra.openai_excel_bps_models
       }
       if (openAICompactMode.value === 'auto') {
         delete newExtra.openai_compact_mode

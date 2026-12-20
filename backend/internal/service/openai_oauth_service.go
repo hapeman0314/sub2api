@@ -64,8 +64,11 @@ func (s *OpenAIOAuthService) GenerateAuthURLWithProxyURL(ctx context.Context, pr
 	if len(oauthClient) > 0 && strings.TrimSpace(oauthClient[0]) != "" {
 		profile = strings.TrimSpace(oauthClient[0])
 	}
-	if profile != "codex" {
+	if profile != "codex" && profile != "excel" {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_CLIENT", "unsupported OAuth client")
+	}
+	if profile == "excel" && redirectURI != "" && redirectURI != openai.ExcelRedirectURI {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_REDIRECT", "Excel OAuth requires the official callback URI")
 	}
 
 	// Generate PKCE values
@@ -93,6 +96,11 @@ func (s *OpenAIOAuthService) GenerateAuthURLWithProxyURL(ctx context.Context, pr
 	}
 	normalizedPlatform := normalizeOpenAIOAuthPlatform(platform)
 	clientID, _ := openai.OAuthClientConfigByPlatform(normalizedPlatform)
+	if profile == "excel" {
+		clientID = openai.ExcelClientID
+		redirectURI = openai.ExcelRedirectURI
+		state = "bps." + state + ".PC"
+	}
 
 	// Store session
 	session := &openai.OAuthSession{
@@ -107,6 +115,9 @@ func (s *OpenAIOAuthService) GenerateAuthURLWithProxyURL(ctx context.Context, pr
 
 	// Build authorization URL
 	authURL := openai.BuildAuthorizationURLForPlatform(state, codeChallenge, redirectURI, normalizedPlatform)
+	if profile == "excel" {
+		authURL = openai.BuildExcelAuthorizationURL(state, codeChallenge)
+	}
 
 	return &OpenAIAuthURLResult{
 		AuthURL:   authURL,
@@ -178,6 +189,9 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 	// Use redirect URI from session or input
 	redirectURI := session.RedirectURI
 	if input.RedirectURI != "" {
+		if session.ClientID == openai.ExcelClientID && input.RedirectURI != session.RedirectURI {
+			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_REDIRECT", "callback URI does not match the OAuth session")
+		}
 		redirectURI = input.RedirectURI
 	}
 	clientID := strings.TrimSpace(session.ClientID)
@@ -191,7 +205,7 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		return nil, err
 	}
 
-	// Parse ID token to get user info
+	// Parse ID token (or fallback to access token claims) to get user info
 	var userInfo *openai.UserInfo
 	if tokenResp.IDToken != "" {
 		claims, parseErr := openai.ParseIDToken(tokenResp.IDToken)
@@ -199,6 +213,11 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 			slog.Warn("openai_oauth_id_token_parse_failed", "error", parseErr)
 		} else {
 			userInfo = claims.GetUserInfo()
+		}
+	}
+	if userInfo == nil && tokenResp.AccessToken != "" {
+		if atClaims, parseErr := openai.DecodeIDToken(tokenResp.AccessToken); parseErr == nil {
+			userInfo = atClaims.GetUserInfo()
 		}
 	}
 
@@ -212,6 +231,9 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		ExpiresIn:    int64(tokenResp.ExpiresIn),
 		ExpiresAt:    time.Now().Unix() + int64(tokenResp.ExpiresIn),
 		ClientID:     clientID,
+	}
+	if clientID == openai.ExcelClientID {
+		tokenInfo.OAuthClient = "excel"
 	}
 
 	if userInfo != nil {
@@ -250,15 +272,22 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 		}
 	}
 
+	effectiveRefreshToken := strings.TrimSpace(tokenResp.RefreshToken)
+	if effectiveRefreshToken == "" {
+		effectiveRefreshToken = refreshToken
+	}
 	tokenInfo := &OpenAITokenInfo{
 		AccessToken:  tokenResp.AccessToken,
-		RefreshToken: tokenResp.RefreshToken,
+		RefreshToken: effectiveRefreshToken,
 		IDToken:      tokenResp.IDToken,
 		ExpiresIn:    int64(tokenResp.ExpiresIn),
 		ExpiresAt:    time.Now().Unix() + int64(tokenResp.ExpiresIn),
 	}
 	if trimmed := strings.TrimSpace(clientID); trimmed != "" {
 		tokenInfo.ClientID = trimmed
+		if trimmed == openai.ExcelClientID {
+			tokenInfo.OAuthClient = "excel"
+		}
 	}
 
 	if userInfo != nil {
