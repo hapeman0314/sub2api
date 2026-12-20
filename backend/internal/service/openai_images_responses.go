@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1880,27 +1879,22 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, err
 	}
-	upstreamCtx = withOpenAIImagesSelfBuiltRequest(upstreamCtx)
-	if direct { // codex/images 只消耗生图额度
-		upstreamCtx = withOpenAIImagesCodexDirectRequest(upstreamCtx)
-	}
-	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, parsed.StickySessionSeed(), false)
-	if err != nil {
-		return nil, err
-	}
-	// 复用 Codex 认证、影子账号及指纹头；仅切换已构造请求的端点和响应协议。
-	upstreamReq.URL, err = url.Parse(targetURL)
-	if err != nil {
-		return nil, err
-	}
-	upstreamReq.Header.Set("Content-Type", "application/json")
-	upstreamReq.Header.Set("Accept", "text/event-stream")
+	var upstreamReq *http.Request
 	if direct {
-		upstreamReq.Header.Del("OpenAI-Beta")
-		if !parsed.Stream {
-			upstreamReq.Header.Set("Accept", "application/json")
-		}
+		// codex/images 只消耗独立生图额度，且使用与 codex-rs 一致的隔离载荷和请求头，
+		// 不走 Responses 的 buildUpstreamRequest 链路（避免注入 client_metadata / 会话头 / zstd）。
+		upstreamCtx = withOpenAIImagesCodexDirectRequest(upstreamCtx)
+		upstreamReq, err = s.newNativeImageRequest(upstreamCtx, account, token, targetURL, responsesBody, parsed.Stream)
 	} else {
+		upstreamCtx = withOpenAIImagesSelfBuiltRequest(upstreamCtx)
+		upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, parsed.StickySessionSeed(), false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !direct {
+		upstreamReq.Header.Set("Content-Type", "application/json")
+		upstreamReq.Header.Set("Accept", "text/event-stream")
 		upstreamReq.Header.Set("OpenAI-Beta", "responses=experimental")
 	}
 

@@ -259,3 +259,56 @@ func TestCodexDirectImagesAccountTestAndWhitelist(t *testing.T) {
 		require.NotEqual(t, "gpt-image-2.5-sunburst", model.ID)
 	}
 }
+
+func TestNativeImageRequestIsolationAndKillSwitch(t *testing.T) {
+	t.Run("isolated_native_payload_and_headers", func(t *testing.T) {
+		t.Setenv("SUB2API_CODEX_DIRECT_IMAGES", "")
+		require.True(t, codexDirectImagesEnabled())
+
+		account := directImagesTestAccount()
+		account.Extra = map[string]any{
+			"codex_fingerprint_mode": "device",
+			"codex_fingerprint_seed": "c0f12e8a-f83a-4e4b-a179-ec1e73b13103",
+		}
+		c, _ := newOpenAIImagesTestContext(t, nil)
+		c.Request.Header.Set("session_id", "private-session")
+		c.Request.Header.Set("x-codex-image-turn-id", "caller-value")
+		upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
+		svc := newOpenAIImagesTestService(upstream)
+
+		result, err := svc.ForwardImages(context.Background(), c, account, nil,
+			&OpenAIImagesRequest{Endpoint: openAIImagesGenerationsEndpoint, Model: "gpt-image-2.6-flare", Prompt: "offline"}, "")
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.NotNil(t, upstream.lastReq)
+		require.Equal(t, "/backend-api/codex/images/generations", upstream.lastReq.URL.Path)
+		require.True(t, isOpenAIImagesCodexDirectRequest(upstream.lastReq.Context()), "direct image context must stay set for imagegen 429 isolation")
+		require.True(t, strings.HasPrefix(string(upstream.lastBody), `{"prompt":"offline",`), "prompt must be serialized as first JSON key")
+		require.False(t, gjson.GetBytes(upstream.lastBody, "client_metadata").Exists(), "native images payload must not include client_metadata")
+		require.NotEmpty(t, upstream.lastReq.Header.Get("X-Codex-Image-Turn-Id"))
+		require.NotEqual(t, "caller-value", upstream.lastReq.Header.Get("X-Codex-Image-Turn-Id"))
+		for _, name := range []string{
+			"Session_id", "Session-Id", "Conversation_id", "Conversation-Id",
+			"X-Codex-Installation-Id", "X-Codex-Turn-Metadata", "X-Codex-Beta-Features",
+			"X-Codex-Routing-Hint", "OpenAI-Beta", "Content-Encoding",
+		} {
+			require.Empty(t, upstream.lastReq.Header.Get(name), name)
+		}
+	})
+
+	t.Run("kill_switch_disables_direct_images", func(t *testing.T) {
+		for _, val := range []string{"false", "0"} {
+			t.Run(val, func(t *testing.T) {
+				t.Setenv("SUB2API_CODEX_DIRECT_IMAGES", val)
+				require.False(t, codexDirectImagesEnabled())
+				for _, model := range []string{
+					"gpt-image-1.5", "gpt-image-2",
+					"gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
+					"gpt-image-2.6-flare", "gpt-image-2.6-sunburst",
+				} {
+					require.False(t, usesCodexDirectImages(model), model)
+				}
+			})
+		}
+	})
+}

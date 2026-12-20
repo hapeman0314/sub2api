@@ -1,14 +1,17 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -45,8 +48,60 @@ func isGPTImage26Model(model string) bool {
 	return normalized == "gpt-image-2.6" || strings.HasPrefix(normalized, "gpt-image-2.6-")
 }
 
+// codexDirectImagesEnabled defaults to true now that native /codex/images/*
+// requests use isolated payloads and headers matching codex-rs, while keeping
+// SUB2API_CODEX_DIRECT_IMAGES=false (or 0) as an instant kill-switch to fall
+// back to /codex/responses.
+func codexDirectImagesEnabled() bool {
+	raw := strings.TrimSpace(os.Getenv("SUB2API_CODEX_DIRECT_IMAGES"))
+	if raw == "" {
+		return true
+	}
+	return !strings.EqualFold(raw, "false") && raw != "0"
+}
+
+// Native Images requests use only authentication and image-specific headers,
+// never Responses session/fingerprint headers or zstd encoding.
+func setNativeImageHeaders(req *http.Request, account, credential *Account, stream, forceCLI bool) {
+	identity := resolveCodexOutboundIdentity("")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	req.Header.Set("Originator", identity.originator)
+	req.Header.Set("User-Agent", identity.userAgent)
+	if custom := strings.TrimSpace(account.GetOpenAIUserAgent()); custom != "" && !forceCLI {
+		req.Header.Set("User-Agent", custom)
+	}
+	setOpenAIChatGPTAccountHeaders(req.Header, credential)
+	enforceCodexClientIdentityHeaders(req.Header, account, credential)
+	req.Header.Set("X-Codex-Image-Turn-Id", uuid.NewString())
+}
+
+func (s *OpenAIGatewayService) newNativeImageRequest(ctx context.Context, account *Account, token, target string, body []byte, stream bool) (*http.Request, error) {
+	credential, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI), http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Host = "chatgpt.com"
+	req.Header, err = s.buildOpenAIAuthenticationHeaders(ctx, credential, token)
+	if err != nil {
+		return nil, err
+	}
+	setNativeImageHeaders(req, account, credential, stream, s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)
+	return req, nil
+}
+
 // 显式列出已接入的模型，不把未来模型或未知快照自动送到直调端点。
 func usesCodexDirectImages(model string) bool {
+	if !codexDirectImagesEnabled() {
+		return false
+	}
 	if isGPTImage26Model(model) {
 		return true
 	}
@@ -91,7 +146,6 @@ func buildOpenAIImagesOAuthPayloadForContext(ctx context.Context, parsed *OpenAI
 			prompt = rawPrompt
 		}
 	}
-	payload["prompt"] = prompt
 	for _, field := range []struct {
 		key   string
 		value string
@@ -172,9 +226,19 @@ func buildOpenAIImagesOAuthPayloadForContext(ctx context.Context, parsed *OpenAI
 			payload["markup"] = map[string]string{"image_url": markup}
 		}
 	}
-	body, err := json.Marshal(payload)
+	options, err := json.Marshal(payload)
 	if err != nil {
 		return nil, "", fmt.Errorf("marshal Codex Images request: %w", err)
+	}
+	body, err := json.Marshal(struct {
+		Prompt string `json:"prompt"`
+	}{prompt})
+	if err != nil {
+		return nil, "", err
+	}
+	if len(options) > 2 {
+		body[len(body)-1] = ','
+		body = append(body, options[1:]...)
 	}
 	return body, strings.TrimSuffix(chatgptCodexURL, "/responses") + endpoint, nil
 }

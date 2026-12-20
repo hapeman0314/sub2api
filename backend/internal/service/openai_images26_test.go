@@ -434,4 +434,26 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 		require.Error(t, err)
 		require.Equal(t, []string{"/backend-api/codex/images/edits"}, paths)
 	})
+
+	t.Run("kill_switch_blocks_gpt_image_26_and_falls_back_non_26", func(t *testing.T) {
+		t.Setenv("SUB2API_CODEX_DIRECT_IMAGES", "false")
+		var paths []string
+		upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+			paths = append(paths, req.URL.Path)
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"not found"}}`)),
+			}, nil
+		}}
+		body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}]}`)
+		c, _ := newOpenAIImagesTestContext(t, body)
+		c.Request.URL.Path = openAIImagesEditsEndpoint
+		svc := newOpenAIImagesTestService(upstream)
+		parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+		require.NoError(t, err)
+		_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+		require.Error(t, err)
+		require.Equal(t, []string{"/backend-api/codex/responses"}, paths)
+	})
 }
