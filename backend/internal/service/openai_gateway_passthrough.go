@@ -681,6 +681,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 			return nil, err
 		}
 		targetURL = buildOpenAIResponsesURL(validatedURL)
+	default:
+		return nil, fmt.Errorf("unsupported account type %q for openai passthrough", account.Type)
 	}
 	targetURL = appendOpenAIResponsesRequestPathSuffix(targetURL, openAIResponsesRequestPathSuffix(c))
 

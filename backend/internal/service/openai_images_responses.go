@@ -1879,6 +1879,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if err != nil {
 		return nil, err
 	}
+	upstreamCtx = withOpenAIImagesSelfBuiltRequest(upstreamCtx)
 	var upstreamReq *http.Request
 	if direct {
 		// codex/images 只消耗独立生图额度，且使用与 codex-rs 一致的隔离载荷和请求头，
@@ -1886,7 +1887,6 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		upstreamCtx = withOpenAIImagesCodexDirectRequest(upstreamCtx)
 		upstreamReq, err = s.newNativeImageRequest(upstreamCtx, account, token, targetURL, responsesBody, parsed.Stream)
 	} else {
-		upstreamCtx = withOpenAIImagesSelfBuiltRequest(upstreamCtx)
 		upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, parsed.StickySessionSeed(), false)
 	}
 	if err != nil {
