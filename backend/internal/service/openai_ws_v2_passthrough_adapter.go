@@ -28,6 +28,7 @@ type openAIWSClientFrameConn struct {
 	interTurnIdleTimeout time.Duration
 	interTurnStarted     chan struct{}
 	waitingForNextTurn   atomic.Bool
+	readClient           func(context.Context, time.Duration) (coderws.MessageType, []byte, error)
 	// The relay observes upstream payloads, while clients must keep seeing the
 	// model identifier they supplied for the current turn.
 	restoreResponseModel func([]byte) []byte
@@ -619,6 +620,12 @@ func (c *openAIWSClientFrameConn) ReadFrame(ctx context.Context) (coderws.Messag
 	if c.controlCtx != nil {
 		controlCtx = c.controlCtx
 	}
+	var read func() (coderws.MessageType, []byte, error)
+	if c.readClient != nil {
+		// A queued handshake can hand a reader to passthrough. Keep the
+		// idle timer tied to terminal events, never to an active request.
+		read = func() (coderws.MessageType, []byte, error) { return c.readClient(ctx, 0) }
+	}
 	msgType, payload, err := readOpenAIWSClientMessageWithTimeoutStart(
 		controlCtx,
 		c.conn,
@@ -627,6 +634,7 @@ func (c *openAIWSClientFrameConn) ReadFrame(ctx context.Context) (coderws.Messag
 		"websocket idle timeout",
 		c.interTurnStarted,
 		func() bool { return c.waitingForNextTurn.Load() },
+		read,
 	)
 	return msgType, payload, err
 }
@@ -1100,6 +1108,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 		rewriteModelsETag: func(payload []byte) []byte {
 			return rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), payload)
 		},
+	}
+	if hooks != nil {
+		clientFrameConn.readClient = hooks.ClientReadMessage
 	}
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
 		inner: clientFrameConn,

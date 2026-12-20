@@ -368,6 +368,22 @@ func TestAcquireOpenAIWSIngressLease(t *testing.T) {
 }
 
 func TestOpenAIWSIngressLeaseRefreshLoss(t *testing.T) {
+	t.Run("transient errors retry before the lease deadline", func(t *testing.T) {
+		cache := &ingressLeaseCacheForTest{refreshIngressErr: errors.New("temporary timeout")}
+		lease := &OpenAIWSIngressLease{cache: cache}
+		previous := time.Now().Add(-20 * time.Second)
+		confirmed, lost := lease.refresh(previous)
+		require.False(t, lost)
+		require.Equal(t, previous, confirmed)
+		require.Less(t, wsLeaseRefreshDelay(true, time.Minute), wsLeaseRefreshDelay(false, time.Minute))
+		require.Equal(t, time.Second, wsLeaseRefreshDelay(true, time.Second))
+		require.Equal(t, 10*time.Millisecond, wsLeaseRefreshDelay(true, 0))
+		cache.refreshIngressErr = nil
+		cache.refreshIngressResult = true
+		confirmed, lost = lease.refresh(confirmed)
+		require.False(t, lost)
+		require.True(t, confirmed.After(previous))
+	})
 	t.Run("missing lease is lost immediately", func(t *testing.T) {
 		cache := &ingressLeaseCacheForTest{refreshIngressResult: false}
 		lease := &OpenAIWSIngressLease{cache: cache, apiKeyID: 1, leaseID: "missing"}

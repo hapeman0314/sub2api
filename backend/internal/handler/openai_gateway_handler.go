@@ -50,6 +50,7 @@ type OpenAIGatewayHandler struct {
 	grokMediaEligibilityProber grokMediaEligibilityProber
 	opsService                 *service.OpsService
 	concurrencyHelper          *ConcurrencyHelper
+	wsWaiters                  wsAccountWaiters
 	imageLimiter               *imageConcurrencyLimiter
 	maxAccountSwitches         int
 	cfg                        *config.Config
@@ -83,7 +84,7 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 }
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
-	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
+	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) && !errors.Is(err, service.ErrOpenAIWSLocalCapacity) &&
 		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err) &&
 		!service.IsOpenAIWSUpstreamNormalClose(err)
 }
@@ -3251,6 +3252,23 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 	wsForwardModel := openAIChannelForwardModel(channelMappingWS, wsRouteModel)
 
+	var waitClient *service.OpenAIWSClientReader
+	// A hijacked request does not observe disconnects while waiting for a
+	// slot. Once started, the same reader is shared across account handoffs.
+	startReader := func() context.Context {
+		if waitClient == nil {
+			waitClient = service.StartOpenAIWSClientReader(ctx, wsConn)
+			ctx = waitClient.Context()
+			c.Request = c.Request.WithContext(ctx)
+		}
+		return ctx
+	}
+	defer func() {
+		if waitClient != nil {
+			waitClient.Close()
+		}
+	}()
+
 	var currentUserRelease func()
 	var currentAccountRelease func()
 	releaseAccountSlot := func() {
@@ -3260,31 +3278,44 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 	}
 	releaseTurnSlots := func() {
-		releaseAccountSlot()
 		if currentUserRelease != nil {
 			currentUserRelease()
 			currentUserRelease = nil
 		}
+		releaseAccountSlot()
 	}
 	// 必须尽早注册，确保任何 early return 都能释放已获取的并发槽位。
 	defer releaseTurnSlots()
 
-	userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
+	userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID, startReader)
 	if err != nil {
 		reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
 		closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to acquire user concurrency slot")
 		return
 	}
 	if !userAcquired {
+		reqLog.Warn("openai.websocket_user_slot_unavailable", zap.String("stage", "handshake"), zap.Duration("wait", time.Since(firstTurnStartedAt)))
 		closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "too many concurrent requests, please retry later")
 		return
 	}
 	currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
+	// A turn waiting on an account is not running inference. Drop its user
+	// slot as soon as the fast path misses, and retry the pair without ever
+	// waiting on one slot while holding the other.
+	acquireAccount := func(waitCtx context.Context, account *service.Account, limit int, plan *service.AccountWaitPlan) (func(), bool, error) {
+		return h.acquireWSAccountPair(waitCtx, account, limit, plan, &currentUserRelease, func(tryCtx context.Context) (func(), bool, error) {
+			release, ok, err := h.concurrencyHelper.TryAcquireUserSlot(tryCtx, subject.UserID, subject.Concurrency)
+			if !ok || err != nil {
+				return nil, false, err
+			}
+			return h.concurrencyHelper.withAPIKeySlot(tryCtx, apiKey.ID, release), true, nil
+		})
+	}
 	ensureUserSlotHeld := func() bool {
 		if currentUserRelease != nil {
 			return true
 		}
-		userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
+		userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID, nil)
 		if err != nil {
 			reqLog.Warn("openai.websocket_user_slot_reacquire_failed", zap.Error(err))
 			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to acquire user concurrency slot")
@@ -3473,6 +3504,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		account := selection.Account
+		if !selection.Acquired || h.gatewayService.OpenAIWSNeedsBridgeReader(account, wsAttemptMessage, previousResponseID) {
+			startReader()
+		}
 		wsAttemptCtx := ctx
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			attemptPolicyWS := evaluateCompositePoolAttemptPolicy(
@@ -3541,10 +3575,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
 				return
 			}
-			fastReleaseFunc, fastAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(
+			waitStarted := time.Now()
+			fastReleaseFunc, fastAcquired, err := acquireAccount(
 				ctx,
-				account.ID,
+				account,
 				selection.WaitPlan.MaxConcurrency,
+				selection.WaitPlan,
 			)
 			if err != nil {
 				reqLog.Warn("openai.websocket_account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -3552,6 +3588,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 			if !fastAcquired {
+				reqLog.Warn("openai.websocket_account_slot_unavailable", zap.Int64("account_id", account.ID), zap.String("stage", "handshake"), zap.Duration("wait", time.Since(waitStarted)))
 				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
 				return
 			}
@@ -3587,7 +3624,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Account selection starts a fresh upstream attempt. Clear any model
 		// captured by the previous failover account before credential lookup.
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
+		currentAccountRelease = wrapReleaseOnDone(ctx, h.wsWaiters.onRelease(account.ID, accountReleaseFunc))
 		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
 			reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
@@ -3755,28 +3792,28 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
 				// 非首轮 turn 需要重新抢占并发槽位，避免长连接空闲占槽。
-				userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
+				waitStarted := time.Now()
+				userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(wsAttemptCtx, subject, apiKey.ID, nil)
 				if err != nil {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire user concurrency slot", err)
 				}
 				if !userAcquired {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later", nil)
+					reqLog.Warn("openai.websocket_user_slot_unavailable", zap.Int("turn", turn), zap.Duration("wait", time.Since(waitStarted)))
+					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later", service.ErrOpenAIWSLocalCapacity)
 				}
-				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
+				currentUserRelease = wrapReleaseOnDone(wsAttemptCtx, userReleaseFunc)
+				waitStarted = time.Now()
+				accountReleaseFunc, accountAcquired, err := acquireAccount(wsAttemptCtx, account, accountMaxConcurrency, nil)
 				if err != nil {
-					if userReleaseFunc != nil {
-						userReleaseFunc()
-					}
+					releaseTurnSlots()
 					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire account concurrency slot", err)
 				}
 				if !accountAcquired {
-					if userReleaseFunc != nil {
-						userReleaseFunc()
-					}
-					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
+					reqLog.Warn("openai.websocket_account_slot_unavailable", zap.Int64("account_id", account.ID), zap.Int("turn", turn), zap.Duration("wait", time.Since(waitStarted)))
+					releaseTurnSlots()
+					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", service.ErrOpenAIWSLocalCapacity)
 				}
-				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
-				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
+				currentAccountRelease = wrapReleaseOnDone(wsAttemptCtx, h.wsWaiters.onRelease(account.ID, accountReleaseFunc))
 				return checkSimpleModeTurnBilling(wsAttemptCtx)
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
@@ -3850,7 +3887,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if scheduleModel == "" {
 					scheduleModel = turnRequestedModel
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, scheduleModel, openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
+				if !result.ClientInterrupted {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, scheduleModel, openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
+				}
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, result)
 				quotaPlatform := service.QuotaPlatform(wsAttemptCtx, apiKey)
@@ -3889,6 +3928,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			},
 		}
 
+		if waitClient != nil {
+			hooks.ClientReadMessage = waitClient.Read
+			hooks.ClientReadInterrupt = waitClient.ReadInterrupt
+		}
 		wsFirstMessage := wsAttemptMessage
 
 		// WebSocket 首包可能很大，hash 必须在 hooks 外算成字符串，避免 AfterTurn 闭包保活请求体。
@@ -3959,7 +4002,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						return
 					}
 					if currentAccountRelease == nil {
-						accountRelease, acquired, acquireErr := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
+						accountRelease, acquired, acquireErr := acquireAccount(ctx, account, accountMaxConcurrency, nil)
 						if acquireErr != nil || !acquired {
 							reqLog.Warn("openai.websocket_same_account_retry_slot_unavailable",
 								zap.Int64("account_id", account.ID),
@@ -3968,7 +4011,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 							closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
 							return
 						}
-						currentAccountRelease = wrapReleaseOnDone(ctx, accountRelease)
+						currentAccountRelease = wrapReleaseOnDone(ctx, h.wsWaiters.onRelease(account.ID, accountRelease))
 					}
 					if sameAccDecision := checkSelectedAccountModeration(c, account.ID); sameAccDecision != nil && !sameAccDecision.AllowNextStage {
 						writeSecurityAuditWSError(ctx, wsConn, sameAccDecision)
@@ -4740,8 +4783,8 @@ var openAIWSUserSlotWait = 60 * time.Second
 // acquired is false without an error when the wait timed out, the wait queue
 // is full or the connection context ended; callers close the connection with
 // StatusTryAgainLater as before.
-func (h *OpenAIGatewayHandler) acquireOpenAIWSUserSlot(ctx context.Context, subject middleware2.AuthSubject, apiKeyID int64) (func(), bool, error) {
-	releaseFunc, err := h.concurrencyHelper.AcquireUserSlotForAPIKeyWithWait(ctx, subject.UserID, subject.Concurrency, apiKeyID, openAIWSUserSlotWait)
+func (h *OpenAIGatewayHandler) acquireOpenAIWSUserSlot(ctx context.Context, subject middleware2.AuthSubject, apiKeyID int64, onBusy func() context.Context) (func(), bool, error) {
+	releaseFunc, err := h.concurrencyHelper.acquireWSUserSlot(ctx, subject.UserID, subject.Concurrency, apiKeyID, openAIWSUserSlotWait, onBusy)
 	if err == nil {
 		return releaseFunc, true, nil
 	}
