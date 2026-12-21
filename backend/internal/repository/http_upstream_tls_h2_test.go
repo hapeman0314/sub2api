@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,6 +21,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 func TestTLSUpstream_H2OverUTLS(t *testing.T) {
@@ -355,5 +359,113 @@ func TestTLSUpstream_ProxiedTransportPreservesProxyForPlainHTTPRedirect(t *testi
 		require.NoError(t, err)
 		require.NotNil(t, httpResolved, "https->http redirect must still route through configured proxy")
 		require.Equal(t, rawProxy, httpResolved.String())
+	}
+}
+
+func TestTLSUpstream_H2WireFingerprintMatchesCodexAndNotGoDefault(t *testing.T) {
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leafCert := certSrv.Certificate()
+	certSrv.Close()
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2"},
+	})
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+
+	type h2WireCapture struct {
+		settings     []http2.Setting
+		connFlow     uint32
+		pseudoOrders []string
+	}
+	captureCh := make(chan h2WireCapture, 1)
+
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		br := bufio.NewReader(conn)
+		preface := make([]byte, len(http2.ClientPreface))
+		if _, readErr := io.ReadFull(br, preface); readErr != nil || string(preface) != http2.ClientPreface {
+			return
+		}
+
+		fr := http2.NewFramer(conn, br)
+		dec := hpack.NewDecoder(4096, nil)
+		var capData h2WireCapture
+		// Send server SETTINGS immediately so client proceeds smoothly.
+		_ = fr.WriteSettings()
+
+		for {
+			f, fErr := fr.ReadFrame()
+			if fErr != nil {
+				break
+			}
+			switch frame := f.(type) {
+			case *http2.SettingsFrame:
+				if !frame.IsAck() {
+					_ = frame.ForeachSetting(func(s http2.Setting) error {
+						capData.settings = append(capData.settings, s)
+						return nil
+					})
+					_ = fr.WriteSettingsAck()
+				}
+			case *http2.WindowUpdateFrame:
+				if frame.StreamID == 0 && capData.connFlow == 0 {
+					capData.connFlow = frame.Increment
+				}
+			case *http2.HeadersFrame:
+				fields, decErr := dec.DecodeFull(frame.HeaderBlockFragment())
+				if decErr == nil {
+					for _, hf := range fields {
+						if strings.HasPrefix(hf.Name, ":") {
+							capData.pseudoOrders = append(capData.pseudoOrders, hf.Name)
+						}
+					}
+				}
+				var hbuf bytes.Buffer
+				enc := hpack.NewEncoder(&hbuf)
+				_ = enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+				_ = fr.WriteHeaders(http2.HeadersFrameParam{
+					StreamID:      frame.StreamID,
+					BlockFragment: hbuf.Bytes(),
+					EndHeaders:    true,
+					EndStream:     true,
+				})
+				captureCh <- capData
+				return
+			}
+		}
+	}()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(leafCert)
+	profile := tlsfingerprint.CodexRustlsProfile()
+	profile.RootCAs = certPool
+
+	upstream := NewHTTPUpstream(nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+ln.Addr().String()+"/v1/responses", nil)
+	require.NoError(t, err)
+
+	resp, err := upstream.DoWithTLS(req, "", 808, 2, profile)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	select {
+	case got := <-captureCh:
+		require.Equal(t, []http2.Setting{
+			{ID: http2.SettingEnablePush, Val: 0},
+			{ID: http2.SettingInitialWindowSize, Val: 2097152},
+			{ID: http2.SettingMaxFrameSize, Val: 16384},
+		}, got.settings, "HTTP/2 SETTINGS must match Codex/hyper profile rather than Go default")
+		require.Equal(t, codexHTTP2ConnectionFlow, got.connFlow, "HTTP/2 stream-0 WINDOW_UPDATE must match Codex/hyper rather than Go default 1073741824")
+		require.Equal(t, []string{":method", ":scheme", ":authority", ":path"}, got.pseudoOrders, "HTTP/2 pseudo-header order must match hyper/reqwest (m,s,a,p) rather than Go default (a,m,p,s)")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for HTTP/2 wire frame capture")
 	}
 }

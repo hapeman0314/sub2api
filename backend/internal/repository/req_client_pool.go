@@ -68,12 +68,16 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		return nil, err
 	}
 	if opts.CodexTLS {
+		pseudoOrder := applyCodexHTTP2Fingerprint(client.GetTransport())
+		if len(pseudoOrder) > 0 {
+			client = client.SetCommonPseudoHeaderOder(pseudoOrder...)
+		}
 		scheme := ""
 		if parsed != nil {
 			scheme = strings.ToLower(parsed.Scheme)
 		}
 		switch scheme {
-		case "", "http", "socks5", "socks5h":
+		case "", "http", "https", "socks5", "socks5h":
 			dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(tlsfingerprint.CodexRustlsProfile(), parsed)
 			if dialErr != nil {
 				return nil, dialErr
@@ -95,7 +99,6 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 				client.SetProxy(nil)
 			}
 		default:
-			// Keep normal proxy fallback for https proxy scheme (TLS-to-proxy).
 			if trimmed != "" {
 				client.SetProxyURL(trimmed)
 			}

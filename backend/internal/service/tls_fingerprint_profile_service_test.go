@@ -131,4 +131,34 @@ func TestTLSFingerprintProfileService_ResolveOpenAITLSProfile(t *testing.T) {
 		apiKey := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 		require.Nil(t, nilSvc.ResolveOpenAITLSProfile(apiKey))
 	})
+
+	t.Run("random_profile_id_pins_deterministically_per_account", func(t *testing.T) {
+		multiSvc := &TLSFingerprintProfileService{
+			localCache: map[int64]*model.TLSFingerprintProfile{
+				11: {ID: 11, Name: "Profile-A"},
+				22: {ID: 22, Name: "Profile-B"},
+				33: {ID: 33, Name: "Profile-C"},
+				44: {ID: 44, Name: "Profile-D"},
+			},
+		}
+		acc := &Account{
+			ID:       505,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Extra: map[string]any{
+				"tls_fingerprint_profile_id": int64(-1),
+			},
+		}
+		first, firstID, source := multiSvc.ResolveOpenAITLSProfileWithSource(acc)
+		require.NotNil(t, first)
+		require.NotNil(t, firstID)
+		require.Equal(t, "custom_profile", source)
+		for i := 0; i < 20; i++ {
+			got, gotID, gotSrc := multiSvc.ResolveOpenAITLSProfileWithSource(acc)
+			require.Equal(t, "custom_profile", gotSrc)
+			require.NotNil(t, gotID)
+			require.Equal(t, *firstID, *gotID, "account must stay pinned to the same TLS profile across requests")
+			require.Equal(t, first.Name, got.Name)
+		}
+	})
 }

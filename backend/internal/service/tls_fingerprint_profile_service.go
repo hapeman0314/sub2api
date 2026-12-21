@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/binary"
+	"hash/fnv"
 	"math/rand/v2"
+	"sort"
 	"sync"
 	"time"
 
@@ -148,8 +151,9 @@ func (s *TLSFingerprintProfileService) GetProfileByID(id int64) *tlsfingerprint.
 	return nil
 }
 
-// getRandomModelProfile 从本地缓存中随机选择一个原始 Profile 模型
-func (s *TLSFingerprintProfileService) getRandomModelProfile() *model.TLSFingerprintProfile {
+// getPinnedModelProfile 按账号 ID 确定性固定选择一个 Profile 模型，
+// 避免 id==-1 时同一账号每次请求切换不同的 TLS 指纹。accountID<=0 时回退随机。
+func (s *TLSFingerprintProfileService) getPinnedModelProfile(accountID int64) *model.TLSFingerprintProfile {
 	if s == nil {
 		return nil
 	}
@@ -160,7 +164,6 @@ func (s *TLSFingerprintProfileService) getRandomModelProfile() *model.TLSFingerp
 		return nil
 	}
 
-	// 收集所有 profile
 	profiles := make([]*model.TLSFingerprintProfile, 0, len(s.localCache))
 	for _, p := range s.localCache {
 		if p != nil {
@@ -170,13 +173,23 @@ func (s *TLSFingerprintProfileService) getRandomModelProfile() *model.TLSFingerp
 	if len(profiles) == 0 {
 		return nil
 	}
+	sort.Slice(profiles, func(i, j int) bool {
+		return profiles[i].ID < profiles[j].ID
+	})
 
+	if accountID > 0 {
+		h := fnv.New64a()
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(accountID))
+		_, _ = h.Write(buf[:])
+		return profiles[h.Sum64()%uint64(len(profiles))]
+	}
 	return profiles[rand.IntN(len(profiles))]
 }
 
-// getRandomProfile 从本地缓存中随机选择一个 Profile
-func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profile {
-	if p := s.getRandomModelProfile(); p != nil {
+// getPinnedProfile 按账号 ID 确定性选择一个 Profile
+func (s *TLSFingerprintProfileService) getPinnedProfile(accountID int64) *tlsfingerprint.Profile {
+	if p := s.getPinnedModelProfile(accountID); p != nil {
 		return p.ToTLSProfile()
 	}
 	return nil
@@ -199,8 +212,8 @@ func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsf
 		}
 	}
 	if id == -1 {
-		// 随机选择一个 profile
-		if p := s.getRandomProfile(); p != nil {
+		// 按账号 ID 确定性固定一个 profile，避免同账号跨请求指纹跳变
+		if p := s.getPinnedProfile(account.ID); p != nil {
 			return p
 		}
 	}
@@ -253,7 +266,7 @@ func (s *TLSFingerprintProfileService) ResolveOpenAITLSProfileWithSource(account
 			}
 		}
 		if id == -1 {
-			if mp := s.getRandomModelProfile(); mp != nil {
+			if mp := s.getPinnedModelProfile(account.ID); mp != nil {
 				profileID := mp.ID
 				return mp.ToTLSProfile(), &profileID, "custom_profile"
 			}

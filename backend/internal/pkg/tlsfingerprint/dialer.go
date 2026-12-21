@@ -46,22 +46,34 @@ type Profile struct {
 
 // Dialer creates TLS connections with custom fingerprints.
 type Dialer struct {
-	profile    *Profile
-	baseDialer func(ctx context.Context, network, addr string) (net.Conn, error)
+	profile      *Profile
+	baseDialer   func(ctx context.Context, network, addr string) (net.Conn, error)
+	sessionCache utls.ClientSessionCache
 }
 
-// HTTPProxyDialer creates TLS connections through HTTP/HTTPS proxies with custom fingerprints.
+// HTTPProxyDialer creates TLS connections through HTTP proxies with custom fingerprints.
 // It handles the CONNECT tunnel establishment before performing TLS handshake.
 type HTTPProxyDialer struct {
-	profile  *Profile
-	proxyURL *url.URL
+	profile      *Profile
+	proxyURL     *url.URL
+	sessionCache utls.ClientSessionCache
+}
+
+// HTTPSProxyDialer creates TLS connections through HTTPS proxies with custom fingerprints.
+// It establishes a TLS connection to the proxy, issues CONNECT, and then performs an inner uTLS handshake.
+type HTTPSProxyDialer struct {
+	profile        *Profile
+	proxyURL       *url.URL
+	sessionCache   utls.ClientSessionCache
+	ProxyTLSConfig *tls.Config // Optional outer TLS config for proxy connection (used in tests/custom CAs)
 }
 
 // SOCKS5ProxyDialer creates TLS connections through SOCKS5 proxies with custom fingerprints.
 // It uses golang.org/x/net/proxy to establish the SOCKS5 tunnel.
 type SOCKS5ProxyDialer struct {
-	profile  *Profile
-	proxyURL *url.URL
+	profile      *Profile
+	proxyURL     *url.URL
+	sessionCache utls.ClientSessionCache
 }
 
 // Default TLS fingerprint values captured from Claude Code (Node.js 24.x)
@@ -102,11 +114,17 @@ var (
 		0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
 	}
 
-	// defaultCurves contains the 3 supported groups from Node.js 24.x
+	// defaultCurves contains the supported groups from Node.js 24.x (OpenSSL 3.5+ with MLKEM768)
 	defaultCurves = []utls.CurveID{
-		utls.X25519,    // 0x001d
-		utls.CurveP256, // 0x0017 (secp256r1)
-		utls.CurveP384, // 0x0018 (secp384r1)
+		utls.X25519MLKEM768, // 0x11ec
+		utls.X25519,         // 0x001d
+		utls.CurveP256,      // 0x0017 (secp256r1)
+		utls.CurveP384,      // 0x0018 (secp384r1)
+	}
+
+	defaultKeyShareGroups = []utls.CurveID{
+		utls.X25519MLKEM768,
+		utls.X25519,
 	}
 
 	// defaultPointFormats contains point formats from Node.js 24.x
@@ -127,11 +145,11 @@ var (
 		0x0201, // rsa_pkcs1_sha1
 	}
 
-	// codexRustlsCipherSuites matches rustls default cipher suite ordering
-	// used by codex-rs (reqwest + rustls).
+	// codexRustlsCipherSuites matches rustls 0.23+ default cipher suite ordering
+	// used by codex-rs (reqwest + rustls/aws-lc-rs): AES-256-GCM precedes AES-128-GCM.
 	codexRustlsCipherSuites = []uint16{
-		0x1301, // TLS_AES_128_GCM_SHA256
 		0x1302, // TLS_AES_256_GCM_SHA384
+		0x1301, // TLS_AES_128_GCM_SHA256
 		0x1303, // TLS_CHACHA20_POLY1305_SHA256
 		0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
 		0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
@@ -142,9 +160,15 @@ var (
 	}
 
 	codexRustlsCurves = []uint16{
+		uint16(utls.X25519MLKEM768),
 		uint16(utls.X25519),
 		uint16(utls.CurveP256),
 		uint16(utls.CurveP384),
+	}
+
+	codexRustlsKeyShareGroups = []uint16{
+		uint16(utls.X25519MLKEM768),
+		uint16(utls.X25519),
 	}
 
 	// codexRustlsSignatureAlgorithms matches rustls default signature schemes
@@ -163,17 +187,16 @@ var (
 	}
 
 	codexRustlsExtensions = []uint16{
-		0,     // server_name
-		10,    // supported_groups
-		11,    // ec_point_formats
-		13,    // signature_algorithms
-		16,    // alpn
-		23,    // extended_master_secret
-		35,    // session_ticket
-		43,    // supported_versions
-		45,    // psk_key_exchange_modes
-		51,    // key_share
-		65281, // renegotiation_info
+		0,  // server_name
+		10, // supported_groups
+		11, // ec_point_formats
+		13, // signature_algorithms
+		16, // alpn
+		23, // extended_master_secret
+		35, // session_ticket
+		43, // supported_versions
+		45, // psk_key_exchange_modes
+		51, // key_share
 	}
 )
 
@@ -189,7 +212,7 @@ func CodexRustlsProfile() *Profile {
 		SignatureAlgorithms: append([]uint16(nil), codexRustlsSignatureAlgorithms...),
 		ALPNProtocols:       []string{"h2", "http/1.1"},
 		SupportedVersions:   []uint16{utls.VersionTLS13, utls.VersionTLS12},
-		KeyShareGroups:      []uint16{uint16(utls.X25519)},
+		KeyShareGroups:      append([]uint16(nil), codexRustlsKeyShareGroups...),
 		PSKModes:            []uint16{uint16(utls.PskModeDHE)},
 		Extensions:          append([]uint16(nil), codexRustlsExtensions...),
 	}
@@ -239,7 +262,8 @@ func (p *Profile) EffectiveCurveCount() int {
 }
 
 // NewDialTLSContext builds a DialTLSContext function for the given TLS profile and optional proxy URL.
-// Supports direct connections (proxyURL == nil), HTTP CONNECT proxies ("http"), and SOCKS5 proxies ("socks5", "socks5h").
+// Supports direct connections (proxyURL == nil), HTTP/HTTPS CONNECT proxies ("http", "https"),
+// and SOCKS5 proxies ("socks5", "socks5h").
 func NewDialTLSContext(profile *Profile, proxyURL *url.URL) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {
 	if proxyURL == nil {
 		return NewDialer(profile, nil).DialTLSContext, nil
@@ -250,6 +274,8 @@ func NewDialTLSContext(profile *Profile, proxyURL *url.URL) (func(ctx context.Co
 	switch strings.ToLower(strings.TrimSpace(proxyURL.Scheme)) {
 	case "http":
 		return NewHTTPProxyDialer(profile, proxyURL).DialTLSContext, nil
+	case "https":
+		return NewHTTPSProxyDialer(profile, proxyURL).DialTLSContext, nil
 	case "socks5", "socks5h":
 		return NewSOCKS5ProxyDialer(profile, proxyURL).DialTLSContext, nil
 	default:
@@ -321,19 +347,42 @@ func NewDialer(profile *Profile, baseDialer func(ctx context.Context, network, a
 			KeepAlive: defaultDialKeepAlive,
 		}).DialContext
 	}
-	return &Dialer{profile: profile, baseDialer: baseDialer}
+	return &Dialer{
+		profile:      profile,
+		baseDialer:   baseDialer,
+		sessionCache: utls.NewLRUClientSessionCache(64),
+	}
 }
 
-// NewHTTPProxyDialer creates a new TLS fingerprint dialer that works through HTTP/HTTPS proxies.
+// NewHTTPProxyDialer creates a new TLS fingerprint dialer that works through HTTP proxies.
 // It establishes a CONNECT tunnel before performing TLS handshake with custom fingerprint.
 func NewHTTPProxyDialer(profile *Profile, proxyURL *url.URL) *HTTPProxyDialer {
-	return &HTTPProxyDialer{profile: profile, proxyURL: proxyURL}
+	return &HTTPProxyDialer{
+		profile:      profile,
+		proxyURL:     proxyURL,
+		sessionCache: utls.NewLRUClientSessionCache(64),
+	}
+}
+
+// NewHTTPSProxyDialer creates a new TLS fingerprint dialer that works through HTTPS proxies.
+// It performs an outer TLS handshake to the proxy, establishes a CONNECT tunnel, and then
+// performs an inner uTLS handshake with the target using the configured fingerprint.
+func NewHTTPSProxyDialer(profile *Profile, proxyURL *url.URL) *HTTPSProxyDialer {
+	return &HTTPSProxyDialer{
+		profile:      profile,
+		proxyURL:     proxyURL,
+		sessionCache: utls.NewLRUClientSessionCache(64),
+	}
 }
 
 // NewSOCKS5ProxyDialer creates a new TLS fingerprint dialer that works through SOCKS5 proxies.
 // It establishes a SOCKS5 tunnel before performing TLS handshake with custom fingerprint.
 func NewSOCKS5ProxyDialer(profile *Profile, proxyURL *url.URL) *SOCKS5ProxyDialer {
-	return &SOCKS5ProxyDialer{profile: profile, proxyURL: proxyURL}
+	return &SOCKS5ProxyDialer{
+		profile:      profile,
+		proxyURL:     proxyURL,
+		sessionCache: utls.NewLRUClientSessionCache(64),
+	}
 }
 
 // DialTLSContext establishes a TLS connection through SOCKS5 proxy with the configured fingerprint.
@@ -383,7 +432,95 @@ func (d *SOCKS5ProxyDialer) DialTLSContext(ctx context.Context, network, addr st
 	slog.Debug("tls_fingerprint_socks5_tunnel_established")
 
 	// Step 3: Perform TLS handshake on the tunnel with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr)
+	return performTLSHandshake(ctx, conn, d.profile, addr, d.sessionCache)
+}
+
+// establishHTTPConnectTunnel writes an HTTP CONNECT request over conn (plain TCP or TLS-to-proxy)
+// and validates a 200 response before clearing the deadline.
+func establishHTTPConnectTunnel(ctx context.Context, conn net.Conn, proxyURL *url.URL, addr string) error {
+	connectDeadline := time.Now().Add(defaultDialTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(connectDeadline) {
+		connectDeadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(connectDeadline)
+
+	req := &http.Request{
+		Method: "CONNECT",
+		URL:    &url.URL{Opaque: addr},
+		Host:   addr,
+		Header: make(http.Header),
+	}
+	if proxyURL != nil && proxyURL.User != nil {
+		username := proxyURL.User.Username()
+		password, _ := proxyURL.User.Password()
+		auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+		req.Header.Set("Proxy-Authorization", "Basic "+auth)
+	}
+
+	slog.Debug("tls_fingerprint_http_proxy_sending_connect", "target", addr)
+	if err := req.Write(conn); err != nil {
+		slog.Debug("tls_fingerprint_http_proxy_write_failed", "error", err)
+		return fmt.Errorf("write CONNECT request: %w", err)
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		slog.Debug("tls_fingerprint_http_proxy_read_response_failed", "error", err)
+		return fmt.Errorf("read CONNECT response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		slog.Debug("tls_fingerprint_http_proxy_connect_failed_status", "status_code", resp.StatusCode, "status", resp.Status)
+		return fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	slog.Debug("tls_fingerprint_http_proxy_tunnel_established")
+	return nil
+}
+
+// DialTLSContext establishes a TLS connection through an HTTPS proxy with the configured fingerprint.
+// Flow: TCP connect to proxy -> outer TLS to proxy -> CONNECT tunnel -> inner uTLS handshake
+func (d *HTTPSProxyDialer) DialTLSContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	slog.Debug("tls_fingerprint_https_proxy_connecting", "proxy", d.proxyURL.Host, "target", addr)
+
+	proxyAddr := d.proxyURL.Host
+	if d.proxyURL.Port() == "" {
+		proxyAddr = net.JoinHostPort(d.proxyURL.Hostname(), "443")
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultDialKeepAlive,
+	}
+	rawConn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, fmt.Errorf("connect to https proxy: %w", err)
+	}
+
+	outerCfg := &tls.Config{
+		ServerName: d.proxyURL.Hostname(),
+		MinVersion: tls.VersionTLS12,
+	}
+	if d.ProxyTLSConfig != nil {
+		outerCfg = d.ProxyTLSConfig.Clone()
+		if outerCfg.ServerName == "" {
+			outerCfg.ServerName = d.proxyURL.Hostname()
+		}
+	}
+	outerTLSConn := tls.Client(rawConn, outerCfg)
+	hsCtx, cancel := context.WithTimeout(ctx, defaultTLSHandshakeTimeout)
+	defer cancel()
+	if err := outerTLSConn.HandshakeContext(hsCtx); err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("https proxy outer TLS handshake failed: %w", err)
+	}
+
+	if err := establishHTTPConnectTunnel(ctx, outerTLSConn, d.proxyURL, addr); err != nil {
+		_ = outerTLSConn.Close()
+		return nil, err
+	}
+
+	return performTLSHandshake(ctx, outerTLSConn, d.profile, addr, d.sessionCache)
 }
 
 // DialTLSContext establishes a TLS connection through HTTP proxy with the configured fingerprint.
@@ -391,12 +528,10 @@ func (d *SOCKS5ProxyDialer) DialTLSContext(ctx context.Context, network, addr st
 func (d *HTTPProxyDialer) DialTLSContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	slog.Debug("tls_fingerprint_http_proxy_connecting", "proxy", d.proxyURL.Host, "target", addr)
 
-	// Step 1: TCP connect to proxy server
 	var proxyAddr string
 	if d.proxyURL.Port() != "" {
 		proxyAddr = d.proxyURL.Host
 	} else {
-		// Default ports
 		if d.proxyURL.Scheme == "https" {
 			proxyAddr = net.JoinHostPort(d.proxyURL.Hostname(), "443")
 		} else {
@@ -415,58 +550,13 @@ func (d *HTTPProxyDialer) DialTLSContext(ctx context.Context, network, addr stri
 	}
 	slog.Debug("tls_fingerprint_http_proxy_connected", "proxy_addr", proxyAddr)
 
-	// Bound the CONNECT tunnel exchange so a stalled proxy cannot hang indefinitely.
-	connectDeadline := time.Now().Add(defaultDialTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(connectDeadline) {
-		connectDeadline = ctxDeadline
-	}
-	_ = conn.SetDeadline(connectDeadline)
-
-	// Step 2: Send CONNECT request to establish tunnel
-	req := &http.Request{
-		Method: "CONNECT",
-		URL:    &url.URL{Opaque: addr},
-		Host:   addr,
-		Header: make(http.Header),
-	}
-
-	// Add proxy authentication if present
-	if d.proxyURL.User != nil {
-		username := d.proxyURL.User.Username()
-		password, _ := d.proxyURL.User.Password()
-		auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-		req.Header.Set("Proxy-Authorization", "Basic "+auth)
-	}
-
-	slog.Debug("tls_fingerprint_http_proxy_sending_connect", "target", addr)
-	if err := req.Write(conn); err != nil {
+	if err := establishHTTPConnectTunnel(ctx, conn, d.proxyURL, addr); err != nil {
 		_ = conn.Close()
-		slog.Debug("tls_fingerprint_http_proxy_write_failed", "error", err)
-		return nil, fmt.Errorf("write CONNECT request: %w", err)
+		return nil, err
 	}
-
-	// Step 3: Read CONNECT response
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, req)
-	if err != nil {
-		_ = conn.Close()
-		slog.Debug("tls_fingerprint_http_proxy_read_response_failed", "error", err)
-		return nil, fmt.Errorf("read CONNECT response: %w", err)
-	}
-	// CONNECT response has no body; do not defer resp.Body.Close() as it wraps the
-	// same conn that will be used for the TLS handshake.
-
-	if resp.StatusCode != http.StatusOK {
-		_ = conn.Close()
-		slog.Debug("tls_fingerprint_http_proxy_connect_failed_status", "status_code", resp.StatusCode, "status", resp.Status)
-		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
-	}
-	// Clear CONNECT deadline before handing the tunnel to TLS handshake and caller I/O.
-	_ = conn.SetDeadline(time.Time{})
-	slog.Debug("tls_fingerprint_http_proxy_tunnel_established")
 
 	// Step 4: Perform TLS handshake on the tunnel with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr)
+	return performTLSHandshake(ctx, conn, d.profile, addr, d.sessionCache)
 }
 
 // DialTLSContext establishes a TLS connection with the configured fingerprint.
@@ -482,20 +572,23 @@ func (d *Dialer) DialTLSContext(ctx context.Context, network, addr string) (net.
 	slog.Debug("tls_fingerprint_tcp_connected", "addr", addr)
 
 	// Perform TLS handshake with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr)
+	return performTLSHandshake(ctx, conn, d.profile, addr, d.sessionCache)
 }
 
 // performTLSHandshake performs the uTLS handshake on an established connection.
 // It builds a ClientHello spec from the profile, applies it, and completes the handshake.
 // On failure, conn is closed and an error is returned.
-func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, addr string) (net.Conn, error) {
+func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, addr string, sessionCache utls.ClientSessionCache) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
 	}
 
 	spec := buildClientHelloSpecFromProfile(profile)
-	tlsCfg := &utls.Config{ServerName: host}
+	tlsCfg := &utls.Config{
+		ServerName:         host,
+		ClientSessionCache: sessionCache,
+	}
 	if profile != nil && profile.RootCAs != nil {
 		tlsCfg.RootCAs = profile.RootCAs
 	}
@@ -593,7 +686,7 @@ func buildClientHelloSpecFromProfile(profile *Profile) *utls.ClientHelloSpec {
 		supportedVersions = profile.SupportedVersions
 	}
 
-	keyShareGroups := []utls.CurveID{utls.X25519}
+	keyShareGroups := defaultKeyShareGroups
 	if profile != nil && len(profile.KeyShareGroups) > 0 {
 		keyShareGroups = toUTLSCurves(profile.KeyShareGroups)
 	}

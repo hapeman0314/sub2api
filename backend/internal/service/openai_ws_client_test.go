@@ -266,13 +266,19 @@ func TestCoderOpenAIWSClientDialer_ProxyTransportsConfigureUTLS(t *testing.T) {
 		require.Equal(t, proxyURL, resolvedHTTP.String())
 	}
 
-	// HTTPS proxy falls back to net/http Proxy without plaintext CONNECT DialTLSContext.
+	// HTTPS proxy now uses HTTPSProxyDialer (outer TLS + CONNECT + inner uTLS).
 	httpsProxyClient, err := impl.proxyHTTPClient("https://127.0.0.1:38443")
 	require.NoError(t, err)
 	httpsTr, ok := httpsProxyClient.Transport.(*http.Transport)
 	require.True(t, ok)
 	require.NotNil(t, httpsTr.Proxy)
-	require.Nil(t, httpsTr.DialTLSContext)
+	require.NotNil(t, httpsTr.DialTLSContext)
+	resolvedHTTPS, err := httpsTr.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "chatgpt.com"}})
+	require.NoError(t, err)
+	require.Nil(t, resolvedHTTPS)
+	resolvedHTTP, err := httpsTr.Proxy(&http.Request{URL: &url.URL{Scheme: "http", Host: "example.com"}})
+	require.NoError(t, err)
+	require.Equal(t, "https://127.0.0.1:38443", resolvedHTTP.String())
 }
 
 func TestCoderOpenAIWSClientDialer_ProxiedWSSUsesRustlsUTLSThroughHTTPConnectProxy(t *testing.T) {

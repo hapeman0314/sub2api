@@ -1,9 +1,12 @@
 package tlsfingerprint
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,12 +26,12 @@ func TestCodexRustlsProfile_ClientHelloSpec(t *testing.T) {
 		t.Fatalf("expected EnableGREASE=false")
 	}
 
-	wantCiphers := []uint16{0x1301, 0x1302, 0x1303, 0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8}
+	wantCiphers := []uint16{0x1302, 0x1301, 0x1303, 0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8}
 	if !reflect.DeepEqual(profile.CipherSuites, wantCiphers) {
 		t.Fatalf("cipher suites mismatch:\ngot:  %#x\nwant: %#x", profile.CipherSuites, wantCiphers)
 	}
 
-	wantCurves := []uint16{uint16(utls.X25519), uint16(utls.CurveP256), uint16(utls.CurveP384)}
+	wantCurves := []uint16{uint16(utls.X25519MLKEM768), uint16(utls.X25519), uint16(utls.CurveP256), uint16(utls.CurveP384)}
 	if !reflect.DeepEqual(profile.Curves, wantCurves) {
 		t.Fatalf("curves mismatch: got %v, want %v", profile.Curves, wantCurves)
 	}
@@ -38,7 +41,7 @@ func TestCodexRustlsProfile_ClientHelloSpec(t *testing.T) {
 		t.Fatalf("ALPN mismatch: got %v, want %v", profile.ALPNProtocols, wantALPN)
 	}
 
-	wantExtOrder := []uint16{0, 10, 11, 13, 16, 23, 35, 43, 45, 51, 65281}
+	wantExtOrder := []uint16{0, 10, 11, 13, 16, 23, 35, 43, 45, 51}
 	if !reflect.DeepEqual(profile.Extensions, wantExtOrder) {
 		t.Fatalf("extensions mismatch: got %v, want %v", profile.Extensions, wantExtOrder)
 	}
@@ -82,7 +85,6 @@ func TestCodexRustlsProfile_ClientHelloSpec(t *testing.T) {
 		},
 		func(e utls.TLSExtension) bool { _, ok := e.(*utls.PSKKeyExchangeModesExtension); return ok },
 		func(e utls.TLSExtension) bool { _, ok := e.(*utls.KeyShareExtension); return ok },
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.RenegotiationInfoExtension); return ok },
 	}
 	for i, check := range extChecks {
 		if !check(spec.Extensions[i]) {
@@ -94,7 +96,7 @@ func TestCodexRustlsProfile_ClientHelloSpec(t *testing.T) {
 	profile.CipherSuites[0] = 0x0000
 	profile.ALPNProtocols[0] = "mutated"
 	fresh := CodexRustlsProfile()
-	if fresh.CipherSuites[0] != 0x1301 || fresh.ALPNProtocols[0] != "h2" {
+	if fresh.CipherSuites[0] != 0x1302 || fresh.ALPNProtocols[0] != "h2" {
 		t.Fatalf("CodexRustlsProfile returned shared mutable slices")
 	}
 }
@@ -143,6 +145,7 @@ func TestNewDialTLSContext_ProxyRoutingAndValidation(t *testing.T) {
 
 	for _, raw := range []string{
 		"http://127.0.0.1:8080",
+		"https://127.0.0.1:8443",
 		"socks5://127.0.0.1:1080",
 		"socks5h://user:pass@127.0.0.1:1080",
 	} {
@@ -156,7 +159,6 @@ func TestNewDialTLSContext_ProxyRoutingAndValidation(t *testing.T) {
 	}
 
 	for _, raw := range []string{
-		"https://127.0.0.1:8443",
 		"ftp://127.0.0.1:21",
 		"http://",
 	} {
@@ -296,5 +298,124 @@ func TestNewDialTLSContext_LocalTLSHandshakeCapturesRustlsClientHello(t *testing
 	mu.Unlock()
 	if !reflect.DeepEqual(wsHello.SupportedProtos, []string{"http/1.1"}) {
 		t.Fatalf("server observed WS ALPN %v, want [http/1.1]", wsHello.SupportedProtos)
+	}
+}
+
+func TestHTTPSProxyDialer_OuterTLSConnectAndInnerUTLS(t *testing.T) {
+	// Start target TLS server capturing inner ClientHello.
+	var (
+		mu       sync.Mutex
+		captured *tls.ClientHelloInfo
+	)
+	targetCertSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	targetCerts := targetCertSrv.TLS.Certificates
+	targetLeaf := targetCertSrv.Certificate()
+	targetCertSrv.Close()
+
+	targetTLS := &tls.Config{
+		Certificates: targetCerts,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	targetSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	targetSrv.EnableHTTP2 = true
+	targetSrv.TLS = &tls.Config{
+		Certificates: targetCerts,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			copied := *chi
+			copied.CipherSuites = append([]uint16(nil), chi.CipherSuites...)
+			copied.SupportedCurves = append([]tls.CurveID(nil), chi.SupportedCurves...)
+			copied.SupportedProtos = append([]string(nil), chi.SupportedProtos...)
+			captured = &copied
+			mu.Unlock()
+			return targetTLS, nil
+		},
+	}
+	targetSrv.StartTLS()
+	defer targetSrv.Close()
+
+	// Start local HTTPS CONNECT proxy server.
+	proxyCertSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	proxyCerts := proxyCertSrv.TLS.Certificates
+	proxyLeaf := proxyCertSrv.Certificate()
+	proxyCertSrv.Close()
+
+	proxyLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: proxyCerts})
+	if err != nil {
+		t.Fatalf("listen https proxy: %v", err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+
+	go func() {
+		for {
+			c, acceptErr := proxyLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(clientConn net.Conn) {
+				defer func() { _ = clientConn.Close() }()
+				br := bufio.NewReader(clientConn)
+				req, readErr := http.ReadRequest(br)
+				if readErr != nil || req.Method != http.MethodConnect {
+					return
+				}
+				upConn, dialErr := net.Dial("tcp", req.Host)
+				if dialErr != nil {
+					_, _ = io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = upConn.Close() }()
+				_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(upConn, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(clientConn, upConn); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+
+	targetRoots := x509.NewCertPool()
+	targetRoots.AddCert(targetLeaf)
+	proxyRoots := x509.NewCertPool()
+	proxyRoots.AddCert(proxyLeaf)
+
+	profile := CodexRustlsProfile()
+	profile.RootCAs = targetRoots
+
+	proxyURL, err := url.Parse("https://" + proxyLn.Addr().String())
+	if err != nil {
+		t.Fatalf("parse proxy url: %v", err)
+	}
+	dialer := NewHTTPSProxyDialer(profile, proxyURL)
+	dialer.ProxyTLSConfig = &tls.Config{RootCAs: proxyRoots, ServerName: "127.0.0.1"}
+
+	parsedTarget, err := url.Parse(targetSrv.URL)
+	if err != nil {
+		t.Fatalf("parse target url: %v", err)
+	}
+
+	conn, err := dialer.DialTLSContext(context.Background(), "tcp", parsedTarget.Host)
+	if err != nil {
+		t.Fatalf("HTTPSProxyDialer.DialTLSContext failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if got := NegotiatedProtocol(conn); got != "h2" {
+		t.Fatalf("expected inner ALPN h2 via HTTPS proxy, got %q", got)
+	}
+	mu.Lock()
+	innerHello := captured
+	mu.Unlock()
+	if innerHello == nil {
+		t.Fatalf("expected target to observe inner uTLS ClientHello")
+	}
+	if !reflect.DeepEqual(innerHello.CipherSuites, codexRustlsCipherSuites) {
+		t.Fatalf("inner cipher suites mismatch: got %#x, want %#x", innerHello.CipherSuites, codexRustlsCipherSuites)
+	}
+	if len(innerHello.SupportedCurves) == 0 || innerHello.SupportedCurves[0] != tls.CurveID(utls.X25519MLKEM768) {
+		t.Fatalf("expected inner TLS ClientHello to advertise X25519MLKEM768 first, got %v", innerHello.SupportedCurves)
 	}
 }

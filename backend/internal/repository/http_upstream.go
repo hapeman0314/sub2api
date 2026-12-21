@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/imroc/req/v3"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/mod/semver"
 	"golang.org/x/net/http2"
@@ -1601,8 +1602,9 @@ func (d *deferredCloseReadCloser) release(closeIfNeverRead bool) {
 // profiles that advertise "h2" in ALPN, with transparent HTTP/1.1 fallback
 // when an upstream TLS server negotiates a non-h2 protocol.
 type tlsFingerprintH2RoundTripper struct {
-	h2                    *http2.Transport
+	h2                    *req.Transport
 	h1                    *http.Transport
+	pseudoHeaderOrder     []string
 	responseHeaderTimeout time.Duration
 	h1FallbackHosts       sync.Map // key: lowercase host -> time.Time expiry
 }
@@ -1632,13 +1634,18 @@ func (t *tlsFingerprintH2RoundTripper) RoundTrip(req *http.Request) (*http.Respo
 	}
 
 	h2Req := req.Clone(h2Ctx)
+	if len(t.pseudoHeaderOrder) > 0 {
+		if h2Req.Header == nil {
+			h2Req.Header = make(http.Header)
+		}
+		h2Req.Header[http2PseudoHeaderOrderKey] = t.pseudoHeaderOrder
+	}
 	var holder *deferredCloseReadCloser
 	if req.Body != nil && req.Body != http.NoBody {
 		holder = &deferredCloseReadCloser{rc: req.Body}
 		h2Req.Body = holder
 	}
 
-	//nolint:staticcheck // SA1019: custom uTLS DialTLSContext requires x/net/http2.Transport
 	resp, err := t.h2.RoundTrip(h2Req)
 	if err == nil {
 		headersReceived.Store(true)
@@ -1688,7 +1695,6 @@ func (t *tlsFingerprintH2RoundTripper) CloseIdleConnections() {
 		return
 	}
 	if t.h2 != nil {
-		//nolint:staticcheck // SA1019: custom uTLS DialTLSContext requires x/net/http2.Transport
 		t.h2.CloseIdleConnections()
 	}
 	if t.h1 != nil {
@@ -1760,12 +1766,8 @@ func buildHTTP1TLSFingerprintTransport(settings poolSettings, proxyURL *url.URL,
 			}
 			return &proxyCopy, nil
 		}
-	case "https":
-		// The fingerprint dialer emits a plaintext CONNECT preface and cannot
-		// establish TLS to an HTTPS proxy. Keep proxy routing via net/http.
-		return buildUpstreamTransport(settings, proxyURL, upstreamProtocolModeDefault)
-	case "http":
-		slog.Debug("tls_fingerprint_transport_http_connect", "proxy", proxyURL.Host)
+	case "http", "https":
+		slog.Debug("tls_fingerprint_transport_http_connect", "scheme", scheme, "proxy", proxyURL.Host)
 		dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, proxyURL)
 		if err != nil {
 			return nil, err
@@ -1792,13 +1794,13 @@ func buildHTTP1TLSFingerprintTransport(settings poolSettings, proxyURL *url.URL,
 }
 
 // buildUpstreamTransportWithTLSFingerprint 构建带 TLS 指纹伪装的 Transport。
-// 当 profile.ALPNProtocols 包含 "h2" 且代理支持 uTLS 隧道（直连/http/socks5/socks5h）时，
-// 返回支持 HTTP/2（uTLS + ALPN 校验）与 HTTP/1.1 自动回退的 RoundTripper；
+// 当 profile.ALPNProtocols 包含 "h2" 且代理支持 uTLS 隧道（直连/http/https/socks5/socks5h）时，
+// 返回支持 HTTP/2（uTLS + Akamai H2 指纹对齐 + ALPN 校验）与 HTTP/1.1 自动回退的 RoundTripper；
 // 否则返回 HTTP/1.1 *http.Transport，保持原有行为不变。
 func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (http.RoundTripper, error) {
 	if proxyURL != nil {
 		scheme := strings.ToLower(proxyURL.Scheme)
-		if scheme != "http" && scheme != "socks5" && scheme != "socks5h" {
+		if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
 			return buildHTTP1TLSFingerprintTransport(settings, proxyURL, profile)
 		}
 	}
@@ -1816,26 +1818,29 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 		return nil, err
 	}
 
-	h2Transport := &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			conn, dialErr := h2DialTLS(ctx, network, addr)
-			if dialErr != nil {
-				return nil, dialErr
-			}
-			if alpn := tlsfingerprint.NegotiatedProtocol(conn); alpn != "h2" {
-				_ = conn.Close()
-				return nil, fmt.Errorf("%w: negotiated %q", errTLSFingerprintALPNNotH2, alpn)
-			}
-			return conn, nil
-		},
-		IdleConnTimeout: settings.idleConnTimeout,
-		ReadIdleTimeout: openAIHTTP2ReadIdleTimeout,
-		PingTimeout:     openAIHTTP2PingTimeout,
+	h2Transport := req.T().EnableForceHTTP2()
+	// Clear default http.ProxyFromEnvironment so env proxies never bypass uTLS DialTLSContext.
+	h2Transport.Proxy = nil
+	h2Transport.IdleConnTimeout = settings.idleConnTimeout
+	h2Transport.SetHTTP2ReadIdleTimeout(openAIHTTP2ReadIdleTimeout).
+		SetHTTP2PingTimeout(openAIHTTP2PingTimeout)
+	pseudoHeaderOrder := applyHTTP2FingerprintForProfile(h2Transport, profile)
+	h2Transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, dialErr := h2DialTLS(ctx, network, addr)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		if alpn := tlsfingerprint.NegotiatedProtocol(conn); alpn != "h2" {
+			_ = conn.Close()
+			return nil, fmt.Errorf("%w: negotiated %q", errTLSFingerprintALPNNotH2, alpn)
+		}
+		return conn, nil
 	}
 
 	return &tlsFingerprintH2RoundTripper{
 		h2:                    h2Transport,
 		h1:                    h1Transport,
+		pseudoHeaderOrder:     pseudoHeaderOrder,
 		responseHeaderTimeout: settings.responseHeaderTimeout,
 	}, nil
 }
