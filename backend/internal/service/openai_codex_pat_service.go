@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,6 +16,10 @@ import (
 )
 
 func newCodexAuthUTLSHTTPClient(proxyURL string, timeout, responseHeaderTimeout time.Duration) (*http.Client, func(), error) {
+	return newCodexAuthUTLSHTTPClientWithRootCAs(proxyURL, timeout, responseHeaderTimeout, nil)
+}
+
+func newCodexAuthUTLSHTTPClientWithRootCAs(proxyURL string, timeout, responseHeaderTimeout time.Duration, rootCAs *x509.CertPool) (*http.Client, func(), error) {
 	var parsedProxy *url.URL
 	if trimmed := strings.TrimSpace(proxyURL); trimmed != "" {
 		var err error
@@ -26,7 +31,11 @@ func newCodexAuthUTLSHTTPClient(proxyURL string, timeout, responseHeaderTimeout 
 			return nil, func() {}, infraerrors.New(http.StatusBadRequest, "INVALID_PROXY_URL", "invalid proxy url")
 		}
 	}
-	dialTLS, err := tlsfingerprint.NewDialTLSContext(tlsfingerprint.CodexRustlsProfile(), parsedProxy)
+	profile := tlsfingerprint.CodexRustlsProfile().CloneWithHTTP1ALPN()
+	if rootCAs != nil {
+		profile.RootCAs = rootCAs
+	}
+	dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, parsedProxy)
 	if err != nil {
 		// Unsupported proxy scheme: fall back to standard httpclient without bypassing the proxy.
 		client, fallbackErr := httpclient.GetClient(httpclient.Options{

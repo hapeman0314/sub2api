@@ -485,9 +485,10 @@ func TestOpenAIAgentIdentityChatRecoveryKeepsAutoDerivedSessionIsolationStable(t
 	require.Equal(t, firstKey, secondKey)
 	_, ok := codexUUIDv7TimestampMs(firstKey)
 	require.True(t, ok, "synthesized /chat/completions session key must be UUIDv7")
-	require.Equal(t, firstKey, upstream.requests[0].Header.Get("session-id"))
+	require.Empty(t, upstream.requests[0].Header.Get("session-id"))
+	require.Empty(t, upstream.requests[0].Header.Get("conversation_id"))
+	require.Empty(t, upstream.requests[0].Header.Get("thread-id"))
 	require.Equal(t, firstKey, upstream.requests[0].Header.Get("session_id"))
-	require.Equal(t, upstream.requests[0].Header.Get("session-id"), upstream.requests[1].Header.Get("session-id"))
 	require.Equal(t, upstream.requests[0].Header.Get("session_id"), upstream.requests[1].Header.Get("session_id"))
 }
 

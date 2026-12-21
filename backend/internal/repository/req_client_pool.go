@@ -17,12 +17,13 @@ import (
 
 // reqClientOptions 定义 req 客户端的构建参数
 type reqClientOptions struct {
-	ProxyURL    string        // 代理 URL（支持 http/https/socks5）
-	Timeout     time.Duration // 请求超时时间
-	Impersonate bool          // 是否模拟浏览器指纹（当前为 Firefox，Chrome 伪装会被 chatgpt.com 的 Cloudflare 质询）
-	ForceHTTP2  bool          // 是否强制使用 HTTP/2
-	CodexTLS    bool          // 是否使用 Codex rustls TLS 指纹（不注入浏览器 UA/sec-fetch 头）
-	AccountID   int64         // 可选：按账号隔离客户端连接池与 TLS 会话，0 表示沿用共享池
+	ProxyURL          string        // 代理 URL（支持 http/https/socks5）
+	Timeout           time.Duration // 请求超时时间
+	Impersonate       bool          // 是否模拟浏览器指纹（当前为 Firefox，Chrome 伪装会被 chatgpt.com 的 Cloudflare 质询）
+	ImpersonateChrome bool          // 是否模拟 Chromium/Edge 浏览器 TLS+H2 指纹（不含过时 Chrome 120 公共头，由调用方提供 Edge UA）
+	ForceHTTP2        bool          // 是否强制使用 HTTP/2
+	CodexTLS          bool          // 是否使用 Codex rustls TLS 指纹（不注入浏览器 UA/sec-fetch 头）
+	AccountID         int64         // 可选：按账号隔离客户端连接池与 TLS 会话，0 表示沿用共享池
 }
 
 const maxSharedReqClients = 1024
@@ -51,6 +52,21 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		}
 	}
 
+	client, err := newReqClient(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	evictSharedReqClientsIfOversized()
+	actual, _ := sharedReqClients.LoadOrStore(key, client)
+	if c, ok := actual.(*req.Client); ok {
+		return c, nil
+	}
+	return client, nil
+}
+
+// newReqClient constructs an uncached req.Client with the requested options.
+func newReqClient(opts reqClientOptions) (*req.Client, error) {
 	client := req.C().SetTimeout(opts.Timeout).SetCookieJar(nil)
 	if opts.ForceHTTP2 {
 		client = client.EnableForceHTTP2()
@@ -62,6 +78,13 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		// 订阅到期时间因此长期不更新（见 issue #4825）。Firefox 伪装的 UA/头部组合
 		// 在同一出口 IP 下稳定通过，故改用 Firefox 指纹。
 		client = client.ImpersonateFirefox().SetCookieJar(nil)
+	} else if opts.ImpersonateChrome {
+		// Edge 134 shares Chromium's BoringSSL TLS + HTTP/2 stack. ImpersonateChrome
+		// installs Chromium H2 settings, connection flow, header priority, and ordering;
+		// upgrade TLS to HelloChrome_Auto (Chrome 133+) and clear Chrome 120 / macOS /
+		// navigate default headers so callers supply their own Edge User-Agent cleanly.
+		client = client.ImpersonateChrome().SetTLSFingerprintChrome().SetCookieJar(nil)
+		client.Headers = make(http.Header)
 	}
 	trimmed, parsed, err := proxyurl.Parse(opts.ProxyURL)
 	if err != nil {
@@ -71,6 +94,9 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		pseudoOrder := applyCodexHTTP2Fingerprint(client.GetTransport())
 		if len(pseudoOrder) > 0 {
 			client = client.SetCommonPseudoHeaderOder(pseudoOrder...)
+		}
+		if len(codexHTTP2HeaderOrder) > 0 {
+			client = client.SetCommonHeaderOrder(codexHTTP2HeaderOrder...)
 		}
 		scheme := ""
 		if parsed != nil {
@@ -106,14 +132,7 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 	} else if trimmed != "" {
 		client.SetProxyURL(trimmed)
 	}
-	client = instrumentReqClient(client)
-
-	evictSharedReqClientsIfOversized()
-	actual, _ := sharedReqClients.LoadOrStore(key, client)
-	if c, ok := actual.(*req.Client); ok {
-		return c, nil
-	}
-	return client, nil
+	return instrumentReqClient(client), nil
 }
 
 func evictSharedReqClientsIfOversized() {
@@ -155,6 +174,9 @@ func buildReqClientKey(opts reqClientOptions) string {
 		opts.Impersonate,
 		opts.ForceHTTP2,
 	)
+	if opts.ImpersonateChrome {
+		base += "|impersonate_chrome"
+	}
 	if opts.CodexTLS {
 		base += "|codex_tls"
 	}

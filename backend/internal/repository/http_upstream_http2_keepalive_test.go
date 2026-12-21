@@ -44,7 +44,7 @@ func TestEnableHTTP2KeepAlive_EnablesPingHealthCheck(t *testing.T) {
 		readIdleTimeout time.Duration
 		pingTimeout     time.Duration
 	}{
-		{upstreamProtocolModeOpenAIH2, 15 * time.Second, 15 * time.Second},
+		{upstreamProtocolModeOpenAIH2, openAIHTTP2ReadIdleTimeout, openAIHTTP2PingTimeout},
 		{upstreamProtocolModeLongStreamH2, 10 * time.Second, 5 * time.Second},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {

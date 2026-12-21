@@ -22,6 +22,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
 
@@ -116,6 +117,7 @@ type DubiasProbeService struct {
 	grokTokenProvider         *GrokTokenProvider
 	antigravityGatewayService *AntigravityGatewayService
 	settingService            *SettingService
+	identityService           *IdentityService
 	tlsFPProfileService       *TLSFingerprintProfileService
 	cfg                       *config.Config
 
@@ -172,6 +174,13 @@ func (s *DubiasProbeService) SetAntigravityGatewayService(g *AntigravityGatewayS
 func (s *DubiasProbeService) SetSettingService(svc *SettingService) {
 	if s != nil {
 		s.settingService = svc
+	}
+}
+
+// SetIdentityService wires IdentityService so Claude OAuth probes reuse each account's cached fingerprint.
+func (s *DubiasProbeService) SetIdentityService(svc *IdentityService) {
+	if s != nil {
+		s.identityService = svc
 	}
 }
 
@@ -458,6 +467,8 @@ type dubiasProbeTarget struct {
 	effort            string
 	proxyURL          string
 	tlsProfile        *tlsfingerprint.Profile
+	claudeFingerprint *Fingerprint
+	claudeSessionID   string
 	secrets           []string
 }
 
@@ -635,6 +646,18 @@ func (s *DubiasProbeService) resolveAnthropicProbeTarget(
 		}
 		target.authToken = token
 		target.apiURL = testClaudeAPIURL
+		var fp *Fingerprint
+		if s.identityService != nil {
+			if loaded, fpErr := s.identityService.GetOrCreateFingerprint(ctx, credentialAccount.ID, http.Header{}); fpErr == nil && loaded != nil {
+				fp = loaded
+			}
+		}
+		if fp == nil {
+			df := defaultFingerprintForAccount(credentialAccount.ID)
+			fp = &df
+		}
+		target.claudeFingerprint = fp
+		target.claudeSessionID = uuid.NewString()
 		return nil
 
 	case credentialAccount.Type == AccountTypeAPIKey:
@@ -1458,9 +1481,20 @@ func buildDubiasProbePayload(target *dubiasProbeTarget, prompt string, isTokeniz
 			},
 		}
 		if target.transport == dubiasTransportClaudeOAuth {
-			body["system"] = []any{
-				map[string]any{"type": "text", "text": claudeCodeSystemPrompt},
+			metadataUserID, _, userAgent := buildClaudeOAuthProbeIdentity(target.credentialAccount, target.claudeFingerprint, target.claudeSessionID)
+			systemBlocks := make([]any, 0, 2)
+			if msgBody, err := marshalOpenAIUpstreamJSON(map[string]any{"messages": body["messages"]}); err == nil {
+				cliVersion := ExtractCLIVersion(userAgent)
+				if cliVersion == "" {
+					cliVersion = claude.EffectiveCLIVersion()
+				}
+				if billingText, err := buildBillingAttributionText(msgBody, cliVersion); err == nil && billingText != "" {
+					systemBlocks = append(systemBlocks, map[string]any{"type": "text", "text": billingText})
+				}
 			}
+			systemBlocks = append(systemBlocks, map[string]any{"type": "text", "text": claudeCodeSystemPrompt})
+			body["system"] = systemBlocks
+			body["metadata"] = map[string]any{"user_id": metadataUserID}
 		}
 		return body
 
@@ -1605,13 +1639,43 @@ func (s *DubiasProbeService) applyProbeHeaders(ctx context.Context, req *http.Re
 		return nil
 
 	case dubiasTransportClaudeOAuth:
-		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("anthropic-version", "2023-06-01")
-		for k, v := range claude.DefaultHeaders() {
-			req.Header.Set(k, v)
+		fp := target.claudeFingerprint
+		if fp == nil {
+			df := defaultFingerprintForAccount(target.credentialAccount.ID)
+			fp = &df
 		}
-		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
-		req.Header.Set("Authorization", "Bearer "+target.authToken)
+		setHeaderRaw(req.Header, "content-type", "application/json")
+		setHeaderRaw(req.Header, "Accept", "application/json")
+		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
+		setHeaderRaw(req.Header, "authorization", "Bearer "+target.authToken)
+		setHeaderRaw(req.Header, "accept-language", "*")
+		setHeaderRaw(req.Header, "sec-fetch-mode", "cors")
+		setHeaderRaw(req.Header, resolveWireCasing("accept-encoding"), "br, gzip, deflate")
+		applyClaudeFingerprintHeaders(req, fp)
+		for k, v := range claude.DefaultHeaders() {
+			if v == "" {
+				continue
+			}
+			if (isStainlessPersonaHeader(k) || k == "User-Agent") && getHeaderRaw(req.Header, k) != "" {
+				continue
+			}
+			setHeaderRaw(req.Header, resolveWireCasing(k), v)
+		}
+		setHeaderRaw(req.Header, "x-stainless-helper-method", "stream")
+		setHeaderRaw(req.Header, "x-client-request-id", uuid.NewString())
+		sessionID := target.claudeSessionID
+		if sessionID == "" {
+			if uid := gjson.GetBytes(bodyBytes, "metadata.user_id").String(); uid != "" {
+				if parsed := ParseMetadataUserID(uid); parsed != nil {
+					sessionID = parsed.SessionID
+				}
+			}
+		}
+		if sessionID == "" {
+			sessionID = uuid.NewString()
+		}
+		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", sessionID)
+		setHeaderRaw(req.Header, "anthropic-beta", mergeAnthropicBetaDropping(claude.FullClaudeCodeMimicryBetas(), "", defaultDroppedBetasSet))
 		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 		return nil
 

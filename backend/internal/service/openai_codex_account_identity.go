@@ -9,13 +9,36 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 const codexAccountIdentityNamespaceVersion = "v1"
 
-const codexAccountIdentitySourceContextKey = "openai_codex_account_identity_source"
+const (
+	codexAccountIdentitySourceContextKey        = "openai_codex_account_identity_source"
+	codexPassthroughRawPromptCacheKeyContextKey = "openai_codex_passthrough_raw_prompt_cache_key"
+)
+
+func stageCodexPassthroughRawPromptCacheKey(c *gin.Context, raw string) {
+	if c == nil {
+		return
+	}
+	c.Set(codexPassthroughRawPromptCacheKeyContextKey, strings.TrimSpace(raw))
+}
+
+func codexPassthroughRawPromptCacheKey(c *gin.Context) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	val, ok := c.Get(codexPassthroughRawPromptCacheKeyContextKey)
+	if !ok {
+		return "", false
+	}
+	s, ok := val.(string)
+	return s, ok
+}
 
 // prepareCodexAccountIdentitySource resolves credential shadows once per selected
 // attempt. The handler reuses gin.Context across failover attempts, so every entry
@@ -86,18 +109,34 @@ func codexAccountIdentityNamespace(account *Account) string {
 // isolateOpenAIUpstreamSessionID preserves the existing API-key isolation while
 // adding the selected OAuth credential namespace. A scheduler failover therefore
 // cannot send the same session/conversation identity through two upstream accounts.
-// Uses RFC 4122 UUIDv4 shape to stay consistent with real Codex CLI session IDs
-// and prompt_cache_key / client_metadata.session_id.
+// Uses the exact same deterministic UUIDv4 derivation as
+// scopeCodexAccountIdentityValue(..., "session", raw) so Header[session_id],
+// Header[session-id], Body.prompt_cache_key, and Body.client_metadata.session_id
+// match on every request.
 func isolateOpenAIUpstreamSessionID(apiKeyID int64, account *Account, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	namespace := codexAccountIdentityNamespace(account)
-	if namespace == "" {
+	if codexAccountIdentityNamespace(account) == "" {
 		return isolateOpenAISessionID(apiKeyID, raw)
 	}
-	return deriveStableUUIDv4(fmt.Sprintf("sub2api:openai-session:v2:u%d:a%s:%s", apiKeyID, namespace, raw))
+	return scopeCodexAccountIdentityValue(account, apiKeyID, "session", raw)
+}
+
+// ensureSessionUUID returns the canonical lowercase UUID string when value is
+// already a valid RFC 4122 UUIDv4, avoiding double-hashing of UUIDs emitted by
+// isolateOpenAIUpstreamSessionID. Non-v4, nil, or non-UUID keys (e.g. API-key
+// accounts) fall back to generateSessionUUID.
+func ensureSessionUUID(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := uuid.Parse(trimmed); err == nil && parsed.Version() == 4 && parsed.Variant() == uuid.RFC4122 {
+		return parsed.String()
+	}
+	return generateSessionUUID(trimmed)
 }
 
 func splitCodexWindowIDGeneration(raw string) (base, suffix string, ok bool) {
@@ -204,6 +243,9 @@ func codexPromptCacheKeyKind(promptCacheKey, bodySessionID, clientSessionID stri
 		if strings.TrimSpace(sessionID) != "" && promptCacheKey == sessionID {
 			return "session"
 		}
+	}
+	if strings.TrimSpace(bodySessionID) == "" && strings.TrimSpace(clientSessionID) == "" {
+		return "session"
 	}
 	return "prompt-cache"
 }

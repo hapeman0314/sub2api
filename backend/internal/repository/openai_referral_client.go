@@ -17,16 +17,38 @@ const openAIReferralURL = "https://chatgpt.com/backend-api/referrals/invite"
 const openAIReferralEntrypoint = "persistent"
 
 type openAIReferralClient struct {
-	clientFactory service.PrivacyClientFactory
-	baseURL       string
+	clientFactory        service.PrivacyClientFactory
+	accountClientFactory service.PrivacyAccountClientFactory
+	baseURL              string
 }
 
 func NewOpenAIReferralClient(factory service.PrivacyClientFactory) service.OpenAIReferralClient {
 	return &openAIReferralClient{clientFactory: factory, baseURL: openAIReferralURL}
 }
 
+// NewOpenAIReferralClientWithAccountFactory creates a referral client backed by
+// an account-isolated Firefox-impersonated req.Client pool, falling back to the
+// legacy PrivacyClientFactory when accountFactory is nil.
+func NewOpenAIReferralClientWithAccountFactory(accountFactory service.PrivacyAccountClientFactory, fallback service.PrivacyClientFactory) service.OpenAIReferralClient {
+	return &openAIReferralClient{
+		clientFactory:        fallback,
+		accountClientFactory: accountFactory,
+		baseURL:              openAIReferralURL,
+	}
+}
+
 func (c *openAIReferralClient) request(ctx context.Context, call service.OpenAIReferralCall) (*req.Request, error) {
-	client, err := c.clientFactory(call.ProxyURL)
+	var (
+		client *req.Client
+		err    error
+	)
+	if c.accountClientFactory != nil {
+		client, err = c.accountClientFactory(call.AccountID, call.ProxyURL)
+	} else if c.clientFactory != nil {
+		client, err = c.clientFactory(call.ProxyURL)
+	} else {
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_CLIENT_ERROR", "failed to build referral client")
+	}
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_CLIENT_ERROR", "failed to build referral client")
 	}

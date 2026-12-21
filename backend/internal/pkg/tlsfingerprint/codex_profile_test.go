@@ -26,7 +26,7 @@ func TestCodexRustlsProfile_ClientHelloSpec(t *testing.T) {
 		t.Fatalf("expected EnableGREASE=false")
 	}
 
-	wantCiphers := []uint16{0x1302, 0x1301, 0x1303, 0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8}
+	wantCiphers := []uint16{0x1302, 0x1301, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0x00ff}
 	if !reflect.DeepEqual(profile.CipherSuites, wantCiphers) {
 		t.Fatalf("cipher suites mismatch:\ngot:  %#x\nwant: %#x", profile.CipherSuites, wantCiphers)
 	}
@@ -36,12 +36,17 @@ func TestCodexRustlsProfile_ClientHelloSpec(t *testing.T) {
 		t.Fatalf("curves mismatch: got %v, want %v", profile.Curves, wantCurves)
 	}
 
+	wantKeyShares := []uint16{uint16(utls.X25519MLKEM768)}
+	if !reflect.DeepEqual(profile.KeyShareGroups, wantKeyShares) {
+		t.Fatalf("key share groups mismatch: got %v, want %v", profile.KeyShareGroups, wantKeyShares)
+	}
+
 	wantALPN := []string{"h2", "http/1.1"}
 	if !reflect.DeepEqual(profile.ALPNProtocols, wantALPN) {
 		t.Fatalf("ALPN mismatch: got %v, want %v", profile.ALPNProtocols, wantALPN)
 	}
 
-	wantExtOrder := []uint16{0, 10, 11, 13, 16, 23, 35, 43, 45, 51}
+	wantExtOrder := []uint16{43, 0, 11, 10, 13, 23, 16, 45, 35, 51}
 	if !reflect.DeepEqual(profile.Extensions, wantExtOrder) {
 		t.Fatalf("extensions mismatch: got %v, want %v", profile.Extensions, wantExtOrder)
 	}
@@ -67,24 +72,27 @@ func TestCodexRustlsProfile_ClientHelloSpec(t *testing.T) {
 		t.Fatalf("spec extension count: got %d, want %d", len(spec.Extensions), len(wantExtOrder))
 	}
 
-	// Verify exact extension ordering in the constructed ClientHelloSpec.
+	// Verify exact rustls 0.23 extension ordering in the constructed ClientHelloSpec.
 	extChecks := []func(utls.TLSExtension) bool{
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SNIExtension); return ok },
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SupportedCurvesExtension); return ok },
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SupportedPointsExtension); return ok },
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SignatureAlgorithmsExtension); return ok },
-		func(e utls.TLSExtension) bool {
-			alpn, ok := e.(*utls.ALPNExtension)
-			return ok && reflect.DeepEqual(alpn.AlpnProtocols, wantALPN)
-		},
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.ExtendedMasterSecretExtension); return ok },
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SessionTicketExtension); return ok },
 		func(e utls.TLSExtension) bool {
 			sv, ok := e.(*utls.SupportedVersionsExtension)
 			return ok && reflect.DeepEqual(sv.Versions, []uint16{utls.VersionTLS13, utls.VersionTLS12})
 		},
+		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SNIExtension); return ok },
+		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SupportedPointsExtension); return ok },
+		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SupportedCurvesExtension); return ok },
+		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SignatureAlgorithmsExtension); return ok },
+		func(e utls.TLSExtension) bool { _, ok := e.(*utls.ExtendedMasterSecretExtension); return ok },
+		func(e utls.TLSExtension) bool {
+			alpn, ok := e.(*utls.ALPNExtension)
+			return ok && reflect.DeepEqual(alpn.AlpnProtocols, wantALPN)
+		},
 		func(e utls.TLSExtension) bool { _, ok := e.(*utls.PSKKeyExchangeModesExtension); return ok },
-		func(e utls.TLSExtension) bool { _, ok := e.(*utls.KeyShareExtension); return ok },
+		func(e utls.TLSExtension) bool { _, ok := e.(*utls.SessionTicketExtension); return ok },
+		func(e utls.TLSExtension) bool {
+			ks, ok := e.(*utls.KeyShareExtension)
+			return ok && len(ks.KeyShares) == 1 && ks.KeyShares[0].Group == utls.X25519MLKEM768
+		},
 	}
 	for i, check := range extChecks {
 		if !check(spec.Extensions[i]) {
@@ -122,6 +130,24 @@ func TestCodexWSRustlsProfile_ClientHelloSpec(t *testing.T) {
 	}
 	if !reflect.DeepEqual(ws.Extensions, h2.Extensions) {
 		t.Fatalf("WS profile extension order differs from CodexRustlsProfile")
+	}
+}
+
+func TestProfile_CloneWithHTTP1ALPN(t *testing.T) {
+	if (*Profile)(nil).CloneWithHTTP1ALPN() != nil {
+		t.Fatalf("expected nil clone for nil profile")
+	}
+	orig := CodexRustlsProfile()
+	http1 := orig.CloneWithHTTP1ALPN()
+	if !reflect.DeepEqual(http1.ALPNProtocols, []string{"http/1.1"}) {
+		t.Fatalf("expected HTTP/1.1-only ALPN, got %v", http1.ALPNProtocols)
+	}
+	if !reflect.DeepEqual(orig.ALPNProtocols, []string{"h2", "http/1.1"}) {
+		t.Fatalf("CloneWithHTTP1ALPN mutated original ALPN: %v", orig.ALPNProtocols)
+	}
+	http1.CipherSuites[0] = 0x0000
+	if orig.CipherSuites[0] == 0x0000 {
+		t.Fatalf("CloneWithHTTP1ALPN returned shared CipherSuites slice")
 	}
 }
 

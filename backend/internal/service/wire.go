@@ -116,9 +116,73 @@ func ProvideOpenAIOAuthService(
 	proxyRepo ProxyRepository,
 	oauthClient OpenAIOAuthClient,
 	privacyClientFactory PrivacyClientFactory,
+	privacyAccountClientFactory PrivacyAccountClientFactory,
 ) *OpenAIOAuthService {
 	svc := NewOpenAIOAuthService(proxyRepo, oauthClient)
 	svc.SetPrivacyClientFactory(privacyClientFactory)
+	svc.SetPrivacyAccountClientFactory(privacyAccountClientFactory)
+	return svc
+}
+
+// ProvideAdminService constructs AdminService with account-isolated OpenAI privacy client wiring.
+func ProvideAdminService(
+	cfg *config.Config,
+	userRepo UserRepository,
+	groupRepo AdminGroupRepository,
+	accountRepo AdminAccountRepository,
+	proxyRepo ProxyRepository,
+	apiKeyRepo APIKeyRepository,
+	redeemCodeRepo RedeemCodeRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	userRPMCache UserRPMCache,
+	billingCacheService *BillingCacheService,
+	proxyProber ProxyExitInfoProber,
+	proxyLatencyCache ProxyLatencyCache,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	entClient *dbent.Client,
+	settingService *SettingService,
+	defaultSubAssigner DefaultSubscriptionAssigner,
+	userSubRepo UserSubscriptionRepository,
+	privacyClientFactory PrivacyClientFactory,
+	privacyAccountClientFactory PrivacyAccountClientFactory,
+	runtimeBlocker AccountRuntimeBlocker,
+	affiliateService *AffiliateService,
+	compositeRouteRepo CompositeModelRouteRepository,
+	compositeResolver *CompositeRouteResolver,
+	channelCacheInvalidator ChannelCacheInvalidator,
+	billingService *BillingService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+) AdminService {
+	svc := NewAdminService(
+		cfg,
+		userRepo,
+		groupRepo,
+		accountRepo,
+		proxyRepo,
+		apiKeyRepo,
+		redeemCodeRepo,
+		userGroupRateRepo,
+		userRPMCache,
+		billingCacheService,
+		proxyProber,
+		proxyLatencyCache,
+		authCacheInvalidator,
+		entClient,
+		settingService,
+		defaultSubAssigner,
+		userSubRepo,
+		privacyClientFactory,
+		runtimeBlocker,
+		affiliateService,
+		compositeRouteRepo,
+		compositeResolver,
+		channelCacheInvalidator,
+		billingService,
+		userPlatformQuotaRepo,
+	)
+	if impl, ok := svc.(*adminServiceImpl); ok {
+		impl.privacyAccountClientFactory = privacyAccountClientFactory
+	}
 	return svc
 }
 
@@ -135,6 +199,7 @@ func ProvideTokenRefreshService(
 	cfg *config.Config,
 	tempUnschedCache TempUnschedCache,
 	privacyClientFactory PrivacyClientFactory,
+	privacyAccountClientFactory PrivacyAccountClientFactory,
 	proxyRepo ProxyRepository,
 	refreshAPI *OAuthRefreshAPI,
 	runtimeBlocker AccountRuntimeBlocker,
@@ -142,6 +207,7 @@ func ProvideTokenRefreshService(
 	svc := NewTokenRefreshService(accountRepo, oauthService, openaiOAuthService, geminiOAuthService, antigravityOAuthService, cacheInvalidator, schedulerCache, cfg, tempUnschedCache, grokOAuthService)
 	// 注入 OpenAI privacy opt-out 依赖
 	svc.SetPrivacyDeps(privacyClientFactory, proxyRepo)
+	svc.SetPrivacyAccountClientFactory(privacyAccountClientFactory)
 	// 注入统一 OAuth 刷新 API（消除 TokenRefreshService 与 TokenProvider 之间的竞争条件）
 	svc.SetRefreshAPI(refreshAPI)
 	// 调用侧显式注入后台刷新策略，避免策略漂移
@@ -247,19 +313,23 @@ func ProvideOpenAIGatewayService(
 
 // ProvideOpenAIQuotaService wires the OpenAI quota query/reset service.
 // It depends on the OpenAI token provider for refreshed access tokens and uses
-// the non-browser Codex backend client factory (rustls TLS fingerprint) for
-// /backend-api/wham/* requests.
+// the account-isolated non-browser Codex backend client factory (rustls TLS
+// fingerprint) for /backend-api/wham/* requests.
 func ProvideOpenAIQuotaService(
 	accountRepo AccountRepository,
 	proxyRepo ProxyRepository,
 	tokenProvider *OpenAITokenProvider,
 	privacyClientFactory PrivacyClientFactory,
+	privacyAccountClientFactory PrivacyAccountClientFactory,
 	codexClientFactory CodexBackendClientFactory,
+	codexAccountClientFactory CodexBackendAccountClientFactory,
 	referralClient OpenAIReferralClient,
 	openAIGatewayService *OpenAIGatewayService,
 ) *OpenAIQuotaService {
 	service := NewOpenAIQuotaService(accountRepo, proxyRepo, tokenProvider, privacyClientFactory, referralClient)
+	service.SetPrivacyAccountClientFactory(privacyAccountClientFactory)
 	service.SetCodexClientFactory(codexClientFactory)
+	service.SetCodexAccountClientFactory(codexAccountClientFactory)
 	service.agentIdentityWS = openAIGatewayService
 	service.proxyRouteResolver = openAIGatewayService
 	return service
@@ -350,6 +420,7 @@ func ProvideAccountTestService(
 	tlsFPProfileService *TLSFingerprintProfileService,
 	openAIGatewayService *OpenAIGatewayService,
 	settingService *SettingService,
+	identityService *IdentityService,
 	pluginManager *PluginManager,
 ) *AccountTestService {
 	service := NewAccountTestService(
@@ -365,6 +436,7 @@ func ProvideAccountTestService(
 	service.agentIdentityWS = openAIGatewayService
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
+	service.SetIdentityService(identityService)
 	service.SetPluginManager(pluginManager)
 	return service
 }
@@ -985,7 +1057,7 @@ var ProviderSet = wire.NewSet(
 	NewBillingService,
 	ProvideBillingCacheService,
 	NewAnnouncementService,
-	NewAdminService,
+	ProvideAdminService,
 	NewGatewayService,
 	ProvideOpenAIGatewayService,
 	ProvideImageStorageSettingService,
@@ -1133,6 +1205,7 @@ func ProvideDubiasProbeService(
 	grokTokenProvider *GrokTokenProvider,
 	antigravityGatewayService *AntigravityGatewayService,
 	settingService *SettingService,
+	identityService *IdentityService,
 	tlsFPProfileService *TLSFingerprintProfileService,
 	cfg *config.Config,
 ) *DubiasProbeService {
@@ -1149,6 +1222,7 @@ func ProvideDubiasProbeService(
 	svc.SetGrokTokenProvider(grokTokenProvider)
 	svc.SetAntigravityGatewayService(antigravityGatewayService)
 	svc.SetSettingService(settingService)
+	svc.SetIdentityService(identityService)
 	return svc
 }
 
@@ -1234,8 +1308,9 @@ func ProvideChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.
 
 // ProvideClaudeResetCreditService wires the Claude reset query and, with the
 // idempotency store and Redis leases, manual redemption.
-func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, idem *IdempotencyCoordinator, locks LeaderLockCache) *ClaudeResetCreditService {
+func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, identityCache IdentityCache, idem *IdempotencyCoordinator, locks LeaderLockCache) *ClaudeResetCreditService {
 	s := NewClaudeResetCreditService(accounts, tokens, proxies, settings)
+	s.SetIdentityCache(identityCache)
 	s.ConfigureRedemption(idem, locks)
 	return s
 }

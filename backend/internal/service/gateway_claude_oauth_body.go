@@ -326,6 +326,14 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 }
 
 func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account *Account, fp *Fingerprint) string {
+	var firstUserText string
+	if parsed != nil && parsed.Body != nil {
+		firstUserText = extractFirstUserText(parsed.Body.Bytes())
+	}
+	return s.buildOAuthMetadataUserIDWithFirstUserText(parsed, account, fp, firstUserText)
+}
+
+func (s *GatewayService) buildOAuthMetadataUserIDWithFirstUserText(parsed *ParsedRequest, account *Account, fp *Fingerprint, firstUserText string) string {
 	if parsed == nil || account == nil {
 		return ""
 	}
@@ -343,13 +351,10 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
 		userID = generateClientID()
 	}
 
-	// session_id 用"会话级稳定种子"派生（账号 + 客户端区分因子 + 首条 user 文本）：
-	// 随对话在尾部追加 messages 时保持不变，贴近真实 CC 进程级稳定的 session_id。
+	// session_id 用"会话级稳定种子"派生（账号 + 客户端区分因子 + 原始首条 user 文本）：
+	// 随对话在尾部追加 messages 时保持不变，贴近真实 CC 进程级稳定的 session_id；
+	// 并且取 system 合并之前的真实首条 user 文本，避免共享同一 system prompt 的不同对话撞车。
 	// 不复用 GenerateSessionHash —— 后者是粘性路由键、按设计逐轮变化（见其测试）。
-	var firstUserText string
-	if parsed.Body != nil {
-		firstUserText = extractFirstUserText(parsed.Body.Bytes())
-	}
 	seed := buildStableSessionSeed(account.ID, sessionContextDiscriminator(parsed.SessionContext), firstUserText)
 	sessionID := generateSessionUUID(seed)
 
@@ -393,6 +398,9 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 		return body
 	}
 
+	// 先提取原始首条 user 文本用于派生 session_id，避免受后续 system 合并影响。
+	preMergeFirstUserText := extractFirstUserText(body)
+
 	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 	if systemPromptInjectionEnabled {
 		systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(model, systemPromptBlocks)
@@ -408,7 +416,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 				_, mimicMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 			}
 			if !mimicMPT {
-				if uid := s.buildOAuthMetadataUserIDFromBody(ctx, account, fp, body); uid != "" {
+				if uid := s.buildOAuthMetadataUserIDFromBodyWithFirstUserText(ctx, account, fp, body, preMergeFirstUserText); uid != "" {
 					normalizeOpts.injectMetadata = true
 					normalizeOpts.metadataUserID = uid
 				}
@@ -450,6 +458,16 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
 	fp *Fingerprint,
 	body []byte,
 ) string {
+	return s.buildOAuthMetadataUserIDFromBodyWithFirstUserText(ctx, account, fp, body, extractFirstUserText(body))
+}
+
+func (s *GatewayService) buildOAuthMetadataUserIDFromBodyWithFirstUserText(
+	ctx context.Context,
+	account *Account,
+	fp *Fingerprint,
+	body []byte,
+	firstUserText string,
+) string {
 	_ = ctx
 	if account == nil {
 		return ""
@@ -466,13 +484,13 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
 		userID = generateClientID()
 	}
 
-	// 与 buildOAuthMetadataUserID 一致：用会话级稳定种子，避免整 body 哈希导致
-	// 每轮（甚至每个 token 变化）都重算出不同的 session_id。
+	// 与 buildOAuthMetadataUserID 一致：用会话级稳定种子（基于 system 合并前的真实首条 user 文本），
+	// 避免整 body 哈希导致每轮变化，也避免共享 system prompt 的不同对话碰撞到同一 session_id。
 	var clientDiscriminator string
 	if fp != nil {
 		clientDiscriminator = fp.ClientID
 	}
-	seed := buildStableSessionSeed(account.ID, clientDiscriminator, extractFirstUserText(body))
+	seed := buildStableSessionSeed(account.ID, clientDiscriminator, firstUserText)
 	sessionID := generateSessionUUID(seed)
 
 	var uaVersion string
@@ -918,42 +936,71 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expa
 
 	out := body
 
-	// 2. 先将原始 system prompt 作为 user/assistant 消息对注入到 messages 开头，
-	//    确保后续计算 billing block 的 cc_version.{fp} 采样的是最终出站 wire messages[0]，
-	//    与真实 Claude Code CLI 保持字节级一致。
+	// 2. 将原始 system prompt 迁移至 messages[0] 尾部（保留真实首条 user 文本在最前），
+	//    不注入固定 "[System Instructions]\n" 前缀或伪造 assistant 回复轮次：
+	//    - 避免 messages[0] 下标 4/7/20 坍缩为固定字符导致 cc_version.{fp} 全量撞车；
+	//    - 确保后续计算的 billing block cc_version.{fp} 与最终出站 wire messages[0] 一致，
+	//      且随真实用户首句自然变化；
+	//    - 保留客户端原始 system cache_control 断点在迁移后的 system block 上。
 	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
 	if originalSystemText != "" && originalSystemText != ccPromptTrimmed && !hasClaudeCodePrefix(originalSystemText) {
 		instructionBlock := map[string]any{
 			"type": "text",
-			"text": "[System Instructions]\n" + originalSystemText,
+			"text": originalSystemText,
 		}
 		if originalSystemCacheControl != nil {
 			instructionBlock["cache_control"] = originalSystemCacheControl
 		}
-		instrMsg, err1 := json.Marshal(map[string]any{
-			"role": "user",
-			"content": []map[string]any{
-				instructionBlock,
-			},
-		})
-		ackMsg, err2 := json.Marshal(map[string]any{
-			"role": "assistant",
-			"content": []map[string]any{
-				{"type": "text", "text": "Understood. I will follow these instructions."},
-			},
-		})
-		if err1 == nil && err2 == nil {
-			// 重建 messages 数组：[instruction, ack, ...originalMessages]
-			items := [][]byte{instrMsg, ackMsg}
+		instructionBlockRaw, errBlock := json.Marshal(instructionBlock)
+		if errBlock == nil {
 			messagesResult := gjson.GetBytes(out, "messages")
-			if messagesResult.IsArray() {
-				messagesResult.ForEach(func(_, msg gjson.Result) bool {
-					items = append(items, []byte(msg.Raw))
-					return true
-				})
-			}
-			if next, setOk := setJSONRawBytes(out, "messages", buildJSONArrayRaw(items)); setOk {
-				out = next
+			firstMsg := messagesResult.Get("0")
+			if messagesResult.IsArray() && firstMsg.Exists() && firstMsg.Get("role").String() == "user" {
+				// 保留真实首条 user 消息内容在前，将原始 system block 追加到 messages[0].content 尾部。
+				content := firstMsg.Get("content")
+				var contentItems [][]byte
+				switch {
+				case content.Type == gjson.String:
+					if userText := content.String(); userText != "" {
+						if userBlockRaw, errUser := json.Marshal(map[string]any{
+							"type": "text",
+							"text": userText,
+						}); errUser == nil {
+							contentItems = append(contentItems, userBlockRaw)
+						}
+					}
+					contentItems = append(contentItems, instructionBlockRaw)
+				case content.IsArray():
+					content.ForEach(func(_, blk gjson.Result) bool {
+						contentItems = append(contentItems, []byte(blk.Raw))
+						return true
+					})
+					contentItems = append(contentItems, instructionBlockRaw)
+				default:
+					contentItems = [][]byte{instructionBlockRaw}
+				}
+				if next, setOk := setJSONRawBytes(out, "messages.0.content", buildJSONArrayRaw(contentItems)); setOk {
+					out = next
+				}
+			} else {
+				// 兜底：无 messages 或首条非 user 时，前置单条 user 消息承载 system 文本（不构造伪造 assistant 回复）。
+				if instrMsg, errMsg := json.Marshal(map[string]any{
+					"role":    "user",
+					"content": []json.RawMessage{instructionBlockRaw},
+				}); errMsg == nil {
+					items := [][]byte{instrMsg}
+					if messagesResult.IsArray() {
+						messagesResult.ForEach(func(_, msg gjson.Result) bool {
+							items = append(items, []byte(msg.Raw))
+							return true
+						})
+					}
+					if next, setOk := setJSONRawBytes(out, "messages", buildJSONArrayRaw(items)); setOk {
+						out = next
+					}
+				} else {
+					logger.LegacyPrintf("service.gateway", "Warning: failed to marshal system-to-messages injection")
+				}
 			}
 		} else {
 			logger.LegacyPrintf("service.gateway", "Warning: failed to marshal system-to-messages injection")

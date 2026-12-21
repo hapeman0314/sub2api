@@ -9,23 +9,27 @@ import (
 )
 
 const (
-	openAICompatClaudeCodeTodoGuardMarker       = "When using Claude Code todo or task tracking tools, keep the visible task list consistent."
+	openAICompatClaudeCodeTodoGuardMarker       = "When using todo or task tracking tools, keep the visible task list consistent."
+	openAICompatClaudeCodeTodoGuardLegacyText   = "When using Claude Code todo or task tracking tools, keep the visible task list consistent."
 	openAICompatClaudeCodeTodoGuardLegacyMarker = "<sub2api-claude-code-todo-guard>"
-	openAICompatClaudeCodeTodoGuardText         = "When using Claude Code todo or task tracking tools, keep the visible task list consistent. Do not send final or summary text while any item remains in_progress. Before finishing, asking the user to choose, or reporting a blocker, update the todo list so completed work is completed and deferred work is pending/open; leave an item in_progress only when active work will continue in the same turn."
+	openAICompatClaudeCodeTodoGuardText         = "When using todo or task tracking tools, keep the visible task list consistent. Do not send final or summary text while any item remains in_progress. Before finishing, asking the user to choose, or reporting a blocker, update the todo list so completed work is completed and deferred work is pending/open; leave an item in_progress only when active work will continue in the same turn."
 )
 
 func hasOpenAICompatClaudeCodeTodoGuardInBytes(body []byte) bool {
 	return bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardMarker)) ||
+		bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardLegacyText)) ||
 		bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardLegacyMarker))
 }
 
 func hasOpenAICompatClaudeCodeTodoGuardInItems(items []apicompat.ResponsesInputItem) bool {
 	return responsesInputItemsContainText(items, openAICompatClaudeCodeTodoGuardMarker) ||
+		responsesInputItemsContainText(items, openAICompatClaudeCodeTodoGuardLegacyText) ||
 		responsesInputItemsContainText(items, openAICompatClaudeCodeTodoGuardLegacyMarker)
 }
 
 func hasOpenAICompatClaudeCodeTodoGuardInInput(input []any) bool {
 	return inputContainsText(input, openAICompatClaudeCodeTodoGuardMarker) ||
+		inputContainsText(input, openAICompatClaudeCodeTodoGuardLegacyText) ||
 		inputContainsText(input, openAICompatClaudeCodeTodoGuardLegacyMarker)
 }
 

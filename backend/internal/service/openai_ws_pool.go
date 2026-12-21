@@ -68,9 +68,10 @@ func (e *openAIWSDialError) Unwrap() error {
 }
 
 type openAIWSAcquireRequest struct {
-	Account *Account
-	WSURL   string
-	Headers http.Header
+	Account  *Account
+	APIKeyID int64
+	WSURL    string
+	Headers  http.Header
 	// HeadersFactory is evaluated inside dialConn. It exists so credentials
 	// whose authorization is per-dial (Agent Identity) are never cached in
 	// lastAcquire or delayed prewarm state.
@@ -87,6 +88,7 @@ type openAIWSHandshakeCompatibilityKey struct {
 	// proxyURL 绑定到连接建立时使用的代理（直连为空，绑定代理不可用时为 FailClosedProxyURL）。
 	// 管理员绑定或变更账号代理后，池内旧直连/旧代理连接不可再被复用。
 	proxyURL            string
+	apiKeyID            int64
 	betaFeatures        string
 	codexInstallationID string
 	sessionIDHyphen     string
@@ -1157,10 +1159,7 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 
 retryAcquire:
 	accountID := req.Account.ID
-	compatibility := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
-	if compatibility.proxyURL == "" {
-		compatibility.proxyURL = stringsTrim(req.ProxyURL)
-	}
+	compatibility := normalizeOpenAIWSHandshakeCompatibilityForRequest(req)
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
@@ -2168,10 +2167,7 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
-	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
-	if pooledConn.handshakeCompatibility.proxyURL == "" {
-		pooledConn.handshakeCompatibility.proxyURL = stringsTrim(req.ProxyURL)
-	}
+	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibilityForRequest(req)
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	return pooledConn, nil
 }
@@ -2352,7 +2348,7 @@ func cloneOpenAIWSAcquireRequestPtr(req *openAIWSAcquireRequest) *openAIWSAcquir
 func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
-		normalizeOpenAIWSHandshakeCompatibility(a.Account, a.Headers) == normalizeOpenAIWSHandshakeCompatibility(b.Account, b.Headers)
+		normalizeOpenAIWSHandshakeCompatibilityForRequest(a) == normalizeOpenAIWSHandshakeCompatibilityForRequest(b)
 }
 
 func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
@@ -2380,6 +2376,15 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 	return strings.Join(normalized, ",")
 }
 
+func normalizeOpenAIWSHandshakeCompatibilityForRequest(req openAIWSAcquireRequest) openAIWSHandshakeCompatibilityKey {
+	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	key.apiKeyID = req.APIKeyID
+	if key.proxyURL == "" {
+		key.proxyURL = stringsTrim(req.ProxyURL)
+	}
+	return key
+}
+
 func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {
 	key := openAIWSHandshakeCompatibilityKey{
 		proxyURL:         AccountProxyURLFailClosed(account),
@@ -2387,16 +2392,15 @@ func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Head
 		reportedIdentity: account.headerOverrideReportedIdentity(headers),
 	}
 	mode := activeCodexFingerprintMode(account)
-	if mode == codexFingerprintOff {
+	if (account != nil && account.UsesOpenAICodexProtocol()) || (mode != codexFingerprintOff && mode != codexFingerprintDevice) {
+		key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
+		key.sessionIDHyphen = normalizeOpenAIWSStableIdentityHeader(headers, "session-id")
+		key.sessionIDUnderscore = normalizeOpenAIWSStableIdentityHeader(headers, "session_id")
+		key.threadID = normalizeOpenAIWSStableIdentityHeader(headers, "thread-id")
+	}
+	if mode == codexFingerprintOff || mode == codexFingerprintDevice {
 		return key
 	}
-	key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
-	if mode == codexFingerprintDevice {
-		return key
-	}
-	key.sessionIDHyphen = normalizeOpenAIWSStableIdentityHeader(headers, "session-id")
-	key.sessionIDUnderscore = normalizeOpenAIWSStableIdentityHeader(headers, "session_id")
-	key.threadID = normalizeOpenAIWSStableIdentityHeader(headers, "thread-id")
 	key.clientRequestID = normalizeOpenAIWSStableIdentityHeader(headers, "x-client-request-id")
 	key.codexWindowID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-window-id")
 	return key

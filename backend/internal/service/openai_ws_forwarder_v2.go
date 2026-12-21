@@ -220,10 +220,12 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			reqForceNewConn = true
 		}
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
+		acquireCtx = withOpenAIWSDialAccountID(acquireCtx, account.ID)
 		lease, err = s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
-			Account: effectiveAccount,
-			WSURL:   wsURL,
-			Headers: wsHeaders,
+			Account:  effectiveAccount,
+			APIKeyID: getAPIKeyIDFromContext(c),
+			WSURL:    wsURL,
+			Headers:  wsHeaders,
 			HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 				return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 			},

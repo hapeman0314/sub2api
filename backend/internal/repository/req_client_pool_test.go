@@ -401,4 +401,13 @@ func TestGetSharedReqClient_DisablesCookieJarAndIsolatesAccounts(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, acct1A, acct1B)
 	require.NotSame(t, acct1A, acct2, "distinct accounts must use isolated req clients")
+
+	oauth1A, err := createOpenAIOAuthReqClientForAccount("http://proxy.local:8080", "app_codex", "https://auth.openai.com/oauth/token", 101)
+	require.NoError(t, err)
+	oauth1B, err := createOpenAIOAuthReqClientForAccount("http://proxy.local:8080", "app_codex", "https://auth.openai.com/oauth/token", 101)
+	require.NoError(t, err)
+	oauth2, err := createOpenAIOAuthReqClientForAccount("http://proxy.local:8080", "app_codex", "https://auth.openai.com/oauth/token", 202)
+	require.NoError(t, err)
+	require.Same(t, oauth1A, oauth1B, "same account should reuse its OAuth req.Client")
+	require.NotSame(t, oauth1A, oauth2, "distinct accounts sharing a proxy must not share an OAuth req.Client pool")
 }

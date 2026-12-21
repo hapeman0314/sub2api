@@ -543,6 +543,48 @@ func applyClaudeOAuthHeaderDefaults(req *http.Request, fallbackUA string) {
 			setHeaderRaw(req.Header, resolveWireCasing(key), value)
 		}
 	}
+	if getHeaderRaw(req.Header, "accept-language") == "" {
+		setHeaderRaw(req.Header, "accept-language", "*")
+	}
+	if getHeaderRaw(req.Header, "sec-fetch-mode") == "" {
+		setHeaderRaw(req.Header, "sec-fetch-mode", "cors")
+	}
+	if getHeaderRaw(req.Header, "accept-encoding") == "" {
+		setHeaderRaw(req.Header, resolveWireCasing("accept-encoding"), "br, gzip, deflate")
+	}
+}
+
+// isStainlessPersonaHeader reports whether key is one of the per-account device/runtime
+// X-Stainless-* persona headers set by IdentityService.ApplyFingerprint.
+func isStainlessPersonaHeader(key string) bool {
+	switch strings.ToLower(key) {
+	case "x-stainless-lang",
+		"x-stainless-package-version",
+		"x-stainless-os",
+		"x-stainless-arch",
+		"x-stainless-runtime",
+		"x-stainless-runtime-version":
+		return true
+	default:
+		return false
+	}
+}
+
+// filterMimicCompatibilityClientBetas retains only the explicitly supported client
+// compatibility beta tokens for OAuth mimicry paths so unknown/third-party betas
+// are never leaked upstream.
+func filterMimicCompatibilityClientBetas(clientBeta string) string {
+	var incomingBetas []string
+	for _, token := range []string{
+		claude.BetaStructuredOutputs,
+		claude.BetaMidConversationToolChanges,
+		claude.BetaInlineTools,
+	} {
+		if containsBetaToken(clientBeta, token) {
+			incomingBetas = append(incomingBetas, token)
+		}
+	}
+	return strings.Join(incomingBetas, ",")
 }
 
 func mergeAnthropicBeta(required []string, incoming string) string {
@@ -626,17 +668,7 @@ func (s *GatewayService) computeFinalAnthropicBeta(
 			// Preserve explicitly requested compatibility tokens so the forwarded
 			// body and headers agree. Unknown betas remain excluded; policy drops
 			// still take precedence. Missing companion tokens are not inferred.
-			var incomingBetas []string
-			for _, token := range []string{
-				claude.BetaStructuredOutputs,
-				claude.BetaMidConversationToolChanges,
-				claude.BetaInlineTools,
-			} {
-				if containsBetaToken(clientBeta, token) {
-					incomingBetas = append(incomingBetas, token)
-				}
-			}
-			return mergeAnthropicBetaDropping(claude.FullClaudeCodeMimicryBetas(), strings.Join(incomingBetas, ","), effectiveDropSet), true
+			return mergeAnthropicBetaDropping(claude.FullClaudeCodeMimicryBetas(), filterMimicCompatibilityClientBetas(clientBeta), effectiveDropSet), true
 		}
 		// 真 Claude Code 客户端透传路径
 		return stripBetaTokensWithSet(s.getBetaHeader(modelID, clientBeta), effectiveDropSet), true
@@ -657,11 +689,10 @@ func (s *GatewayService) computeFinalAnthropicBeta(
 }
 
 // computeFinalCountTokensAnthropicBeta 是 count_tokens 路径上 anthropic-beta header 的
-// 计算纯函数。语义与 computeFinalAnthropicBeta 对齐，但备份了 count_tokens 独有的
-// 两条特殊规则：
+// 计算纯函数。语义与 computeFinalAnthropicBeta 对齐：
 //
 //   - OAuth mimic：requiredBetas 为 FullClaudeCodeMimicryBetas + BetaTokenCounting；
-//     count_tokens 另外保留客户端 beta，而 messages mimic 仅保留明确支持的兼容性 token。
+//     与 messages mimic 一致，仅保留明确支持的客户端兼容性 beta，过滤未知/第三方 beta。
 //   - OAuth 透传 + 客户端未传 anthropic-beta：补齐 CountTokensBetaHeader
 //   - OAuth 透传 + 客户端传了：补齐 BetaTokenCounting（如果未含）
 //
@@ -682,12 +713,8 @@ func (s *GatewayService) computeFinalCountTokensAnthropicBeta(
 
 	if tokenType == "oauth" {
 		if mimicClaudeCode {
-			// 与原代码严格等价：original buildCountTokensRequest 在 count_tokens mimic
-			// 分支上**不**会跳过白名单透传（与 messages mimic 路径不同），所以
-			// incomingBeta = req.Header[anthropic-beta] = 客户端透传过来的 client beta。
-			// 重构后直接从 clientHeaders 拿同一个值，保持行为一致。
 			requiredBetas := append(claude.FullClaudeCodeMimicryBetas(), claude.BetaTokenCounting)
-			return mergeAnthropicBetaDropping(requiredBetas, clientBeta, effectiveDropSet), true
+			return mergeAnthropicBetaDropping(requiredBetas, filterMimicCompatibilityClientBetas(clientBeta), effectiveDropSet), true
 		}
 		if clientBeta == "" {
 			return claude.CountTokensBetaHeader, true
@@ -988,31 +1015,40 @@ func buildBetaTokenSet(tokens []string) map[string]struct{} {
 
 var defaultDroppedBetasSet = buildBetaTokenSet(claude.DroppedBetas)
 
-// applyClaudeCodeMimicHeaders forces "Claude Code-like" request headers.
-// This mirrors opencode-anthropic-auth behavior: do not trust downstream
-// headers when using Claude Code-scoped OAuth credentials.
+// applyClaudeCodeMimicHeaders forces "Claude Code-like" request headers while
+// preserving per-account device/runtime X-Stainless-* persona headers already
+// populated by IdentityService.ApplyFingerprint.
 // mimicUserAgent 由调用方在同一请求内取一次传入，保证出站 User-Agent 头与
 // 请求体 billing attribution 的 cc_version 版本号严格一致。
 func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool, mimicUserAgent string) {
 	if req == nil {
 		return
 	}
-	// Start with the standard defaults (fill missing).
+	// Start with the standard defaults (fill missing, including X-Stainless-* when
+	// no per-account fingerprint was applied).
 	applyClaudeOAuthHeaderDefaults(req, mimicUserAgent)
-	// Then force key headers to match Claude Code fingerprint regardless of what the client sent.
+	// Force required mimicry headers while keeping per-account X-Stainless-* persona
+	// headers intact (only filled when missing above).
 	// 使用 resolveWireCasing 确保 key 与真实 wire format 一致（如 "x-app" 而非 "X-App"）
 	for key, value := range claude.DefaultHeaders() {
 		if value == "" {
 			continue
 		}
-		if key == "User-Agent" {
+		if isStainlessPersonaHeader(key) && getHeaderRaw(req.Header, key) != "" {
+			continue
+		}
+		if key == "User-Agent" && mimicUserAgent != "" {
 			// 版本号与 billing 路径共用同一字符串（见 mimicUserAgent 注释）。
 			value = mimicUserAgent
 		}
 		setHeaderRaw(req.Header, resolveWireCasing(key), value)
 	}
-	// Real Claude CLI uses Accept: application/json (even for streaming).
+	// Real Claude CLI uses Accept: application/json (even for streaming) and Node.js
+	// undici fetch headers (accept-language, sec-fetch-mode, Accept-Encoding).
 	setHeaderRaw(req.Header, "Accept", "application/json")
+	setHeaderRaw(req.Header, "accept-language", "*")
+	setHeaderRaw(req.Header, "sec-fetch-mode", "cors")
+	setHeaderRaw(req.Header, resolveWireCasing("accept-encoding"), "br, gzip, deflate")
 	if isStream {
 		setHeaderRaw(req.Header, "x-stainless-helper-method", "stream")
 	}

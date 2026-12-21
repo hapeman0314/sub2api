@@ -12,14 +12,40 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
+type openAIOAuthAccountIDContextKey struct{}
+
+// WithOpenAIOAuthAccountID attaches an OpenAI account ID to ctx so the
+// repository OAuth client can isolate its req.Client connection pool and TLS
+// session cache per account.
+func WithOpenAIOAuthAccountID(ctx context.Context, accountID int64) context.Context {
+	if ctx == nil || accountID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, openAIOAuthAccountIDContextKey{}, accountID)
+}
+
+// OpenAIOAuthAccountIDFromContext extracts the OpenAI account ID attached by
+// WithOpenAIOAuthAccountID, returning 0 when absent.
+func OpenAIOAuthAccountIDFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	id, _ := ctx.Value(openAIOAuthAccountIDContextKey{}).(int64)
+	if id <= 0 {
+		return 0
+	}
+	return id
+}
+
 // OpenAIOAuthService handles OpenAI OAuth authentication flows
 type OpenAIOAuthService struct {
-	siwcTokenRequest     siwcTokenRequest
-	siwcRefreshAPI       *OAuthRefreshAPI
-	sessionStore         *openai.SessionStore
-	proxyRepo            ProxyRepository
-	oauthClient          OpenAIOAuthClient
-	privacyClientFactory PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
+	siwcTokenRequest            siwcTokenRequest
+	siwcRefreshAPI              *OAuthRefreshAPI
+	sessionStore                *openai.SessionStore
+	proxyRepo                   ProxyRepository
+	oauthClient                 OpenAIOAuthClient
+	privacyClientFactory        PrivacyClientFactory        // 用于调用 chatgpt.com/backend-api（Firefox 伪装）
+	privacyAccountClientFactory PrivacyAccountClientFactory // 按账号隔离的 Firefox 伪装客户端工厂
 }
 
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
@@ -32,10 +58,15 @@ func NewOpenAIOAuthService(proxyRepo ProxyRepository, oauthClient OpenAIOAuthCli
 	}
 }
 
-// SetPrivacyClientFactory 注入 ImpersonateChrome 客户端工厂，
+// SetPrivacyClientFactory 注入浏览器指纹伪装客户端工厂，
 // 用于调用 chatgpt.com/backend-api 获取账号信息（plan_type 等）。
 func (s *OpenAIOAuthService) SetPrivacyClientFactory(factory PrivacyClientFactory) {
 	s.privacyClientFactory = factory
+}
+
+// SetPrivacyAccountClientFactory 注入按账号隔离的浏览器指纹伪装客户端工厂。
+func (s *OpenAIOAuthService) SetPrivacyAccountClientFactory(factory PrivacyAccountClientFactory) {
+	s.privacyAccountClientFactory = factory
 }
 
 // OpenAIAuthURLResult contains the authorization URL and session info
@@ -298,16 +329,22 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 		tokenInfo.PlanType = userInfo.PlanType
 	}
 
-	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
-
+	// Do not trigger Firefox-impersonated ChatGPT web calls (accounts/check,
+	// subscriptions, account_user_setting) on routine rustls token refreshes;
+	// enrichment stays on initial OAuth ExchangeCode / onboarding.
 	return tokenInfo, nil
 }
 
 // enrichTokenInfo 通过 ChatGPT backend-api 补全 tokenInfo 并设置隐私（best-effort）。
 // 从 accounts/check 获取最新 plan_type、subscription_expires_at、email，
-// 然后尝试关闭训练数据共享。适用于所有获取/刷新 token 的路径。
-func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string) {
-	if tokenInfo.AccessToken == "" || s.privacyClientFactory == nil {
+// 然后尝试关闭训练数据共享。仅在首次 OAuth 换码或显式补齐缺失元数据时调用。
+func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string, accountID ...int64) {
+	var acctID int64
+	if len(accountID) > 0 && accountID[0] > 0 {
+		acctID = accountID[0]
+	}
+	clientFactory := bindPrivacyAccountClientFactory(s.privacyAccountClientFactory, s.privacyClientFactory, acctID)
+	if tokenInfo.AccessToken == "" || clientFactory == nil {
 		return
 	}
 
@@ -321,7 +358,7 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 	// accounts/check 命中的记录不属于个人账号时，必须改用个人订阅端点拿到期时间，
 	// 否则会把 workspace 权益的 expires_at 当成个人订阅到期日展示。
 	forcePersonalSubscriptionLookup := false
-	if info := fetchChatGPTAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, orgID); info != nil {
+	if info := fetchChatGPTAccountInfo(ctx, clientFactory, tokenInfo.AccessToken, proxyURL, orgID); info != nil {
 		// chatgpt_plan_type from the ID token is the canonical personal-plan value.
 		// accounts/check is a multi-account/workspace endpoint; inactive team or
 		// business workspaces can otherwise overwrite Pro/Free with internal
@@ -347,13 +384,13 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 		}
 	}
 	if forcePersonalSubscriptionLookup || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
-		if expiresAt := fetchChatGPTSubscriptionExpiresAt(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, resolveChatGPTSubscriptionAccountID(tokenInfo, orgID)); expiresAt != "" {
+		if expiresAt := fetchChatGPTSubscriptionExpiresAt(ctx, clientFactory, tokenInfo.AccessToken, proxyURL, resolveChatGPTSubscriptionAccountID(tokenInfo, orgID)); expiresAt != "" {
 			tokenInfo.SubscriptionExpiresAt = expiresAt
 		}
 	}
 
 	// 尝试设置隐私（关闭训练数据共享），best-effort
-	tokenInfo.PrivacyMode = disableOpenAITraining(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL)
+	tokenInfo.PrivacyMode = disableOpenAITraining(ctx, clientFactory, tokenInfo.AccessToken, proxyURL)
 }
 
 func shouldApplyChatGPTAccountInfoPlanType(current, candidate string) bool {
@@ -410,6 +447,10 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		return s.ValidateCodexPersonalAccessToken(ctx, accessToken, proxyURL)
 	}
 
+	if account.ID > 0 {
+		ctx = WithOpenAIOAuthAccountID(ctx, account.ID)
+	}
+
 	refreshToken := account.GetCredential("refresh_token")
 	if refreshToken == "" {
 		if accessToken != "" {
@@ -429,7 +470,9 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 				tokenInfo.ExpiresAt = expiresAt.Unix()
 				tokenInfo.ExpiresIn = int64(time.Until(*expiresAt).Seconds())
 			}
-			s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+			if strings.TrimSpace(tokenInfo.PlanType) == "" || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
+				s.enrichTokenInfo(ctx, tokenInfo, proxyURL, account.ID)
+			}
 			return tokenInfo, nil
 		}
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_NO_REFRESH_TOKEN", "no refresh token available")

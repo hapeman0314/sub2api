@@ -235,6 +235,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughWithRoute(
 			reqStream = false
 		}
 
+		rawPromptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+		stageCodexPassthroughRawPromptCacheKey(c, rawPromptCacheKey)
+
 		accountScopedBody, accountScoped, scopeErr := applyCodexAccountIdentityClientMetadataRaw(body, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
 		if scopeErr != nil {
 			return nil, scopeErr
@@ -742,6 +745,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		// only that token while preserving any independent beta negotiation.
 		stripOpenAILegacyResponsesBeta(req.Header)
 		promptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+		if rawPromptCacheKey, staged := codexPassthroughRawPromptCacheKey(c); staged {
+			promptCacheKey = rawPromptCacheKey
+		}
 		req.Host = "chatgpt.com"
 		if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, account); err != nil {
 			return nil, fmt.Errorf("resolve chatgpt account headers: %w", err)

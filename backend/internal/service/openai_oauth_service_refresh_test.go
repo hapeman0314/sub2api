@@ -15,7 +15,9 @@ import (
 )
 
 type openaiOAuthClientRefreshStub struct {
-	refreshCalls int32
+	refreshCalls  int32
+	lastAccountID int64
+	refreshResp   *openai.TokenResponse
 }
 
 func (s *openaiOAuthClientRefreshStub) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*openai.TokenResponse, error) {
@@ -24,11 +26,19 @@ func (s *openaiOAuthClientRefreshStub) ExchangeCode(ctx context.Context, code, c
 
 func (s *openaiOAuthClientRefreshStub) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*openai.TokenResponse, error) {
 	atomic.AddInt32(&s.refreshCalls, 1)
+	s.lastAccountID = OpenAIOAuthAccountIDFromContext(ctx)
+	if s.refreshResp != nil {
+		return s.refreshResp, nil
+	}
 	return nil, errors.New("not implemented")
 }
 
 func (s *openaiOAuthClientRefreshStub) RefreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL string, clientID string) (*openai.TokenResponse, error) {
 	atomic.AddInt32(&s.refreshCalls, 1)
+	s.lastAccountID = OpenAIOAuthAccountIDFromContext(ctx)
+	if s.refreshResp != nil {
+		return s.refreshResp, nil
+	}
 	return nil, errors.New("not implemented")
 }
 
@@ -209,4 +219,45 @@ func TestOpenAITokenProvider_NoRefreshTokenExpiredAccessTokenReturnsError(t *tes
 	require.Error(t, err)
 	require.Empty(t, token)
 	require.Contains(t, err.Error(), "refresh_token is missing")
+}
+
+func TestOpenAIOAuthService_RoutineRefreshSkipsFirefoxEnrichAndPassesAccountID(t *testing.T) {
+	client := &openaiOAuthClientRefreshStub{
+		refreshResp: &openai.TokenResponse{
+			AccessToken:  "fresh-access-token",
+			RefreshToken: "fresh-refresh-token",
+			ExpiresIn:    3600,
+		},
+	}
+	svc := NewOpenAIOAuthService(nil, client)
+	defer svc.Stop()
+
+	var privacyCalls int32
+	svc.SetPrivacyClientFactory(func(proxyURL string) (*req.Client, error) {
+		atomic.AddInt32(&privacyCalls, 1)
+		return nil, errors.New("must not be called on routine refresh")
+	})
+	svc.SetPrivacyAccountClientFactory(func(accountID int64, proxyURL string) (*req.Client, error) {
+		atomic.AddInt32(&privacyCalls, 1)
+		return nil, errors.New("must not be called on routine refresh")
+	})
+
+	account := &Account{
+		ID:       88,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":  "old-access-token",
+			"refresh_token": "old-refresh-token",
+			"client_id":     openai.ClientID,
+		},
+	}
+
+	info, err := svc.RefreshAccountToken(context.Background(), account)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	require.Equal(t, "fresh-access-token", info.AccessToken)
+	require.Equal(t, int32(1), atomic.LoadInt32(&client.refreshCalls))
+	require.Equal(t, int64(88), client.lastAccountID, "accountID must be passed via context for account-isolated req.Client pool")
+	require.Zero(t, atomic.LoadInt32(&privacyCalls), "routine token refresh must NOT trigger Firefox enrichTokenInfo burst")
 }

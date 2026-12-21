@@ -263,20 +263,20 @@ func TestComputeFinalCountTokensAnthropicBeta_OAuthMimic_AlwaysIncludesContextMa
 		"count_tokens 路径必须含 token-counting beta")
 }
 
-// 重构等价性回归：
-// 原 main buildCountTokensRequest 在 count_tokens mimic 分支上不跳过白名单透传
-// （与 messages mimic 不同），incomingBeta 取自客户端透传。重构后必须从 clientHeaders
-// 拿同一个值并 merge，否则会丢失客户端 beta。
-func TestComputeFinalCountTokensAnthropicBeta_OAuthMimic_PreservesClientBeta(t *testing.T) {
+// count_tokens mimic 路径与 messages mimic 对齐：仅保留明确支持的客户端兼容性 beta，
+// 过滤任意第三方/未知 beta，防止在 OAuth 账号上泄露第三方 beta 指纹。
+func TestComputeFinalCountTokensAnthropicBeta_OAuthMimic_FiltersUnknownClientBeta(t *testing.T) {
 	s := newTestGatewayServiceForBeta(false)
 	hdr := http.Header{}
-	hdr.Set("anthropic-beta", "custom-experimental-beta,context-1m-2025-08-07")
+	hdr.Set("anthropic-beta", "custom-experimental-beta,"+claude.BetaStructuredOutputs+",context-1m-2025-08-07")
 	final, ok := s.computeFinalCountTokensAnthropicBeta("oauth", true, "claude-haiku-4-5", hdr, []byte(`{}`), nil)
 	require.True(t, ok)
-	require.True(t, anthropicBetaTokensContains(final, "custom-experimental-beta"),
-		"count_tokens mimic 不同于 messages mimic：原代码会保留客户端透传的 beta")
-	require.True(t, anthropicBetaTokensContains(final, "context-1m-2025-08-07"),
-		"客户端透传的其他 beta token 同样需要保留")
+	require.False(t, anthropicBetaTokensContains(final, "custom-experimental-beta"),
+		"count_tokens mimic 不应盲目透传未知/第三方 beta")
+	require.False(t, anthropicBetaTokensContains(final, "context-1m-2025-08-07"),
+		"不在兼容性白名单内的客户端 beta 不应合并")
+	require.True(t, anthropicBetaTokensContains(final, claude.BetaStructuredOutputs),
+		"明确支持的兼容性 beta 应保留")
 	require.True(t, anthropicBetaTokensContains(final, claude.BetaContextManagement),
 		"同时 FullClaudeCodeMimicryBetas 不打折扣")
 	require.True(t, anthropicBetaTokensContains(final, claude.BetaTokenCounting),
@@ -403,7 +403,8 @@ func TestApplyClaudeCodeOAuthMimicryToBody_HaikuRewritesSystem(t *testing.T) {
 	require.Len(t, system, 3)
 	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
 	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
-	require.Contains(t, gjson.GetBytes(out, "messages.0.content.0.text").String(), "Pi project instructions")
+	require.Equal(t, "hello", gjson.GetBytes(out, "messages.0.content.0.text").String())
+	require.Equal(t, "Pi project instructions", gjson.GetBytes(out, "messages.0.content.1.text").String())
 	require.Equal(t, "claude-haiku-4-5-20251001", gjson.GetBytes(out, "model").String())
 }
 
@@ -421,9 +422,9 @@ func TestApplyClaudeCodeOAuthMimicryToBody_FableOmitsRefusedExpansion(t *testing
 	require.Contains(t, system[0].Get("text").String(), "x-anthropic-billing-header:")
 	require.Equal(t, claudeCodeSystemPrompt, system[1].Get("text").String())
 	require.NotContains(t, string(out), claudeCodeSystemPromptExpansion)
-	require.Contains(t, gjson.GetBytes(out, "messages.0.content.0.text").String(), "Project instructions")
-	require.Equal(t, "Understood. I will follow these instructions.", gjson.GetBytes(out, "messages.1.content.0.text").String())
-	require.Equal(t, "hello", gjson.GetBytes(out, "messages.2.content").String())
+	require.Len(t, gjson.GetBytes(out, "messages").Array(), 1)
+	require.Equal(t, "hello", gjson.GetBytes(out, "messages.0.content.0.text").String())
+	require.Equal(t, "Project instructions", gjson.GetBytes(out, "messages.0.content.1.text").String())
 }
 
 // ============================================================================

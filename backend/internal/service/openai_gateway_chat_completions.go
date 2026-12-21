@@ -525,7 +525,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletionsWithRoute(
 				if !compatPromptCacheTenantIsolated {
 					sessionKey = isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), upstreamPromptCacheKey)
 				}
-				upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
+				upstreamReq.Header.Set("session_id", ensureSessionUUID(sessionKey))
 			}
 		}
 

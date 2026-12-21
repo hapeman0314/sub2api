@@ -2,11 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,5 +134,104 @@ func TestOpenAICodexSubscriptionSKUsSurviveCredentialBuild(t *testing.T) {
 			creds := svc.BuildAccountCredentials(&OpenAITokenInfo{AccessToken: "fixture", PlanType: plan, AuthMode: mode})
 			require.Equal(t, plan, creds["plan_type"])
 		}
+	}
+}
+
+func TestCodexHTTP1UTLSTransportsAdvertiseHTTP1OnlyALPN(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		observedALPNs   [][]string
+		observedProtos  []int
+	)
+
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leaf := certSrv.Certificate()
+	certSrv.Close()
+
+	srvTLS := &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		observedProtos = append(observedProtos, r.ProtoMajor)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			observedALPNs = append(observedALPNs, append([]string(nil), chi.SupportedProtos...))
+			mu.Unlock()
+			return srvTLS, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+
+	t.Run("newCodexAuthUTLSHTTPClient_direct_clienthello", func(t *testing.T) {
+		// Exercise the exact production newCodexAuthUTLSHTTPClient dialer without replacing
+		// DialTLSContext: the server captures ClientHello ALPN before client cert verification.
+		client, closeIdle, err := newCodexAuthUTLSHTTPClient("", 5*time.Second, 5*time.Second)
+		require.NoError(t, err)
+		defer closeIdle()
+		tr, ok := client.Transport.(*http.Transport)
+		require.True(t, ok)
+		require.False(t, tr.ForceAttemptHTTP2)
+
+		resp, err := client.Get(srv.URL)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		require.Error(t, err, "untrusted self-signed test cert should fail verification after sending ClientHello")
+	})
+
+	t.Run("newCodexAuthUTLSHTTPClient_with_root_cas", func(t *testing.T) {
+		client, closeIdle, err := newCodexAuthUTLSHTTPClientWithRootCAs("", 5*time.Second, 5*time.Second, roots)
+		require.NoError(t, err)
+		defer closeIdle()
+		tr, ok := client.Transport.(*http.Transport)
+		require.True(t, ok)
+		require.False(t, tr.ForceAttemptHTTP2)
+
+		resp, err := client.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, 1, resp.ProtoMajor)
+	})
+
+	t.Run("newOpenAICodexProbeHTTPClient", func(t *testing.T) {
+		baseProfile := tlsfingerprint.CodexRustlsProfile()
+		baseProfile.RootCAs = roots
+		require.Equal(t, []string{"h2", "http/1.1"}, baseProfile.ALPNProtocols)
+
+		client, closeIdle, err := newOpenAICodexProbeHTTPClient(baseProfile, "")
+		require.NoError(t, err)
+		defer closeIdle()
+
+		resp, err := client.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, 1, resp.ProtoMajor)
+		// Original profile passed in must not be mutated.
+		require.Equal(t, []string{"h2", "http/1.1"}, baseProfile.ALPNProtocols)
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, observedALPNs, 3)
+	for i, alpn := range observedALPNs {
+		require.Equal(t, []string{"http/1.1"}, alpn, "call %d must advertise HTTP/1.1-only ALPN", i)
+	}
+	require.Len(t, observedProtos, 2)
+	for i, proto := range observedProtos {
+		require.Equal(t, 1, proto, "completed request %d must negotiate HTTP/1.1 on the wire", i)
 	}
 }

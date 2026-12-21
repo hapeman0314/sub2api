@@ -146,17 +146,19 @@ var (
 	}
 
 	// codexRustlsCipherSuites matches rustls 0.23+ default cipher suite ordering
-	// used by codex-rs (reqwest + rustls/aws-lc-rs): AES-256-GCM precedes AES-128-GCM.
+	// used by codex-rs (reqwest + rustls/aws-lc-rs): AES-256-GCM precedes AES-128-GCM,
+	// with TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00ff) appended.
 	codexRustlsCipherSuites = []uint16{
 		0x1302, // TLS_AES_256_GCM_SHA384
 		0x1301, // TLS_AES_128_GCM_SHA256
 		0x1303, // TLS_CHACHA20_POLY1305_SHA256
-		0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
 		0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+		0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
 		0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-		0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 		0xc030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+		0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 		0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+		0x00ff, // TLS_EMPTY_RENEGOTIATION_INFO_SCSV
 	}
 
 	codexRustlsCurves = []uint16{
@@ -166,9 +168,9 @@ var (
 		uint16(utls.CurveP384),
 	}
 
+	// rustls 0.23 sends a single initial key share for the highest-preference group.
 	codexRustlsKeyShareGroups = []uint16{
 		uint16(utls.X25519MLKEM768),
-		uint16(utls.X25519),
 	}
 
 	// codexRustlsSignatureAlgorithms matches rustls default signature schemes
@@ -186,16 +188,17 @@ var (
 		0x0601, // rsa_pkcs1_sha512
 	}
 
+	// codexRustlsExtensions matches rustls 0.23 ClientHello extension emission order.
 	codexRustlsExtensions = []uint16{
-		0,  // server_name
-		10, // supported_groups
-		11, // ec_point_formats
-		13, // signature_algorithms
-		16, // alpn
-		23, // extended_master_secret
-		35, // session_ticket
 		43, // supported_versions
+		0,  // server_name
+		11, // ec_point_formats
+		10, // supported_groups
+		13, // signature_algorithms
+		23, // extended_master_secret
+		16, // alpn
 		45, // psk_key_exchange_modes
+		35, // session_ticket
 		51, // key_share
 	}
 )
@@ -225,6 +228,26 @@ func CodexWSRustlsProfile() *Profile {
 	p.Name = "Built-in Codex WS (rustls)"
 	p.ALPNProtocols = []string{"http/1.1"}
 	return p
+}
+
+// CloneWithHTTP1ALPN returns a copy of p with ALPNProtocols restricted to
+// ["http/1.1"] so transports with ForceAttemptHTTP2=false never advertise h2
+// ALPN while speaking HTTP/1.1 on the wire.
+func (p *Profile) CloneWithHTTP1ALPN() *Profile {
+	if p == nil {
+		return nil
+	}
+	clone := *p
+	clone.CipherSuites = append([]uint16(nil), p.CipherSuites...)
+	clone.Curves = append([]uint16(nil), p.Curves...)
+	clone.PointFormats = append([]uint16(nil), p.PointFormats...)
+	clone.SignatureAlgorithms = append([]uint16(nil), p.SignatureAlgorithms...)
+	clone.ALPNProtocols = []string{"http/1.1"}
+	clone.SupportedVersions = append([]uint16(nil), p.SupportedVersions...)
+	clone.KeyShareGroups = append([]uint16(nil), p.KeyShareGroups...)
+	clone.PSKModes = append([]uint16(nil), p.PSKModes...)
+	clone.Extensions = append([]uint16(nil), p.Extensions...)
+	return &clone
 }
 
 // NodeJSDefaultProfile returns the built-in Node.js 24.x TLS profile.
@@ -597,6 +620,13 @@ func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, a
 	if err := tlsConn.ApplyPreset(spec); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("apply TLS preset: %w", err)
+	}
+	// Work around uTLS v1.8.2: when KeyShareExtension sends only a single PQ hybrid
+	// share (e.g. X25519MLKEM768, matching rustls 0.23), ApplyPreset sets MlkemEcdhe
+	// but leaves KeyShareKeys.Ecdhe nil, causing TLS 1.3 handshake to fail with
+	// alertInternalError. Populate Ecdhe from MlkemEcdhe without altering the wire hello.
+	if keys := tlsConn.HandshakeState.State13.KeyShareKeys; keys != nil && keys.Ecdhe == nil && keys.MlkemEcdhe != nil {
+		keys.Ecdhe = keys.MlkemEcdhe
 	}
 
 	handshakeCtx, cancel := context.WithTimeout(ctx, defaultTLSHandshakeTimeout)

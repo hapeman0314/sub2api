@@ -22,7 +22,15 @@ func NewOpenAIOAuthClient() service.OpenAIOAuthClient {
 }
 
 type openaiOAuthService struct {
-	tokenURL string
+	tokenURL      string
+	clientFactory func(proxyURL, clientID, targetURL string) (*req.Client, error)
+}
+
+func (s *openaiOAuthService) reqClient(ctx context.Context, proxyURL, clientID, targetURL string) (*req.Client, error) {
+	if s != nil && s.clientFactory != nil {
+		return s.clientFactory(proxyURL, clientID, targetURL)
+	}
+	return createOpenAIOAuthReqClientForAccount(proxyURL, clientID, targetURL, service.OpenAIOAuthAccountIDFromContext(ctx))
 }
 
 func (s *openaiOAuthService) tokenURLForClient(clientID string) string {
@@ -49,7 +57,7 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 	}
 
 	targetURL := s.tokenURLForClient(clientID)
-	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL)
+	client, err := s.reqClient(ctx, proxyURL, clientID, targetURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
@@ -107,7 +115,7 @@ func (s *openaiOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 
 func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL, clientID string) (*openai.TokenResponse, error) {
 	targetURL := s.tokenURLForClient(clientID)
-	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL)
+	client, err := s.reqClient(ctx, proxyURL, clientID, targetURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
@@ -149,22 +157,47 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 }
 
 func createOpenAIReqClient(proxyURL string) (*req.Client, error) {
+	return createOpenAIReqClientForAccount(proxyURL, 0)
+}
+
+func createOpenAIReqClientForAccount(proxyURL string, accountID int64) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
-		ProxyURL: proxyURL,
-		Timeout:  120 * time.Second,
+		ProxyURL:  proxyURL,
+		Timeout:   120 * time.Second,
+		AccountID: accountID,
 	})
 }
 
-func createOpenAIOAuthReqClient(proxyURL, clientID, targetURL string) (*req.Client, error) {
+func openAIOAuthReqClientOptions(proxyURL, clientID, targetURL string) reqClientOptions {
+	return openAIOAuthReqClientOptionsForAccount(proxyURL, clientID, targetURL, 0)
+}
+
+func openAIOAuthReqClientOptionsForAccount(proxyURL, clientID, targetURL string, accountID int64) reqClientOptions {
+	isHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "https://")
 	if clientID == openai.ExcelClientID {
-		return createOpenAIReqClient(proxyURL)
+		return reqClientOptions{
+			ProxyURL:          proxyURL,
+			Timeout:           120 * time.Second,
+			ForceHTTP2:        isHTTPS,
+			ImpersonateChrome: true,
+			AccountID:         accountID,
+		}
 	}
-	return getSharedReqClient(reqClientOptions{
+	return reqClientOptions{
 		ProxyURL:   proxyURL,
 		Timeout:    120 * time.Second,
-		ForceHTTP2: strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "https://"),
+		ForceHTTP2: isHTTPS,
 		CodexTLS:   true,
-	})
+		AccountID:  accountID,
+	}
+}
+
+func createOpenAIOAuthReqClient(proxyURL, clientID, targetURL string) (*req.Client, error) {
+	return createOpenAIOAuthReqClientForAccount(proxyURL, clientID, targetURL, 0)
+}
+
+func createOpenAIOAuthReqClientForAccount(proxyURL, clientID, targetURL string, accountID int64) (*req.Client, error) {
+	return getSharedReqClient(openAIOAuthReqClientOptionsForAccount(proxyURL, clientID, targetURL, accountID))
 }
 
 func shouldReturnOpenAINoProxyHint(ctx context.Context, proxyURL string, err error) bool {
