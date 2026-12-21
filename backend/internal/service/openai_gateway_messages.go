@@ -409,9 +409,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 
 		// Override session_id with a deterministic UUID derived from the isolated
-		// session key, ensuring different API keys produce different upstream sessions.
+		// session key, ensuring different API keys produce different upstream sessions
+		// without double-hashing already-UUID OAuth session IDs.
 		if account.Platform != PlatformGrok && promptCacheKey != "" {
-			isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
+			isolatedSessionID := ensureSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
 			req.Header.Set("session_id", isolatedSessionID)
 			if req.Header.Get("conversation_id") != "" {
 				req.Header.Set("conversation_id", isolatedSessionID)

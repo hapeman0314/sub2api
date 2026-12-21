@@ -67,8 +67,9 @@ type TokenRefreshService struct {
 	runtimeBlocker   AccountRuntimeBlocker
 
 	// OpenAI privacy: 刷新成功后检查并设置 training opt-out
-	privacyClientFactory PrivacyClientFactory
-	proxyRepo            ProxyRepository
+	privacyClientFactory        PrivacyClientFactory
+	privacyAccountClientFactory PrivacyAccountClientFactory
+	proxyRepo                   ProxyRepository
 
 	stopCh        chan struct{}
 	stopOnce      sync.Once
@@ -168,6 +169,11 @@ func (s *TokenRefreshService) setCandidateAfterID(afterID int64) {
 func (s *TokenRefreshService) SetPrivacyDeps(factory PrivacyClientFactory, proxyRepo ProxyRepository) {
 	s.privacyClientFactory = factory
 	s.proxyRepo = proxyRepo
+}
+
+// SetPrivacyAccountClientFactory 注入按账号隔离的 OpenAI privacy 客户端工厂
+func (s *TokenRefreshService) SetPrivacyAccountClientFactory(factory PrivacyAccountClientFactory) {
+	s.privacyAccountClientFactory = factory
 }
 
 // SetRefreshAPI 注入统一的 OAuth 刷新 API
@@ -1459,7 +1465,8 @@ func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return
 	}
-	if s.privacyClientFactory == nil {
+	clientFactory := bindPrivacyAccountClientFactory(s.privacyAccountClientFactory, s.privacyClientFactory, account.ID)
+	if clientFactory == nil {
 		return
 	}
 	if shouldSkipOpenAIPrivacyEnsure(account.Extra) {
@@ -1476,7 +1483,7 @@ func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *
 		proxyURL = ResolveProxyIDURLFailClosed(ctx, s.proxyRepo, account.ID, account.ProxyID)
 	}
 
-	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
+	mode := disableOpenAITraining(ctx, clientFactory, token, proxyURL)
 	if mode == "" {
 		return
 	}

@@ -5,6 +5,7 @@ import "context"
 // OpenAIReferralCall carries the account's refreshed authentication and proxy
 // settings to the transport adapter. Headers must never be logged or persisted.
 type OpenAIReferralCall struct {
+	AccountID int64
 	ProxyURL  string
 	Headers   map[string]string
 	ProgramID string

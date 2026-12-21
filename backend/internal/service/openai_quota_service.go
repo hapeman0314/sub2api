@@ -129,24 +129,32 @@ type OpenAIQuotaResetResult struct {
 // rustls TLS fingerprint for ChatGPT Codex backend endpoints (e.g. /wham/usage).
 type CodexBackendClientFactory func(proxyURL string) (*req.Client, error)
 
+// CodexBackendAccountClientFactory creates an account-isolated non-browser
+// HTTP/2 client with the Codex rustls TLS fingerprint so distinct accounts
+// sharing a proxy never share one H2 connection or TLS session cache.
+type CodexBackendAccountClientFactory func(accountID int64, proxyURL string) (*req.Client, error)
+
 type openAIQuotaProxyRouteResolver interface {
 	ResolveOpenAIProxyAccountView(ctx context.Context, account *Account) (*Account, string)
 }
 
 // OpenAIQuotaService queries and consumes ChatGPT/Codex rate-limit reset credits
-// for OpenAI OAuth accounts. In production it uses codexClientFactory (non-browser
-// HTTP/2 + Codex rustls TLS fingerprint), falling back to privacyClientFactory
-// when codexClientFactory is unset.
+// for OpenAI OAuth accounts. In production it uses codexAccountClientFactory
+// (per-account non-browser HTTP/2 + Codex rustls TLS fingerprint), falling back
+// to codexClientFactory / privacyAccountClientFactory / privacyClientFactory
+// when unset.
 type OpenAIQuotaService struct {
-	accountRepo          AccountRepository
-	proxyRepo            ProxyRepository
-	tokenProvider        *OpenAITokenProvider
-	privacyClientFactory PrivacyClientFactory
-	codexClientFactory   CodexBackendClientFactory
-	referralClient       OpenAIReferralClient
-	agentIdentityTaskMu  sync.Mutex
-	agentIdentityWS      agentIdentityWSConnectionInvalidator
-	proxyRouteResolver   openAIQuotaProxyRouteResolver
+	accountRepo                 AccountRepository
+	proxyRepo                   ProxyRepository
+	tokenProvider               *OpenAITokenProvider
+	privacyClientFactory        PrivacyClientFactory
+	privacyAccountClientFactory PrivacyAccountClientFactory
+	codexClientFactory          CodexBackendClientFactory
+	codexAccountClientFactory   CodexBackendAccountClientFactory
+	referralClient              OpenAIReferralClient
+	agentIdentityTaskMu         sync.Mutex
+	agentIdentityWS             agentIdentityWSConnectionInvalidator
+	proxyRouteResolver          openAIQuotaProxyRouteResolver
 }
 
 // NewOpenAIQuotaService constructs a quota service. token provider is required —
@@ -178,9 +186,37 @@ func (s *OpenAIQuotaService) SetCodexClientFactory(factory CodexBackendClientFac
 	s.codexClientFactory = factory
 }
 
+// SetCodexAccountClientFactory sets the account-isolated Codex backend client
+// factory for /backend-api/wham/* requests.
+func (s *OpenAIQuotaService) SetCodexAccountClientFactory(factory CodexBackendAccountClientFactory) {
+	if s == nil {
+		return
+	}
+	s.codexAccountClientFactory = factory
+}
+
+// SetPrivacyAccountClientFactory sets the account-isolated privacy client
+// factory fallback.
+func (s *OpenAIQuotaService) SetPrivacyAccountClientFactory(factory PrivacyAccountClientFactory) {
+	if s == nil {
+		return
+	}
+	s.privacyAccountClientFactory = factory
+}
+
 func (s *OpenAIQuotaService) newCodexClient(proxyURL string) (*req.Client, error) {
+	return s.newCodexClientForAccount(0, proxyURL)
+}
+
+func (s *OpenAIQuotaService) newCodexClientForAccount(accountID int64, proxyURL string) (*req.Client, error) {
+	if s.codexAccountClientFactory != nil {
+		return s.codexAccountClientFactory(accountID, proxyURL)
+	}
 	if s.codexClientFactory != nil {
 		return s.codexClientFactory(proxyURL)
+	}
+	if s.privacyAccountClientFactory != nil {
+		return s.privacyAccountClientFactory(accountID, proxyURL)
 	}
 	if s.privacyClientFactory != nil {
 		return s.privacyClientFactory(proxyURL)
@@ -207,14 +243,18 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, re
 		return nil, err
 	}
 
-	client, err := s.newCodexClient(proxyURL)
+	owner := s.quotaCredentialAccount(ctx, accountID)
+	poolAccountID := accountID
+	if owner != nil && owner.ID > 0 {
+		poolAccountID = owner.ID
+	}
+	client, err := s.newCodexClientForAccount(poolAccountID, proxyURL)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client")
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	owner := s.quotaCredentialAccount(ctx, accountID)
 	agentIdentity := owner.IsOpenAIAgentIdentity()
 
 	var payload OpenAIQuotaUsage
@@ -488,14 +528,19 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		return nil, err
 	}
 
-	client, err := s.newCodexClient(proxyURL)
+	owner := s.quotaCredentialAccount(ctx, accountID)
+	poolAccountID := accountID
+	if owner != nil && owner.ID > 0 {
+		poolAccountID = owner.ID
+	}
+	client, err := s.newCodexClientForAccount(poolAccountID, proxyURL)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client")
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	agentIdentity := s.quotaCredentialAccount(ctx, accountID).IsOpenAIAgentIdentity()
+	agentIdentity := owner.IsOpenAIAgentIdentity()
 	if !targeted {
 		// A manual reset spends the credit that expires first, like the automatic reset.
 		creditID = earliestOpenAIResetCreditID(s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID))
@@ -564,7 +609,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 // token via the shared TokenProvider, and resolves the chatgpt-account-id and
 // proxy URL. Centralized so QueryUsage / ResetCredit share validation.
 func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID int64) (accessToken, chatGPTAccountID, proxyURL string, fedRAMP bool, err error) {
-	if s == nil || s.accountRepo == nil || (s.codexClientFactory == nil && s.privacyClientFactory == nil) {
+	if s == nil || s.accountRepo == nil || (s.codexAccountClientFactory == nil && s.codexClientFactory == nil && s.privacyAccountClientFactory == nil && s.privacyClientFactory == nil) {
 		return "", "", "", false, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
 	}
 

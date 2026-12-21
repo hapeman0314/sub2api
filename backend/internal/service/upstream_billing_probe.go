@@ -643,14 +643,8 @@ func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account 
 	if account.RoutesProtocolByInbound() && account.IsAdaptiveAPIProtocol() {
 		baseURL = account.GetCNProtocolBaseURL(APIProtocolChatCompletions)
 	}
-	if account.Platform == PlatformOpenAI {
-		if baseURL == "" {
-			// 保持官方语义：OpenAI 账号无自定义 base 时探官方域（404 → unsupported）。
-			baseURL = "https://api.openai.com"
-		}
-	} else if upstreamBillingProbeTargetIsOfficialAPI(baseURL) {
-		// 其他平台 base_url 为空或指向官方 API 根域（前端创建时会把空值
-		// 填成官方默认域，且提供 us-east-1.api.x.ai 等官方区域预设）⇒
+	if upstreamBillingProbeTargetIsOfficialAPI(baseURL) {
+		// base_url 为空或指向官方 API 根域（含 api.openai.com 及各平台官方默认/区域域）⇒
 		// 必无 /v1/sub2api/billing；不发请求，直接记 unsupported，避免
 		// 拿账号 Key 周期性请求官方域的不存在路径。
 		return result, errBillingUnsupported
@@ -1124,8 +1118,8 @@ func isUpstreamBillingProbeAccount(account *Account) bool {
 // subdomain, after stripping the port and a trailing DNS dot — because no
 // third-party sub2api relay can live under these domains, while custom
 // relays (the only targets that can answer /v1/sub2api/billing) always do
-// probe. OpenAI-platform accounts never reach this check: they keep the
-// upstream-official behavior of probing api.openai.com.
+// probe. OpenAI-platform accounts are treated identically: empty base_url or
+// api.openai.com short-circuit to "unsupported" without making an HTTP call.
 // ollama.com is a first-class configuration here (it is the official Ollama
 // Cloud API base: platform ollama_cloud accounts use https://ollama.com/v1,
 // and legacy openai/anthropic-platform accounts may still point at the same

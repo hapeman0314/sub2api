@@ -49,7 +49,8 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 	}
 
 	targetURL := s.tokenURLForClient(clientID)
-	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL)
+	accountID := service.OpenAIOAuthAccountIDFromContext(ctx)
+	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL, accountID)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
@@ -107,7 +108,8 @@ func (s *openaiOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 
 func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL, clientID string) (*openai.TokenResponse, error) {
 	targetURL := s.tokenURLForClient(clientID)
-	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL)
+	accountID := service.OpenAIOAuthAccountIDFromContext(ctx)
+	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL, accountID)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
@@ -149,21 +151,27 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 }
 
 func createOpenAIReqClient(proxyURL string) (*req.Client, error) {
+	return createOpenAIReqClientForAccount(proxyURL, 0)
+}
+
+func createOpenAIReqClientForAccount(proxyURL string, accountID int64) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
-		ProxyURL: proxyURL,
-		Timeout:  120 * time.Second,
+		ProxyURL:  proxyURL,
+		Timeout:   120 * time.Second,
+		AccountID: accountID,
 	})
 }
 
-func createOpenAIOAuthReqClient(proxyURL, clientID, targetURL string) (*req.Client, error) {
+func createOpenAIOAuthReqClient(proxyURL, clientID, targetURL string, accountID int64) (*req.Client, error) {
 	if clientID == openai.ExcelClientID {
-		return createOpenAIReqClient(proxyURL)
+		return createOpenAIReqClientForAccount(proxyURL, accountID)
 	}
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL:   proxyURL,
 		Timeout:    120 * time.Second,
 		ForceHTTP2: strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "https://"),
 		CodexTLS:   true,
+		AccountID:  accountID,
 	})
 }
 

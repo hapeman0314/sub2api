@@ -26,7 +26,7 @@ func newCodexAuthUTLSHTTPClient(proxyURL string, timeout, responseHeaderTimeout 
 			return nil, func() {}, infraerrors.New(http.StatusBadRequest, "INVALID_PROXY_URL", "invalid proxy url")
 		}
 	}
-	dialTLS, err := tlsfingerprint.NewDialTLSContext(tlsfingerprint.CodexRustlsProfile(), parsedProxy)
+	dialTLS, err := tlsfingerprint.NewDialTLSContext(tlsfingerprint.CodexRustlsProfile().CloneWithHTTP1ALPN(), parsedProxy)
 	if err != nil {
 		// Unsupported proxy scheme: fall back to standard httpclient without bypassing the proxy.
 		client, fallbackErr := httpclient.GetClient(httpclient.Options{

@@ -273,27 +273,69 @@ func TestUpstreamBillingProbeOfficialAPIHostMatchingIsNormalized(t *testing.T) {
 	require.False(t, upstreamBillingProbeTargetIsOfficialAPI("https://deepseek.example.com"))
 }
 
-// OpenAI 语义保持不变：无自定义 base 时仍探官方域，且沿用 openai 传输画像。
-func TestUpstreamBillingProbeOpenAIDefaultBaseURLPreserved(t *testing.T) {
-	account := &Account{
-		ID:          17,
-		Platform:    PlatformOpenAI,
-		Type:        AccountTypeAPIKey,
-		Status:      StatusActive,
-		Credentials: map[string]any{"api_key": "sk-openai"},
-	}
-	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
-	upstream := &httpUpstreamRecorder{resp: &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       upstreamBillingProbeValidBody(),
-	}}
-	svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+// OpenAI 账号无自定义 base 或指向官方 api.openai.com 时，与所有其他平台一致直接返回 unsupported，不发任何 HTTP 请求；
+// 配置自定义中转 base_url 时正常探测并保持 openai 传输画像。
+func TestUpstreamBillingProbeOpenAIOfficialSkippedAndCustomRelayProbed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+	}{
+		{name: "empty_base_url", baseURL: ""},
+		{name: "official_api_openai_com", baseURL: "https://api.openai.com"},
+		{name: "official_api_openai_com_v1", baseURL: "https://api.openai.com/v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			creds := map[string]any{"api_key": "sk-openai"}
+			if tc.baseURL != "" {
+				creds["base_url"] = tc.baseURL
+			}
+			account := &Account{
+				ID:          17,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Credentials: creds,
+			}
+			repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       upstreamBillingProbeValidBody(),
+			}}
+			svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
 
-	_, err := svc.ProbeAccount(context.Background(), account.ID)
-	require.NoError(t, err)
-	require.Equal(t, "https://api.openai.com/v1/sub2api/billing", upstream.lastReq.URL.String())
-	require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
+			snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+			require.NoError(t, err)
+			require.NotNil(t, snapshot)
+			require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
+			require.Equal(t, "unsupported", snapshot.LastError)
+			require.Nil(t, upstream.lastReq, "must never probe api.openai.com/v1/sub2api/billing")
+		})
+	}
+
+	t.Run("custom_relay_probes_with_openai_profile", func(t *testing.T) {
+		account := &Account{
+			ID:          18,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Credentials: map[string]any{"api_key": "sk-openai", "base_url": "https://relay.example"},
+		}
+		repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+		upstream := &httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       upstreamBillingProbeValidBody(),
+		}}
+		svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+
+		snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+		require.NoError(t, err)
+		require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+		require.NotNil(t, upstream.lastReq)
+		require.Equal(t, "https://relay.example/v1/sub2api/billing", upstream.lastReq.URL.String())
+		require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
+	})
 }
 
 func TestUpstreamBillingProbeSetAccountEnabledAcceptsGrokAPIKey(t *testing.T) {

@@ -1066,9 +1066,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	initialRoute := s.resolveOpenAIProxyRouteReadOnly(ctx, account, nil)
 	activeProxyRoute := initialRoute
 	baseAcquireReq := openAIWSAcquireRequest{
-		Account: initialRoute.accountView(account),
-		WSURL:   wsURL,
-		Headers: wsHeaders,
+		Account:  initialRoute.accountView(account),
+		APIKeyID: getAPIKeyIDFromContext(c),
+		WSURL:    wsURL,
+		Headers:  wsHeaders,
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			return s.refreshOpenAIAgentIdentityHeaders(factoryCtx, account, headers)
 		},

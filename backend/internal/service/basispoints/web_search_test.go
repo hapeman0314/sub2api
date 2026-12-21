@@ -268,7 +268,10 @@ func TestWebSearchPrivateToolInstructionsAndStructuredAnswer(t *testing.T) {
 	input := repairValue[[]any](t, prepared["input"])
 	tail, _ := json.Marshal(input[len(input)-1])
 	require.Contains(t, string(tail), "native run_officejs")
+	require.Equal(t, "web_search_query", serverSearchTool)
 	require.Contains(t, string(tail), serverSearchTool)
+	require.NotContains(t, string(tail), "__sub2api_web_search")
+	require.NotContains(t, strings.ToLower(string(wire)), "sub2api")
 	stream := bridge.StreamWithSearch(context.Background(), searchRound(0, searchAnswer("commentary", "I will search."), searchCall(0)), wire, plan, func(context.Context, string) (SearchResult, error) { return SearchResult{Results: []object{}}, nil }, func(context.Context, []byte) (io.ReadCloser, error) {
 		return searchRound(1, searchAnswer("final", `{"answer":"done"}`)), nil
 	})

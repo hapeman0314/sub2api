@@ -14,6 +14,20 @@ import (
 // Injected from repository layer to avoid import cycles.
 type PrivacyClientFactory func(proxyURL string) (*req.Client, error)
 
+// PrivacyAccountClientFactory creates an account-isolated HTTP client for
+// ChatGPT web/privacy API calls so distinct accounts sharing a proxy never
+// share one HTTP/2 connection or TLS session cache.
+type PrivacyAccountClientFactory func(accountID int64, proxyURL string) (*req.Client, error)
+
+func bindPrivacyAccountClientFactory(accountFactory PrivacyAccountClientFactory, fallback PrivacyClientFactory, accountID int64) PrivacyClientFactory {
+	if accountFactory != nil {
+		return func(proxyURL string) (*req.Client, error) {
+			return accountFactory(accountID, proxyURL)
+		}
+	}
+	return fallback
+}
+
 const (
 	openAISettingsURL = "https://chatgpt.com/backend-api/settings/account_user_setting"
 

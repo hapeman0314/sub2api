@@ -66,7 +66,11 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	}
 
 	if shouldEstimateOpenAIInputTokensLocally(account) {
-		writeOpenAIResponsesInputTokensFallback(c, account, prepared, 0, "custom_relay")
+		reason := "custom_relay"
+		if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
+			reason = "oauth_local"
+		}
+		writeOpenAIResponsesInputTokensFallback(c, account, prepared, 0, reason)
 		return nil
 	}
 
@@ -157,6 +161,9 @@ func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
 		return true
 	}
 	if account.Type == AccountTypeCPR {
+		return true
+	}
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -305,6 +312,14 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	if err != nil {
 		writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return err
+	}
+
+	// OpenAI OAuth accounts hold ChatGPT bearer tokens which lack the Platform
+	// API api.responses.write scope; probing api.openai.com/v1/responses/input_tokens
+	// always fails with 401/403 and leaks ChatGPT OAuth tokens to api.openai.com.
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
+		writeOpenAIOAuthInputTokensFallback(c, account, prepared, 0)
+		return nil
 	}
 
 	upstreamBody, err := marshalOpenAIUpstreamJSON(prepared.Request)

@@ -338,3 +338,78 @@ func TestStage3Hardening_SessionUUIDv4WindowGenWhitelistAndJitter(t *testing.T) 
 		require.LessOrEqual(t, got, time.Duration(float64(base)*1.15))
 	}
 }
+
+func TestO5SessionIDMatchesPromptCacheKeyAndClientMetadataWithoutDoubleHashing(t *testing.T) {
+	account := &Account{
+		ID:          801,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"access_token":       "oauth-token",
+			"chatgpt_account_id": "chatgpt-acct-o5",
+		},
+	}
+
+	// 1. isolateOpenAIUpstreamSessionID and scopeCodexAccountIdentityValue("session") match identically.
+	wantUUID := scopeCodexAccountIdentityValue(account, 42, "session", "raw-session-123")
+	require.Equal(t, wantUUID, isolateOpenAIUpstreamSessionID(42, account, "raw-session-123"))
+	require.Equal(t, wantUUID, ensureSessionUUID(wantUUID), "ensureSessionUUID must not double-hash UUIDs")
+
+	// 2. Both transformed and passthrough /v1/responses must emit identical UUID across
+	//    Header[session_id], Header[session-id], Body.prompt_cache_key, and Body.client_metadata.session_id,
+	//    even when the client did NOT send a session_id header (regression for passthrough double-hashing).
+	for _, tc := range []struct {
+		name               string
+		passthrough        bool
+		sendSessionHeader  bool
+	}{
+		{name: "transformed_with_header", passthrough: false, sendSessionHeader: true},
+		{name: "transformed_body_only", passthrough: false, sendSessionHeader: false},
+		{name: "passthrough_with_header", passthrough: true, sendSessionHeader: true},
+		{name: "passthrough_body_only", passthrough: true, sendSessionHeader: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(nil))
+			c.Set("api_key", &APIKey{ID: 42})
+			c.Request.Header.Set("User-Agent", "codex_cli_rs/0.167.0")
+			c.Request.Header.Set("originator", "codex_cli_rs")
+			if tc.sendSessionHeader {
+				c.Request.Header.Set("session-id", "raw-session-123")
+			}
+
+			body := []byte(`{"model":"gpt-5.6-sol","stream":false,"prompt_cache_key":"raw-session-123","client_metadata":{"session_id":"raw-session-123"},"input":[{"type":"message","role":"user","content":"hi"}]}`)
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid"}},
+				Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+			}}
+			svc := &OpenAIGatewayService{
+				cfg:           &config.Config{},
+				httpUpstream:  upstream,
+				toolCorrector: NewCodexToolCorrector(),
+			}
+			acc := *account
+			acc.Extra = map[string]any{"openai_oauth_passthrough": tc.passthrough}
+
+			_, err := svc.Forward(context.Background(), c, &acc, body)
+			require.NoError(t, err)
+			require.NotNil(t, upstream.lastReq)
+
+			headerSessionID := upstream.lastReq.Header.Get("session_id")
+			bodyPromptCacheKey := gjson.GetBytes(upstream.lastBody, "prompt_cache_key").String()
+			bodyClientMetaSessionID := gjson.GetBytes(upstream.lastBody, "client_metadata.session_id").String()
+
+			require.Equal(t, wantUUID, headerSessionID, "Header[session_id] must match unified UUID")
+			require.Equal(t, wantUUID, bodyPromptCacheKey, "Body.prompt_cache_key must match Header[session_id]")
+			require.Equal(t, wantUUID, bodyClientMetaSessionID, "Body.client_metadata.session_id must match Header[session_id]")
+			if tc.sendSessionHeader {
+				require.Equal(t, wantUUID, upstream.lastReq.Header.Get("session-id"), "Header[session-id] must match Header[session_id]")
+			}
+		})
+	}
+}

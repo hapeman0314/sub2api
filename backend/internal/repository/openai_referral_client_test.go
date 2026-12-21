@@ -167,3 +167,28 @@ func TestOpenAIReferralClientStripsCodexUAFromBrowserClient(t *testing.T) {
 	require.Empty(t, seenOriginator)
 	require.Equal(t, "https://chatgpt.com", seenOrigin)
 }
+
+func TestOpenAIReferralClientUsesAccountIsolatedFactory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"should_show":false,"remaining_send_capacity":0,"remaining_reward_capacity":0}`))
+	}))
+	defer srv.Close()
+
+	var gotAccountID int64
+	var gotProxy string
+	adapter := NewOpenAIReferralClientWithAccountFactory(func(accountID int64, proxyURL string) (*req.Client, error) {
+		gotAccountID = accountID
+		gotProxy = proxyURL
+		return req.C(), nil
+	}, nil)
+	client := adapter.(*openAIReferralClient)
+	client.baseURL = srv.URL + "/backend-api/referrals/invite"
+
+	call := referralTestCall()
+	call.AccountID = 505
+	_, err := client.QueryEligibility(context.Background(), call)
+	require.NoError(t, err)
+	require.Equal(t, int64(505), gotAccountID)
+	require.Equal(t, "test-proxy", gotProxy)
+}

@@ -1046,47 +1046,11 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
 
 	proxyURL := AccountProxyURLFailClosed(account)
-	var client *http.Client
-	if profile := s.tlsFPProfileService.ResolveOpenAITLSProfile(account); profile != nil {
-		_, parsedProxy, parseErr := proxyurl.Parse(proxyURL)
-		if parseErr != nil {
-			return nil, fmt.Errorf("build openai probe client: %w", parseErr)
-		}
-		dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(profile, parsedProxy)
-		if dialErr != nil {
-			return nil, fmt.Errorf("build openai probe tls dialer: %w", dialErr)
-		}
-		probeTransport := &http.Transport{
-			DialTLSContext:        dialTLS,
-			ForceAttemptHTTP2:     false,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 10 * time.Second,
-		}
-		if parsedProxy != nil {
-			proxyCopy := *parsedProxy
-			probeTransport.Proxy = func(r *http.Request) (*url.URL, error) {
-				if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
-					return nil, nil
-				}
-				return &proxyCopy, nil
-			}
-		}
-		defer probeTransport.CloseIdleConnections()
-		client = &http.Client{
-			Transport: probeTransport,
-			Timeout:   15 * time.Second,
-		}
-	} else {
-		var clientErr error
-		client, clientErr = httppool.GetClient(httppool.Options{
-			ProxyURL:              proxyURL,
-			Timeout:               15 * time.Second,
-			ResponseHeaderTimeout: 10 * time.Second,
-		})
-		if clientErr != nil {
-			return nil, fmt.Errorf("build openai probe client: %w", clientErr)
-		}
+	client, closeIdle, err := newOpenAICodexProbeHTTPClient(s.tlsFPProfileService.ResolveOpenAITLSProfile(account), proxyURL)
+	if err != nil {
+		return nil, err
 	}
+	defer closeIdle()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("openai codex probe request failed: %w", err)
@@ -1102,6 +1066,47 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 		return updates, nil
 	}
 	return nil, nil
+}
+
+func newOpenAICodexProbeHTTPClient(profile *tlsfingerprint.Profile, proxyURL string) (*http.Client, func(), error) {
+	if profile == nil {
+		client, clientErr := httppool.GetClient(httppool.Options{
+			ProxyURL:              proxyURL,
+			Timeout:               15 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		})
+		if clientErr != nil {
+			return nil, func() {}, fmt.Errorf("build openai probe client: %w", clientErr)
+		}
+		return client, func() {}, nil
+	}
+	_, parsedProxy, parseErr := proxyurl.Parse(proxyURL)
+	if parseErr != nil {
+		return nil, func() {}, fmt.Errorf("build openai probe client: %w", parseErr)
+	}
+	dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(profile.CloneWithHTTP1ALPN(), parsedProxy)
+	if dialErr != nil {
+		return nil, func() {}, fmt.Errorf("build openai probe tls dialer: %w", dialErr)
+	}
+	probeTransport := &http.Transport{
+		DialTLSContext:        dialTLS,
+		ForceAttemptHTTP2:     false,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	if parsedProxy != nil {
+		proxyCopy := *parsedProxy
+		probeTransport.Proxy = func(r *http.Request) (*url.URL, error) {
+			if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+				return nil, nil
+			}
+			return &proxyCopy, nil
+		}
+	}
+	return &http.Client{
+		Transport: probeTransport,
+		Timeout:   15 * time.Second,
+	}, probeTransport.CloseIdleConnections, nil
 }
 
 func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(accountID int64, updates map[string]any) {

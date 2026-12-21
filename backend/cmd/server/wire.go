@@ -56,11 +56,13 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		// Server layer ProviderSet
 		server.ProviderSet,
 
-		// Privacy client factory for OpenAI training opt-out
+		// Privacy client factories for OpenAI web/training opt-out
 		providePrivacyClientFactory,
+		providePrivacyAccountClientFactory,
 
-		// Non-browser Codex backend client factory for OpenAI quota endpoints
+		// Non-browser Codex backend client factories for OpenAI quota endpoints
 		provideCodexBackendClientFactory,
+		provideCodexBackendAccountClientFactory,
 
 		// BuildInfo provider
 		provideServiceBuildInfo,
@@ -80,8 +82,16 @@ func providePrivacyClientFactory() service.PrivacyClientFactory {
 	return repository.CreatePrivacyReqClient
 }
 
+func providePrivacyAccountClientFactory() service.PrivacyAccountClientFactory {
+	return repository.CreatePrivacyReqClientForAccount
+}
+
 func provideCodexBackendClientFactory() service.CodexBackendClientFactory {
 	return repository.CreateCodexBackendReqClient
+}
+
+func provideCodexBackendAccountClientFactory() service.CodexBackendAccountClientFactory {
+	return repository.CreateCodexBackendReqClientForAccount
 }
 
 func provideServiceBuildInfo(buildInfo handler.BuildInfo) service.BuildInfo {

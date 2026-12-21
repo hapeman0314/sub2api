@@ -2254,7 +2254,8 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return ""
 	}
-	if s.privacyClientFactory == nil {
+	clientFactory := bindPrivacyAccountClientFactory(s.privacyAccountClientFactory, s.privacyClientFactory, account.ID)
+	if clientFactory == nil {
 		return ""
 	}
 	if shouldSkipOpenAIPrivacyEnsure(account.Extra) {
@@ -2271,7 +2272,7 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 		proxyURL = ResolveProxyIDURLFailClosed(ctx, s.proxyRepo, account.ID, account.ProxyID)
 	}
 
-	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
+	mode := disableOpenAITraining(ctx, clientFactory, token, proxyURL)
 	if mode == "" {
 		return ""
 	}
@@ -2289,7 +2290,8 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return ""
 	}
-	if s.privacyClientFactory == nil {
+	clientFactory := bindPrivacyAccountClientFactory(s.privacyAccountClientFactory, s.privacyClientFactory, account.ID)
+	if clientFactory == nil {
 		return ""
 	}
 
@@ -2303,7 +2305,7 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 		proxyURL = ResolveProxyIDURLFailClosed(ctx, s.proxyRepo, account.ID, account.ProxyID)
 	}
 
-	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
+	mode := disableOpenAITraining(ctx, clientFactory, token, proxyURL)
 	if mode == "" {
 		return ""
 	}

@@ -2,11 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,5 +134,92 @@ func TestOpenAICodexSubscriptionSKUsSurviveCredentialBuild(t *testing.T) {
 			creds := svc.BuildAccountCredentials(&OpenAITokenInfo{AccessToken: "fixture", PlanType: plan, AuthMode: mode})
 			require.Equal(t, plan, creds["plan_type"])
 		}
+	}
+}
+
+func TestCodexHTTP1UTLSTransportsAdvertiseHTTP1OnlyALPN(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		observedALPNs   [][]string
+		observedProtos  []int
+	)
+
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leaf := certSrv.Certificate()
+	certSrv.Close()
+
+	srvTLS := &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		observedProtos = append(observedProtos, r.ProtoMajor)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			observedALPNs = append(observedALPNs, append([]string(nil), chi.SupportedProtos...))
+			mu.Unlock()
+			return srvTLS, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+
+	t.Run("newCodexAuthUTLSHTTPClient", func(t *testing.T) {
+		// Verify newCodexAuthUTLSHTTPClient configures ForceAttemptHTTP2=false with http/1.1-only ALPN.
+		client, closeIdle, err := newCodexAuthUTLSHTTPClient("", 5*time.Second, 5*time.Second)
+		require.NoError(t, err)
+		defer closeIdle()
+		tr, ok := client.Transport.(*http.Transport)
+		require.True(t, ok)
+		require.False(t, tr.ForceAttemptHTTP2)
+
+		// Replace DialTLSContext only with custom RootCAs using the exact same CloneWithHTTP1ALPN profile.
+		profile := tlsfingerprint.CodexRustlsProfile().CloneWithHTTP1ALPN()
+		profile.RootCAs = roots
+		dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, nil)
+		require.NoError(t, err)
+		tr.DialTLSContext = dialTLS
+
+		resp, err := client.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, 1, resp.ProtoMajor)
+	})
+
+	t.Run("newOpenAICodexProbeHTTPClient", func(t *testing.T) {
+		baseProfile := tlsfingerprint.CodexRustlsProfile()
+		baseProfile.RootCAs = roots
+		require.Equal(t, []string{"h2", "http/1.1"}, baseProfile.ALPNProtocols)
+
+		client, closeIdle, err := newOpenAICodexProbeHTTPClient(baseProfile, "")
+		require.NoError(t, err)
+		defer closeIdle()
+
+		resp, err := client.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, 1, resp.ProtoMajor)
+		// Original profile passed in must not be mutated.
+		require.Equal(t, []string{"h2", "http/1.1"}, baseProfile.ALPNProtocols)
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, observedALPNs, 2)
+	for i, alpn := range observedALPNs {
+		require.Equal(t, []string{"http/1.1"}, alpn, "call %d must advertise HTTP/1.1-only ALPN", i)
+		require.Equal(t, 1, observedProtos[i], "call %d must negotiate HTTP/1.1 on the wire", i)
 	}
 }
