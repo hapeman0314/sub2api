@@ -1,0 +1,32 @@
+backend/internal/repository/http_upstream.go
+  h_fd85d35ad73d3a 86-88,1842,1844
+backend/internal/repository/http_upstream_tls_h2_test.go
+  h_fd85d35ad73d3a 514-527
+backend/internal/repository/openai_excel_oauth_test.go
+  h_fd85d35ad73d3a 13,115,117,119-120,123-133
+backend/internal/repository/openai_oauth_service.go
+  h_fd85d35ad73d3a 25-33,60,118,166,169,174,176,181-185
+backend/internal/repository/req_client_pool.go
+  h_fd85d35ad73d3a 55-69,135
+backend/internal/service/openai_codex_fingerprint.go
+  h_fd85d35ad73d3a 379-381,393-412
+backend/internal/service/openai_codex_fingerprint_test.go
+  h_fd85d35ad73d3a 255-266
+backend/internal/service/openai_p1_hardening_test.go
+  h_fd85d35ad73d3a 241-248,256-258,288-293,295,297-299,365-368,370,372
+backend/internal/service/openai_ws_client.go
+  h_fd85d35ad73d3a 109-110,113-121,193-203,242-296,325-331,334-336,354-371,381-385,394-399,403,415-424
+backend/internal/service/openai_ws_client_test.go
+  h_fd85d35ad73d3a 486-493,498,500-512,523-526,528-542
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d7654b24eb4feb59bfc5d8a97508631ee4a6f109",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
