@@ -1,0 +1,44 @@
+backend/internal/repository/openai_referral_client.go
+  h_fd85d35ad73d3a 7,33-49,51
+backend/internal/repository/openai_referral_client_test.go
+  h_fd85d35ad73d3a 141-169
+backend/internal/service/account_usage_service.go
+  h_fd85d35ad73d3a 13,23,1049-1088
+backend/internal/service/codex_wire_diag_service_test.go
+  h_fd85d35ad73d3a 428
+backend/internal/service/openai_alpha_search_test.go
+  h_fd85d35ad73d3a 166,545
+backend/internal/service/openai_codex_account_identity.go
+  h_fd85d35ad73d3a 89-90,100-114,123-130,137-138
+backend/internal/service/openai_codex_account_identity_test.go
+  h_fd85d35ad73d3a 15,19,301-340
+backend/internal/service/openai_codex_identity.go
+  h_fd85d35ad73d3a 221
+backend/internal/service/openai_codex_identity_test.go
+  h_fd85d35ad73d3a 5,18-19,35,50
+backend/internal/service/openai_compat_model_test.go
+  h_fd85d35ad73d3a 1564
+backend/internal/service/openai_gateway_service.go
+  h_fd85d35ad73d3a 83-85,105-107
+backend/internal/service/openai_images_test.go
+  h_fd85d35ad73d3a 850
+backend/internal/service/openai_quota_auto_reset.go
+  h_fd85d35ad73d3a 212-213,218,220
+backend/internal/service/subscription_official_reset_sync.go
+  h_fd85d35ad73d3a 774-775,780,784
+backend/internal/service/ticker_jitter.go
+  h_fd85d35ad73d3a 1-26
+backend/internal/service/token_refresh_service.go
+  h_fd85d35ad73d3a 246-248,251,253
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "154feb48aa06c028c40abe7ac30af8d234042cae",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
