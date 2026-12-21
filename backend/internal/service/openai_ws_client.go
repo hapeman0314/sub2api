@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,21 +76,62 @@ type openAIWSTransportMetricsDialer interface {
 	SnapshotTransportMetrics() OpenAIWSTransportMetricsSnapshot
 }
 
+type openAIWSDialAccountIDContextKey struct{}
+
+func withOpenAIWSDialAccountID(ctx context.Context, accountID int64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if accountID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, openAIWSDialAccountIDContextKey{}, accountID)
+}
+
+func openAIWSDialAccountIDFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if id, ok := ctx.Value(openAIWSDialAccountIDContextKey{}).(int64); ok && id > 0 {
+		return id
+	}
+	return 0
+}
+
+// openAIWSTLSAccountKey derives the per-account TLS session isolation bucket for
+// WebSocket dials so distinct OpenAI accounts never share a uTLS
+// LRUClientSessionCache (preventing cross-account TLS session ticket correlation).
+func openAIWSTLSAccountKey(ctx context.Context, headers http.Header) string {
+	if accountID := openAIWSDialAccountIDFromContext(ctx); accountID > 0 {
+		return "acct:" + strconv.FormatInt(accountID, 10)
+	}
+	if headers != nil {
+		if chatGPTAccountID := strings.TrimSpace(headers.Get("chatgpt-account-id")); chatGPTAccountID != "" {
+			return "chatgpt:" + chatGPTAccountID
+		}
+		if auth := strings.TrimSpace(headers.Get("authorization")); auth != "" {
+			sum := sha256.Sum256([]byte(auth))
+			return "auth:" + hex.EncodeToString(sum[:8])
+		}
+	}
+	return ""
+}
+
 func newDefaultOpenAIWSClientDialer() openAIWSClientDialer {
 	return &coderOpenAIWSClientDialer{
-		proxyClients: make(map[string]*openAIWSProxyClientEntry),
+		proxyClients:     make(map[string]*openAIWSProxyClientEntry),
+		directTLSClients: make(map[string]*openAIWSProxyClientEntry),
 	}
 }
 
 type coderOpenAIWSClientDialer struct {
-	proxyMu         sync.Mutex
-	proxyClients    map[string]*openAIWSProxyClientEntry
-	directTLSOnce   sync.Once
-	directTLSClient *http.Client
-	directTLSErr    error
-	tlsProfile      *tlsfingerprint.Profile // nil defaults to tlsfingerprint.CodexWSRustlsProfile()
-	proxyHits       atomic.Int64
-	proxyMisses     atomic.Int64
+	proxyMu          sync.Mutex
+	proxyClients     map[string]*openAIWSProxyClientEntry
+	directMu         sync.Mutex
+	directTLSClients map[string]*openAIWSProxyClientEntry
+	tlsProfile       *tlsfingerprint.Profile // nil defaults to tlsfingerprint.CodexWSRustlsProfile()
+	proxyHits        atomic.Int64
+	proxyMisses      atomic.Int64
 }
 
 // openAIWSHandshakeError keeps a bounded, non-logged HTTP error body so the
@@ -137,14 +181,15 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			return true
 		},
 	}
+	accountScope := openAIWSTLSAccountKey(ctx, headers)
 	if proxy := strings.TrimSpace(proxyURL); proxy != "" {
-		proxyClient, err := d.proxyHTTPClient(proxy)
+		proxyClient, err := d.proxyHTTPClientForScope(proxy, accountScope)
 		if err != nil {
 			return nil, 0, nil, err
 		}
 		opts.HTTPClient = proxyClient
 	} else if isSecureOpenAIWSURL(targetURL) {
-		directClient, err := d.directTLSHTTPClient()
+		directClient, err := d.directTLSHTTPClientForScope(accountScope)
 		if err != nil {
 			return nil, 0, nil, err
 		}
@@ -178,6 +223,10 @@ func (d *coderOpenAIWSClientDialer) Dial(
 }
 
 func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client, error) {
+	return d.proxyHTTPClientForScope(proxy, "")
+}
+
+func (d *coderOpenAIWSClientDialer) proxyHTTPClientForScope(proxy string, accountScope string) (*http.Client, error) {
 	if d == nil {
 		return nil, errors.New("openai ws dialer is nil")
 	}
@@ -189,16 +238,23 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy url: %w", err)
 	}
+	cacheKey := normalizedProxy
+	if trimmedScope := strings.TrimSpace(accountScope); trimmedScope != "" {
+		cacheKey = trimmedScope + "|" + normalizedProxy
+	}
 	now := time.Now().UnixNano()
 
 	d.proxyMu.Lock()
 	defer d.proxyMu.Unlock()
-	if entry, ok := d.proxyClients[normalizedProxy]; ok && entry != nil && entry.client != nil {
+	if d.proxyClients == nil {
+		d.proxyClients = make(map[string]*openAIWSProxyClientEntry)
+	}
+	if entry, ok := d.proxyClients[cacheKey]; ok && entry != nil && entry.client != nil {
 		entry.lastUsedUnixNano = now
 		d.proxyHits.Add(1)
 		return entry.client, nil
 	}
-	d.cleanupProxyClientsLocked(now)
+	cleanupOpenAIWSClientEntriesLocked(d.proxyClients, now)
 	transport := &http.Transport{
 		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
 		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
@@ -229,11 +285,11 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 		transport.Proxy = http.ProxyURL(parsedProxyURL)
 	}
 	client := &http.Client{Transport: transport}
-	d.proxyClients[normalizedProxy] = &openAIWSProxyClientEntry{
+	d.proxyClients[cacheKey] = &openAIWSProxyClientEntry{
 		client:           client,
 		lastUsedUnixNano: now,
 	}
-	d.ensureProxyClientCapacityLocked()
+	ensureOpenAIWSClientCapacityLocked(d.proxyClients, openAIWSProxyClientCacheMaxEntries)
 	d.proxyMisses.Add(1)
 	return client, nil
 }
@@ -246,27 +302,47 @@ func (d *coderOpenAIWSClientDialer) codexWSProfile() *tlsfingerprint.Profile {
 }
 
 func (d *coderOpenAIWSClientDialer) directTLSHTTPClient() (*http.Client, error) {
+	return d.directTLSHTTPClientForScope("")
+}
+
+func (d *coderOpenAIWSClientDialer) directTLSHTTPClientForScope(accountScope string) (*http.Client, error) {
 	if d == nil {
 		return nil, errors.New("openai ws dialer is nil")
 	}
-	d.directTLSOnce.Do(func() {
-		dialTLS, err := tlsfingerprint.NewDialTLSContext(d.codexWSProfile(), nil)
-		if err != nil {
-			d.directTLSErr = err
-			return
-		}
-		transport := &http.Transport{
-			DialTLSContext:      dialTLS,
-			MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
-			MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
-			IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
-			TLSHandshakeTimeout: 10 * time.Second,
-			ForceAttemptHTTP2:   false,
-			DisableCompression:  true,
-		}
-		d.directTLSClient = &http.Client{Transport: transport}
-	})
-	return d.directTLSClient, d.directTLSErr
+	cacheKey := strings.TrimSpace(accountScope)
+	now := time.Now().UnixNano()
+
+	d.directMu.Lock()
+	defer d.directMu.Unlock()
+	if d.directTLSClients == nil {
+		d.directTLSClients = make(map[string]*openAIWSProxyClientEntry)
+	}
+	if entry, ok := d.directTLSClients[cacheKey]; ok && entry != nil && entry.client != nil {
+		entry.lastUsedUnixNano = now
+		return entry.client, nil
+	}
+	cleanupOpenAIWSClientEntriesLocked(d.directTLSClients, now)
+
+	dialTLS, err := tlsfingerprint.NewDialTLSContext(d.codexWSProfile(), nil)
+	if err != nil {
+		return nil, err
+	}
+	transport := &http.Transport{
+		DialTLSContext:      dialTLS,
+		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
+		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
+		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   false,
+		DisableCompression:  true,
+	}
+	client := &http.Client{Transport: transport}
+	d.directTLSClients[cacheKey] = &openAIWSProxyClientEntry{
+		client:           client,
+		lastUsedUnixNano: now,
+	}
+	ensureOpenAIWSClientCapacityLocked(d.directTLSClients, openAIWSProxyClientCacheMaxEntries)
+	return client, nil
 }
 
 func isSecureOpenAIWSURL(raw string) bool {
@@ -277,8 +353,8 @@ func isSecureOpenAIWSURL(raw string) bool {
 	return strings.EqualFold(parsed.Scheme, "wss") || strings.EqualFold(parsed.Scheme, "https")
 }
 
-func (d *coderOpenAIWSClientDialer) cleanupProxyClientsLocked(nowUnixNano int64) {
-	if d == nil || len(d.proxyClients) == 0 {
+func cleanupOpenAIWSClientEntriesLocked(entries map[string]*openAIWSProxyClientEntry, nowUnixNano int64) {
+	if len(entries) == 0 {
 		return
 	}
 	idleTTL := openAIWSProxyClientCacheIdleTTL
@@ -286,32 +362,28 @@ func (d *coderOpenAIWSClientDialer) cleanupProxyClientsLocked(nowUnixNano int64)
 		return
 	}
 	now := time.Unix(0, nowUnixNano)
-	for key, entry := range d.proxyClients {
+	for key, entry := range entries {
 		if entry == nil || entry.client == nil {
-			delete(d.proxyClients, key)
+			delete(entries, key)
 			continue
 		}
 		lastUsed := time.Unix(0, entry.lastUsedUnixNano)
 		if now.Sub(lastUsed) > idleTTL {
 			closeOpenAIWSProxyClient(entry.client)
-			delete(d.proxyClients, key)
+			delete(entries, key)
 		}
 	}
 }
 
-func (d *coderOpenAIWSClientDialer) ensureProxyClientCapacityLocked() {
-	if d == nil {
+func ensureOpenAIWSClientCapacityLocked(entries map[string]*openAIWSProxyClientEntry, maxEntries int) {
+	if len(entries) == 0 || maxEntries <= 0 {
 		return
 	}
-	maxEntries := openAIWSProxyClientCacheMaxEntries
-	if maxEntries <= 0 {
-		return
-	}
-	for len(d.proxyClients) > maxEntries {
+	for len(entries) > maxEntries {
 		var oldestKey string
 		var oldestLastUsed int64
 		hasOldest := false
-		for key, entry := range d.proxyClients {
+		for key, entry := range entries {
 			lastUsed := int64(0)
 			if entry != nil {
 				lastUsed = entry.lastUsedUnixNano
@@ -325,10 +397,10 @@ func (d *coderOpenAIWSClientDialer) ensureProxyClientCapacityLocked() {
 		if !hasOldest {
 			return
 		}
-		if entry := d.proxyClients[oldestKey]; entry != nil {
+		if entry := entries[oldestKey]; entry != nil {
 			closeOpenAIWSProxyClient(entry.client)
 		}
-		delete(d.proxyClients, oldestKey)
+		delete(entries, oldestKey)
 	}
 }
 

@@ -379,8 +379,11 @@ func TestTLSUpstream_H2WireFingerprintMatchesCodexAndNotGoDefault(t *testing.T) 
 		settings     []http2.Setting
 		connFlow     uint32
 		pseudoOrders []string
+		headerNames  []string
 	}
 	captureCh := make(chan h2WireCapture, 1)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
 
 	go func() {
 		conn, acceptErr := ln.Accept()
@@ -425,6 +428,8 @@ func TestTLSUpstream_H2WireFingerprintMatchesCodexAndNotGoDefault(t *testing.T) 
 					for _, hf := range fields {
 						if strings.HasPrefix(hf.Name, ":") {
 							capData.pseudoOrders = append(capData.pseudoOrders, hf.Name)
+						} else {
+							capData.headerNames = append(capData.headerNames, hf.Name)
 						}
 					}
 				}
@@ -438,6 +443,7 @@ func TestTLSUpstream_H2WireFingerprintMatchesCodexAndNotGoDefault(t *testing.T) 
 					EndStream:     true,
 				})
 				captureCh <- capData
+				<-doneCh
 				return
 			}
 		}
@@ -449,8 +455,18 @@ func TestTLSUpstream_H2WireFingerprintMatchesCodexAndNotGoDefault(t *testing.T) 
 	profile.RootCAs = certPool
 
 	upstream := NewHTTPUpstream(nil)
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://"+ln.Addr().String()+"/v1/responses", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://"+ln.Addr().String()+"/v1/responses", strings.NewReader(`{"ok":true}`))
 	require.NoError(t, err)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Accept-Encoding", "gzip, br, zstd")
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("ChatGPT-Account-ID", "acct-123")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Originator", "codex_cli_rs")
+	req.Header.Set("Session_Id", "sess-123")
+	req.Header.Set("User-Agent", "codex_cli_rs/0.177.3 (Linux)")
+	req.Header.Set("Version", "0.177.3")
+	req.Header.Set("X-Codex-Installation-Id", "inst-123")
 
 	resp, err := upstream.DoWithTLS(req, "", 808, 2, profile)
 	require.NoError(t, err)
@@ -465,7 +481,34 @@ func TestTLSUpstream_H2WireFingerprintMatchesCodexAndNotGoDefault(t *testing.T) 
 		}, got.settings, "HTTP/2 SETTINGS must match Codex/hyper profile rather than Go default")
 		require.Equal(t, codexHTTP2ConnectionFlow, got.connFlow, "HTTP/2 stream-0 WINDOW_UPDATE must match Codex/hyper rather than Go default 1073741824")
 		require.Equal(t, []string{":method", ":scheme", ":authority", ":path"}, got.pseudoOrders, "HTTP/2 pseudo-header order must match hyper/reqwest (m,s,a,p) rather than Go default (a,m,p,s)")
+		require.Equal(t, []string{
+			"originator",
+			"version",
+			"user-agent",
+			"session_id",
+			"chatgpt-account-id",
+			"authorization",
+			"accept",
+			"content-type",
+			"x-codex-installation-id",
+			"accept-encoding",
+			"content-length",
+		}, got.headerNames, "HTTP/2 header order must match Codex/reqwest order rather than Go alphabetical order")
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for HTTP/2 wire frame capture")
 	}
+}
+
+func TestTLSUpstream_CodexH2DisablesAggressiveIdlePing(t *testing.T) {
+	codexRT, err := buildUpstreamTransportWithTLSFingerprint(poolSettings{
+		idleConnTimeout: 90 * time.Second,
+	}, nil, tlsfingerprint.CodexRustlsProfile())
+	require.NoError(t, err)
+	h2rt, ok := codexRT.(*tlsFingerprintH2RoundTripper)
+	require.True(t, ok)
+	defer h2rt.CloseIdleConnections()
+
+	require.Equal(t, codexHTTP2HeaderOrder, h2rt.headerOrder)
+	require.Equal(t, time.Duration(0), h2rt.h2ReadIdleTimeout, "Codex uTLS H2 must not emit periodic idle PING frames")
+	require.GreaterOrEqual(t, openAIHTTP2ReadIdleTimeout, 60*time.Second, "plain OpenAI H2 idle PING cadence must be relaxed from 15s")
 }

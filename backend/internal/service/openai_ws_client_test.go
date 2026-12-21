@@ -452,3 +452,69 @@ func TestCoderOpenAIWSClientDialer_WSSHandshakeOmitsDeflateAndAcceptEncoding(t *
 	require.Empty(t, captured.Get("Sec-WebSocket-Extensions"), "Codex WS handshake must not advertise permessage-deflate")
 	require.Empty(t, captured.Get("Accept-Encoding"), "WS GET Upgrade must not carry Go auto-injected Accept-Encoding: gzip")
 }
+
+func TestCoderOpenAIWSClientDialer_IsolatesTLSSessionCachePerAccount(t *testing.T) {
+	impl, ok := newDefaultOpenAIWSClientDialer().(*coderOpenAIWSClientDialer)
+	require.True(t, ok)
+
+	// 1. Direct TLS clients are isolated per accountScope (separate DialTLSContext / LRUClientSessionCache).
+	scopeA := openAIWSTLSAccountKey(withOpenAIWSDialAccountID(context.Background(), 101), nil)
+	scopeB := openAIWSTLSAccountKey(withOpenAIWSDialAccountID(context.Background(), 202), nil)
+	require.NotEmpty(t, scopeA)
+	require.NotEqual(t, scopeA, scopeB)
+
+	directA1, err := impl.directTLSHTTPClientForScope(scopeA)
+	require.NoError(t, err)
+	directA2, err := impl.directTLSHTTPClientForScope(scopeA)
+	require.NoError(t, err)
+	directB, err := impl.directTLSHTTPClientForScope(scopeB)
+	require.NoError(t, err)
+	require.Same(t, directA1, directA2, "same account should reuse its direct TLS client")
+	require.NotSame(t, directA1, directB, "distinct accounts must not share direct TLS client / uTLS session cache")
+
+	// 2. Proxied TLS clients are isolated per (accountScope, proxyURL).
+	const sharedProxy = "http://127.0.0.1:38090"
+	proxyA1, err := impl.proxyHTTPClientForScope(sharedProxy, scopeA)
+	require.NoError(t, err)
+	proxyA2, err := impl.proxyHTTPClientForScope(sharedProxy, scopeA)
+	require.NoError(t, err)
+	proxyB, err := impl.proxyHTTPClientForScope(sharedProxy, scopeB)
+	require.NoError(t, err)
+	require.Same(t, proxyA1, proxyA2, "same account + proxy should reuse its proxied TLS client")
+	require.NotSame(t, proxyA1, proxyB, "distinct accounts sharing a proxy must not share uTLS session cache")
+
+	// 3. Fallback scoping from headers works when context carries no accountID (e.g. pool prewarm).
+	hdrA := http.Header{"Chatgpt-Account-Id": {"chatgpt-acct-a"}}
+	hdrB := http.Header{"Chatgpt-Account-Id": {"chatgpt-acct-b"}}
+	require.Equal(t, "chatgpt:chatgpt-acct-a", openAIWSTLSAccountKey(context.Background(), hdrA))
+	require.Equal(t, "chatgpt:chatgpt-acct-b", openAIWSTLSAccountKey(context.Background(), hdrB))
+	require.NotEqual(t,
+		openAIWSTLSAccountKey(context.Background(), http.Header{"Authorization": {"Bearer token-1"}}),
+		openAIWSTLSAccountKey(context.Background(), http.Header{"Authorization": {"Bearer token-2"}}),
+	)
+
+	// 4. Direct client cache respects capacity limit and idle TTL eviction.
+	boundedDialer, ok := newDefaultOpenAIWSClientDialer().(*coderOpenAIWSClientDialer)
+	require.True(t, ok)
+	for i := 0; i < openAIWSProxyClientCacheMaxEntries+16; i++ {
+		_, err := boundedDialer.directTLSHTTPClientForScope(fmt.Sprintf("acct:%d", i+1))
+		require.NoError(t, err)
+	}
+	boundedDialer.directMu.Lock()
+	require.LessOrEqual(t, len(boundedDialer.directTLSClients), openAIWSProxyClientCacheMaxEntries)
+	// Age one entry past TTL and verify next insert evicts it.
+	var staleKey string
+	for k, entry := range boundedDialer.directTLSClients {
+		staleKey = k
+		entry.lastUsedUnixNano = time.Now().Add(-openAIWSProxyClientCacheIdleTTL - time.Minute).UnixNano()
+		break
+	}
+	boundedDialer.directMu.Unlock()
+
+	_, err = boundedDialer.directTLSHTTPClientForScope("acct:trigger-ttl")
+	require.NoError(t, err)
+	boundedDialer.directMu.Lock()
+	_, stillExists := boundedDialer.directTLSClients[staleKey]
+	boundedDialer.directMu.Unlock()
+	require.False(t, stillExists, "expired direct TLS client must be evicted")
+}

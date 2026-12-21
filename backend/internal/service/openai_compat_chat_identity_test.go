@@ -204,9 +204,13 @@ func TestForwardAsChatCompletions_SynthesizesCoherentCodexSessionAcrossTurnsAndI
 	h4, _, _ := parseMeta(4)
 
 	// Verify coherent outbound headers and body client_metadata on Turn 1.
-	sess0 := h0.Get("session-id")
+	// Synthesized compat chat identity sends session_id (underscore) only and
+	// does not inject redundant session-id / thread-id / conversation_id headers.
+	sess0 := h0.Get("session_id")
 	require.NotEmpty(t, sess0)
-	require.Equal(t, sess0, h0.Get("thread-id"))
+	require.Empty(t, h0.Get("session-id"))
+	require.Empty(t, h0.Get("thread-id"))
+	require.Empty(t, h0.Get("conversation_id"))
 	require.Equal(t, sess0, h0.Get("x-client-request-id"))
 	require.Equal(t, sess0+":0", h0.Get("x-codex-window-id"))
 	require.Equal(t, sess0, gjson.GetBytes(b0, "prompt_cache_key").String())
@@ -239,22 +243,25 @@ func TestForwardAsChatCompletions_SynthesizesCoherentCodexSessionAcrossTurnsAndI
 	require.Equal(t, turn0ID, gjson.GetBytes(b0, "client_metadata.turn_id").String())
 
 	// Multi-turn in the same conversation reuses session/thread/context_window/installation, mints fresh turn_id.
-	require.Equal(t, sess0, h1.Get("session-id"))
-	require.Equal(t, sess0, h1.Get("thread-id"))
+	require.Equal(t, sess0, h1.Get("session_id"))
+	require.Equal(t, sess0, h1.Get("x-client-request-id"))
+	require.Empty(t, h1.Get("session-id"))
+	require.Empty(t, h1.Get("thread-id"))
+	require.Empty(t, h1.Get("conversation_id"))
 	require.Equal(t, h0.Get("x-codex-installation-id"), h1.Get("x-codex-installation-id"))
 	require.Equal(t, m0["context_window_id"], m1["context_window_id"])
 	require.Equal(t, sess0, gjson.GetBytes(b1, "prompt_cache_key").String())
 	require.NotEqual(t, m0["turn_id"], m1["turn_id"], "each turn must mint a fresh turn_id")
 
 	// Unrelated chat on same account + API key gets a distinct session but shares stable account installation_id.
-	require.NotEqual(t, sess0, h2.Get("session-id"), "unrelated chats must never collapse into one session")
+	require.NotEqual(t, sess0, h2.Get("session_id"), "unrelated chats must never collapse into one session")
 	require.Equal(t, h0.Get("x-codex-installation-id"), h2.Get("x-codex-installation-id"))
 
 	// Different API key gets a distinct session.
-	require.NotEqual(t, sess0, h3.Get("session-id"))
+	require.NotEqual(t, sess0, h3.Get("session_id"))
 
 	// Failover to another OAuth account gets a distinct session and distinct account-level installation_id.
-	require.NotEqual(t, sess0, h4.Get("session-id"))
+	require.NotEqual(t, sess0, h4.Get("session_id"))
 	require.NotEqual(t, h0.Get("x-codex-installation-id"), h4.Get("x-codex-installation-id"))
 }
 
@@ -327,12 +334,15 @@ func TestForwardAsChatCompletions_ResponsesShapeWithoutCodexHeadersGetsSynthesiz
 	require.Error(t, err)
 	require.NotNil(t, upstream.lastReq)
 
-	sess := upstream.lastReq.Header.Get("session-id")
+	sess := upstream.lastReq.Header.Get("session_id")
 	require.NotEmpty(t, sess)
 	parsed, err := uuid.Parse(sess)
 	require.NoError(t, err)
 	require.Equal(t, uuid.Version(7), parsed.Version())
-	require.Equal(t, sess, upstream.lastReq.Header.Get("thread-id"))
+	require.Empty(t, upstream.lastReq.Header.Get("session-id"))
+	require.Empty(t, upstream.lastReq.Header.Get("thread-id"))
+	require.Empty(t, upstream.lastReq.Header.Get("conversation_id"))
+	require.Equal(t, sess, upstream.lastReq.Header.Get("x-client-request-id"))
 	require.Equal(t, sess+":0", upstream.lastReq.Header.Get("x-codex-window-id"))
 	require.Equal(t, sess, gjson.GetBytes(upstream.lastBody, "prompt_cache_key").String())
 	require.NotEmpty(t, upstream.lastReq.Header.Get(openAIWSTurnMetadataHeader))

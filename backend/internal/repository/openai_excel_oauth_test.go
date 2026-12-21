@@ -2,8 +2,11 @@ package repository
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -16,6 +19,8 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 	var seenUserAgent string
 	var seenScope string
 	var seenClientID string
+	var seenSecChUA string
+	var seenSecFetchMode string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, r.ParseForm())
@@ -24,6 +29,8 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 		seenUserAgent = r.Header.Get("User-Agent")
 		seenScope = r.PostForm.Get("scope")
 		seenClientID = r.PostForm.Get("client_id")
+		seenSecChUA = r.Header.Get("Sec-Ch-Ua")
+		seenSecFetchMode = r.Header.Get("Sec-Fetch-Mode")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"access_token":"at_1","refresh_token":"rt_1","expires_in":3600}`))
 	}))
@@ -39,6 +46,8 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 	require.Empty(t, seenOriginator)
 	require.Contains(t, seenUserAgent, "Edg/")
 	require.NotContains(t, seenUserAgent, "req/v3")
+	require.Empty(t, seenSecChUA, "must not leak stale Chrome 120 Client Hints alongside Edge 134 UA")
+	require.Empty(t, seenSecFetchMode, "must not leak navigate Sec-Fetch-Mode on OAuth form POST")
 	require.Equal(t, openai.ExcelClientID, seenClientID)
 
 	// RefreshTokenWithClientID for Excel client omits scope & originator
@@ -49,6 +58,8 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 	require.Empty(t, seenOriginator)
 	require.Contains(t, seenUserAgent, "Edg/")
 	require.NotContains(t, seenUserAgent, "req/v3")
+	require.Empty(t, seenSecChUA)
+	require.Empty(t, seenSecFetchMode)
 	require.Empty(t, seenScope)
 	require.Equal(t, openai.ExcelClientID, seenClientID)
 
@@ -59,4 +70,75 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 	require.Empty(t, seenQuery)
 	require.NotEmpty(t, seenOriginator)
 	require.Equal(t, openai.RefreshScopes, seenScope)
+}
+
+func TestOpenAIExcelOAuthClient_UsesChromeUTLSFingerprintOnHTTPS(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		captured *tls.ClientHelloInfo
+		seenUA   string
+	)
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leafCert := certSrv.Certificate()
+	certSrv.Close()
+
+	serverTLS := &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenUA = r.Header.Get("User-Agent")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"at_tls","refresh_token":"rt_tls","expires_in":3600}`))
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			copied := *chi
+			copied.CipherSuites = append([]uint16(nil), chi.CipherSuites...)
+			copied.SupportedProtos = append([]string(nil), chi.SupportedProtos...)
+			captured = &copied
+			mu.Unlock()
+			return serverTLS, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	client, err := createOpenAIOAuthReqClient("", openai.ExcelClientID, srv.URL+"/oauth/token?unified=true")
+	require.NoError(t, err)
+	require.NotNil(t, client.GetTransport().TLSHandshakeContext, "Excel OAuth client must configure uTLS browser handshake instead of Go stdlib crypto/tls")
+
+	// Configure trust for the local test cert on an isolated clone-equivalent client using the same helper path.
+	roots := x509.NewCertPool()
+	roots.AddCert(leafCert)
+	origRoots := client.GetTLSClientConfig().RootCAs
+	client.GetTLSClientConfig().RootCAs = roots
+	t.Cleanup(func() {
+		client.GetTLSClientConfig().RootCAs = origRoots
+	})
+
+	svc := &openaiOAuthService{tokenURL: srv.URL + "/oauth/token"}
+	resp, err := svc.RefreshTokenWithClientID(context.Background(), "rt_tls_old", "", openai.ExcelClientID)
+	require.NoError(t, err)
+	require.Equal(t, "at_tls", resp.AccessToken)
+
+	mu.Lock()
+	hello := captured
+	ua := seenUA
+	mu.Unlock()
+	require.NotNil(t, hello, "HTTPS Excel OAuth request must complete uTLS handshake")
+	require.Contains(t, ua, "Edg/")
+	require.NotEmpty(t, hello.CipherSuites)
+	// Chrome/Edge BoringSSL uTLS starts CipherSuites with a GREASE value (0x?a?a),
+	// which Go's stdlib crypto/tls never emits.
+	firstCipher := hello.CipherSuites[0]
+	require.True(t, firstCipher&0x0f0f == 0x0a0a && firstCipher>>8 == firstCipher&0xff,
+		"expected Chromium GREASE first cipher suite from uTLS, got 0x%04x", firstCipher)
 }

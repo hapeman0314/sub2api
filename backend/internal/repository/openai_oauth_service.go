@@ -156,13 +156,19 @@ func createOpenAIReqClient(proxyURL string) (*req.Client, error) {
 }
 
 func createOpenAIOAuthReqClient(proxyURL, clientID, targetURL string) (*req.Client, error) {
+	isHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "https://")
 	if clientID == openai.ExcelClientID {
-		return createOpenAIReqClient(proxyURL)
+		return getSharedReqClient(reqClientOptions{
+			ProxyURL:          proxyURL,
+			Timeout:           120 * time.Second,
+			ForceHTTP2:        isHTTPS,
+			ImpersonateChrome: true,
+		})
 	}
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL:   proxyURL,
 		Timeout:    120 * time.Second,
-		ForceHTTP2: strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "https://"),
+		ForceHTTP2: isHTTPS,
 		CodexTLS:   true,
 	})
 }

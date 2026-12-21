@@ -8,7 +8,10 @@ import (
 	reqhttp2 "github.com/imroc/req/v3/http2"
 )
 
-const http2PseudoHeaderOrderKey = req.PseudoHeaderOderKey
+const (
+	http2PseudoHeaderOrderKey = req.PseudoHeaderOderKey
+	http2HeaderOrderKey       = req.HeaderOderKey
+)
 
 // Akamai HTTP/2 fingerprint presets aligned with upstream TLS profiles.
 // Replacing Go's default x/net/http2 settings (SETTINGS 2:0;4:4194304;5:16384;6:10485760,
@@ -24,6 +27,29 @@ var (
 	// codexHTTP2ConnectionFlow sets initial stream-0 WINDOW_UPDATE increment to reach 5 MiB (5242880 - 65535).
 	codexHTTP2ConnectionFlow    uint32 = 5177345
 	codexHTTP2PseudoHeaderOrder        = []string{":method", ":scheme", ":authority", ":path"}
+	// codexHTTP2HeaderOrder emits Codex/reqwest-aligned non-alphabetical HTTP/2 header order
+	// so wire frames do not expose Go net/http's deterministic lexicographical header sort.
+	codexHTTP2HeaderOrder = []string{
+		"originator",
+		"version",
+		"user-agent",
+		"openai-beta",
+		"session_id",
+		"chatgpt-account-id",
+		"authorization",
+		"accept",
+		"content-type",
+		"content-encoding",
+		"x-codex-turn-state",
+		"x-codex-turn-metadata",
+		"x-codex-window-id",
+		"x-codex-installation-id",
+		"x-codex-beta-features",
+		"x-client-request-id",
+		"accept-language",
+		"accept-encoding",
+		"content-length",
+	}
 
 	// nodeJSHTTP2Settings mirrors Node.js (undici/nghttp2) client settings.
 	nodeJSHTTP2Settings = []reqhttp2.Setting{
@@ -52,6 +78,13 @@ func applyCodexHTTP2Fingerprint(t *req.Transport) []string {
 	t.SetHTTP2SettingsFrame(codexHTTP2Settings...).
 		SetHTTP2ConnectionFlow(codexHTTP2ConnectionFlow)
 	return append([]string(nil), codexHTTP2PseudoHeaderOrder...)
+}
+
+func codexHTTP2HeaderOrderForProfile(profile *tlsfingerprint.Profile) []string {
+	if !isCodexRustlsTLSProfile(profile) {
+		return nil
+	}
+	return append([]string(nil), codexHTTP2HeaderOrder...)
 }
 
 func applyHTTP2FingerprintForProfile(t *req.Transport, profile *tlsfingerprint.Profile) []string {

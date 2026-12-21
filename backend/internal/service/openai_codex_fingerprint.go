@@ -372,10 +372,19 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 	// session / full 模式：改写所有相关头
 	h.Set("x-codex-window-id", ids.windowID)
 	h.Set("x-client-request-id", ids.threadID)
-	// 连字符形式和下划线形式都改写，保证一致
-	h.Set("session-id", ids.sessionID)
 	h.Set("session_id", ids.sessionID)
-	h.Set("thread-id", ids.threadID)
+	// Only rewrite alternate session headers if the client actually sent them;
+	// do not inject redundant session-id / thread-id / conversation_id headers
+	// alongside session_id (real codex-rs only sends session_id).
+	if strings.TrimSpace(h.Get("session-id")) != "" {
+		h.Set("session-id", ids.sessionID)
+	}
+	if strings.TrimSpace(h.Get("thread-id")) != "" {
+		h.Set("thread-id", ids.threadID)
+	}
+	if strings.TrimSpace(h.Get("conversation_id")) != "" {
+		h.Set("conversation_id", ids.sessionID)
+	}
 
 	rewriteCodexTurnMetadataFields(h, map[string]any{
 		"installation_id":         ids.installationID,

@@ -1840,11 +1840,13 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 		if compatMessagesBridge {
 			req.Header.Del("OpenAI-Beta")
-			req.Header.Del("originator")
 		} else {
 			stripOpenAILegacyResponsesBeta(req.Header)
-			req.Header.Set("originator", resolveOpenAIUpstreamOriginator(c, isCodexCLI))
 		}
+		// Keep originator set for all ChatGPT Codex OAuth requests (including
+		// compatMessagesBridge) so enforceCodexClientIdentity below never
+		// early-returns and leaks raw caller User-Agent headers.
+		req.Header.Set("originator", resolveOpenAIUpstreamOriginator(c, isCodexCLI))
 		apiKeyID := getAPIKeyIDFromContext(c)
 		if isOpenAIResponsesCompactPath(c) {
 			req.Header.Set("accept", "application/json")

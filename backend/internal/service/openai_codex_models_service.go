@@ -1926,7 +1926,26 @@ func (s *OpenAIGatewayService) buildCodexModelsManifestRequest(ctx context.Conte
 		return openAIModelsRequest{}, nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_ACCOUNT_TYPE_UNSUPPORTED", "account type %q cannot fetch the Codex models manifest", credAccount.Type)
 	}
 
-	requestURL, err := buildCodexModelsManifestURL(requestEndpoint, appendModelsPath, clientVersion)
+	var identity codexOutboundIdentity
+	if !useAPIKeyUpstream {
+		identity = codexClientIdentityFor(credAccount, credAccount)
+	} else {
+		identity = resolveCodexOutboundIdentity("")
+	}
+
+	queryClientVersion := clientVersion
+	headerVersion := NormalizeCodexClientVersion(clientVersion)
+	if !useAPIKeyUpstream {
+		// On ChatGPT Codex OAuth, align Version header and ?client_version=
+		// with the version embedded in outbound User-Agent so the request never
+		// advertises contradictory client versions.
+		headerVersion = identity.version
+		queryClientVersion = codexWholeVersion(identity.version)
+	} else if headerVersion == "" || CompareVersions(headerVersion, codexUpstreamMinVersion) < 0 {
+		headerVersion = identity.version
+	}
+
+	requestURL, err := buildCodexModelsManifestURL(requestEndpoint, appendModelsPath, queryClientVersion)
 	if err != nil {
 		if useAPIKeyUpstream {
 			return openAIModelsRequest{}, nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_CODEX_MODELS_API_KEY_UPSTREAM_INVALID", "invalid Codex models upstream base URL: %v", err)
@@ -1952,22 +1971,8 @@ func (s *OpenAIGatewayService) buildCodexModelsManifestRequest(ctx context.Conte
 		setOpenAIChatGPTAccountHeaders(headers, credAccount)
 	}
 	headers.Set("Accept", "application/json")
-	var identity codexOutboundIdentity
-	if !useAPIKeyUpstream {
-		identity = codexClientIdentityFor(credAccount, credAccount)
-	} else {
-		identity = resolveCodexOutboundIdentity("")
-	}
 	headers.Set("Originator", identity.originator)
 	headers.Set("User-Agent", identity.userAgent)
-	// Version 头优先与 client_version 查询参数同源：客户端自报版本合法且不低于上游
-	// 门槛时原样使用；否则回退规范版本，避免陈旧 version 触发上游 404（issue #3901）。
-	// client_version 查询参数本身始终按客户端原值透传（内容协商语义，契约见
-	// TestFetchCodexModelsManifestPassthrough）。
-	headerVersion := NormalizeCodexClientVersion(clientVersion)
-	if headerVersion == "" || CompareVersions(headerVersion, codexUpstreamMinVersion) < 0 {
-		headerVersion = identity.version
-	}
 	headers.Set("Version", headerVersion)
 
 	proxyURL := AccountProxyURLFailClosed(account)

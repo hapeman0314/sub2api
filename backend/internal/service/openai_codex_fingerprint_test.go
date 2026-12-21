@@ -235,11 +235,22 @@ func TestApplyCodexFingerprintHeaders_SessionMode(t *testing.T) {
 	convergedThread := resolveConvergedThreadID(seed, "client-session-aaa")
 
 	assert.Equal(t, convergedInstall, h.Get("x-codex-installation-id"))
-	assert.Equal(t, convergedSession, h.Get("session-id"))
-	assert.Equal(t, convergedSession, h.Get("session_id"), "下划线形式也应被改写")
-	assert.Equal(t, convergedThread, h.Get("thread-id"))
+	assert.Empty(t, h.Get("session-id"), "未透传 session-id 时不应冗余注入")
+	assert.Equal(t, convergedSession, h.Get("session_id"), "session_id 应被收敛")
+	assert.Empty(t, h.Get("thread-id"), "未透传 thread-id 时不应冗余注入")
+	assert.Empty(t, h.Get("conversation_id"), "未透传 conversation_id 时不应冗余注入")
 	assert.Equal(t, convergedThread, h.Get("x-client-request-id"))
 	assert.Equal(t, convergedThread+":0", h.Get("x-codex-window-id"))
+
+	// 若客户端显式透传了 session-id / thread-id / conversation_id，则原地收敛避免泄漏客户端原始标识
+	hWithPassthrough := http.Header{}
+	hWithPassthrough.Set("session-id", "client-session-aaa")
+	hWithPassthrough.Set("thread-id", "client-thread-aaa")
+	hWithPassthrough.Set("conversation_id", "client-conv-aaa")
+	applyCodexFingerprintHeaders(hWithPassthrough, ids)
+	assert.Equal(t, convergedSession, hWithPassthrough.Get("session-id"))
+	assert.Equal(t, convergedThread, hWithPassthrough.Get("thread-id"))
+	assert.Equal(t, convergedSession, hWithPassthrough.Get("conversation_id"))
 
 	var meta map[string]any
 	require.NoError(t, json.Unmarshal([]byte(h.Get("x-codex-turn-metadata")), &meta))
@@ -276,8 +287,10 @@ func TestApplyCodexFingerprintHeaders_SessionMode_DifferentClients(t *testing.T)
 	hB.Set("x-codex-turn-metadata", makeTurnMeta())
 	applyCodexFingerprintHeaders(hB, idsB)
 
-	assert.Equal(t, hA.Get("session-id"), hB.Get("session-id"), "session_id 应相同")
-	assert.NotEqual(t, hA.Get("thread-id"), hB.Get("thread-id"), "不同客户端 thread_id 应不同")
+	assert.Equal(t, hA.Get("session_id"), hB.Get("session_id"), "session_id 应相同")
+	assert.Empty(t, hA.Get("session-id"))
+	assert.Empty(t, hA.Get("thread-id"))
+	assert.NotEqual(t, hA.Get("x-client-request-id"), hB.Get("x-client-request-id"), "不同客户端 thread_id 应不同")
 	assert.NotEqual(t, hA.Get("x-codex-window-id"), hB.Get("x-codex-window-id"), "不同客户端 window_id 应不同")
 	assert.Equal(t, hA.Get("x-codex-installation-id"), hB.Get("x-codex-installation-id"))
 }
@@ -306,8 +319,10 @@ func TestApplyCodexFingerprintHeaders_FullMode(t *testing.T) {
 	hB.Set("x-codex-turn-metadata", `{"installation_id":"x","session_id":"x","thread_id":"x","turn_id":"x","window_id":"x:0"}`)
 	applyCodexFingerprintHeaders(hB, idsB)
 
-	assert.Equal(t, hA.Get("thread-id"), hB.Get("thread-id"), "full 模式 thread_id 应相同")
-	assert.Equal(t, convergedSession, hA.Get("thread-id"), "full 模式 thread_id 应等于 session_id")
+	assert.Equal(t, hA.Get("x-client-request-id"), hB.Get("x-client-request-id"), "full 模式 thread_id 应相同")
+	assert.Equal(t, convergedSession, hA.Get("x-client-request-id"), "full 模式 thread_id 应等于 session_id")
+	assert.Equal(t, convergedSession, hA.Get("session_id"))
+	assert.Empty(t, hA.Get("thread-id"))
 	assert.Equal(t, hA.Get("x-codex-window-id"), hB.Get("x-codex-window-id"), "full 模式 window_id 应相同")
 }
 
