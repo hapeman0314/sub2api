@@ -1,0 +1,42 @@
+backend/internal/pkg/tlsfingerprint/codex_profile_test.go
+  h_fd85d35ad73d3a 4,8-9,29,34,44,99,148,303-421
+backend/internal/pkg/tlsfingerprint/dialer.go
+  h_fd85d35ad73d3a 49-51,54,57-68,74-76,117,119-127,148-149,152,163,169-173,190-199,215,265-266,277-278,350-354,357,360-375,381-385,435,438-440,453-455,463,470,474,478-556,559,575,581,588-591,689
+backend/internal/repository/http2_fingerprint.go
+  h_fd85d35ad73d3a 1-67
+backend/internal/repository/http_upstream.go
+  h_fd85d35ad73d3a 28,1605,1607,1637-1642,1769-1770,1797-1798,1803,1821-1837,1843
+backend/internal/repository/http_upstream_tls_h2_test.go
+  h_fd85d35ad73d3a 4-5,24-25,364-471
+backend/internal/repository/openai_oauth_service.go
+  h_fd85d35ad73d3a 51-56,76,109-110,135,158-169
+backend/internal/repository/req_client_pool.go
+  h_fd85d35ad73d3a 71-74,80
+backend/internal/repository/req_client_pool_test.go
+  h_fd85d35ad73d3a 213,215-216
+backend/internal/service/openai_codex_models_service.go
+  h_fd85d35ad73d3a 2148-2152,2159-2177
+backend/internal/service/openai_plugin_transport.go
+  h_fd85d35ad73d3a 259,265
+backend/internal/service/openai_ws_client.go
+  h_fd85d35ad73d3a 212
+backend/internal/service/openai_ws_client_test.go
+  h_fd85d35ad73d3a 269,275-281
+backend/internal/service/tls_fingerprint_profile_service.go
+  h_fd85d35ad73d3a 5-6,8,154-156,176-186,190-192,215-216,269
+backend/internal/service/tls_fingerprint_profile_service_test.go
+  h_fd85d35ad73d3a 134-163
+backend/internal/service/upstream_models.go
+  h_fd85d35ad73d3a 1507
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8100d99806e1f656123969a0b5188d1daf540d4a",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
