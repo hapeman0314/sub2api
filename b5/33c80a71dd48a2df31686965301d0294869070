@@ -1,0 +1,474 @@
+README.md
+  h_fd85d35ad73d3a 860-867,881
+README_CN.md
+  h_fd85d35ad73d3a 772-779,793
+backend/cmd/server/main.go
+  h_fd85d35ad73d3a 10,12,22-24,57-58,61,64-71,77,85-110,122,128,131,146-148,164-181,185,194,222-240,243-266,268-269,271-277,279-298,300-303,305-315,317-328,331-371
+backend/cmd/server/shutdown_test.go
+  h_fd85d35ad73d3a 1-249
+backend/cmd/server/wire.go
+  h_fd85d35ad73d3a 27-34,39,69-71,74,101-107,162-216,218-275,277-286,288-352,354-364,366-370,372-376,378-382,384-448,450-458,460-464,466-617,619-636,639,645-656,658-669
+backend/cmd/server/wire_gen.go
+  h_fd85d35ad73d3a 365,368,371-372,377,385-392,397,423-429,484-538,540-597,599-608,610-672,674-684,686-690,692-696,698-702,704-768,770-774,776-780,782-933,935-952,955,961-972,974-985
+backend/cmd/server/wire_gen_test.go
+  h_fd85d35ad73d3a 111
+backend/ent/group.go
+  h_fd85d35ad73d3a 79-80,273,481-487,938-942
+backend/ent/group/group.go
+  h_fd85d35ad73d3a 75-76,262,600-604
+backend/ent/group/where.go
+  h_fd85d35ad73d3a 193-197,1553-1602
+backend/ent/group_create.go
+  h_fd85d35ad73d3a 409-422,1629-1632,2373-2396,3607-3634,5123-5150
+backend/ent/group_update.go
+  h_fd85d35ad73d3a 506-532,1762-1770,2779-2805,4065-4073
+backend/ent/migrate/schema.go
+  h_fd85d35ad73d3a 934,1011
+backend/ent/mutation.go
+  h_fd85d35ad73d3a 22122-22123,23638-23707,26107,26192-26194,26382-26383,26531-26532,26820-26826,27152-27154,27234-27235,27349-27355,27510-27512,27593-27595,27727-27729
+backend/ent/runtime/runtime.go
+  h_fd85d35ad73d3a 1119,1123,1127,1131,1135,1139,1143,1147,1151,1155,1159,1163,1167,1171,1175,1179,1183,1187,1191,1195,1199,1203,1209,1213,1217,1221,1225,1231,1237,1241,1245,1249
+backend/ent/schema/group.go
+  h_fd85d35ad73d3a 134-137
+backend/internal/config/config.go
+  h_fd85d35ad73d3a 783-790,1679-1680,2238-2240,2783,2969-2977,4145-4180
+backend/internal/config/config_test.go
+  h_fd85d35ad73d3a 2965-3037
+backend/internal/handler/admin/account_handler.go
+  h_fd85d35ad73d3a 3068-3071,3073-3098
+backend/internal/handler/admin/account_handler_available_models_test.go
+  h_fd85d35ad73d3a 575-603,605-642
+backend/internal/handler/admin/group_handler.go
+  h_fd85d35ad73d3a 221,302,712,863
+backend/internal/handler/admin/openai_oauth_handler_reset_quota_test.go
+  h_fd85d35ad73d3a 11,13,390-436
+backend/internal/handler/admin/system_handler.go
+  h_fd85d35ad73d3a 216-218,220-224,231
+backend/internal/handler/admin/system_handler_test.go
+  h_fd85d35ad73d3a 12,16,106,328-362
+backend/internal/handler/async_video_billing_test.go
+  h_fd85d35ad73d3a 1-111
+backend/internal/handler/dto/mappers.go
+  h_fd85d35ad73d3a 213
+backend/internal/handler/dto/types.go
+  h_fd85d35ad73d3a 130
+backend/internal/handler/gateway_handler_ollama_cloud_models_test.go
+  h_fd85d35ad73d3a 36,69
+backend/internal/handler/gateway_inflight_reservation.go
+  h_fd85d35ad73d3a 102
+backend/internal/handler/gateway_systemone.go
+  h_fd85d35ad73d3a 19-22,41-53,87-88,153,170,217,224-228,240,256,261,264
+backend/internal/handler/gateway_systemone_test.go
+  h_fd85d35ad73d3a 42-76
+backend/internal/handler/gemini_interactions_handler.go
+  h_fd85d35ad73d3a 1-402
+backend/internal/handler/gemini_interactions_handler_test.go
+  h_fd85d35ad73d3a 1-121
+backend/internal/handler/grok_media.go
+  h_fd85d35ad73d3a 777-780,798-802
+backend/internal/handler/openai_chat_completions.go
+  h_fd85d35ad73d3a 500-502
+backend/internal/handler/openai_deterministic_client_error_test.go
+  h_fd85d35ad73d3a 1-178
+backend/internal/handler/openai_embeddings.go
+  h_fd85d35ad73d3a 259-261
+backend/internal/handler/openai_gateway_handler.go
+  h_fd85d35ad73d3a 92-98,792-793,907-912,1319-1335,1337,1342,1365,1415,2030-2032,4486-4499
+backend/internal/handler/ops_error_logger.go
+  h_fd85d35ad73d3a 476,1148-1150,1214-1225
+backend/internal/handler/subscription_handler.go
+  h_fd85d35ad73d3a 108
+backend/internal/handler/subscription_progress_test.go
+  h_fd85d35ad73d3a 1-136
+backend/internal/pkg/antigravity/client.go
+  h_fd85d35ad73d3a 234-235,244,252,263-264,273
+backend/internal/pkg/antigravity/client_test.go
+  h_fd85d35ad73d3a 262-264,282-310
+backend/internal/pkg/apicompat/anthropic_responses_test.go
+  h_fd85d35ad73d3a 6-7,1324-1368
+backend/internal/pkg/apicompat/anthropic_to_responses.go
+  h_fd85d35ad73d3a 96-97,113,130-134,508-510
+backend/internal/pkg/apicompat/anthropic_tool_search.go
+  h_fd85d35ad73d3a 52,59,117
+backend/internal/pkg/apicompat/anthropic_tool_search_test.go
+  h_fd85d35ad73d3a 51-61
+backend/internal/pkg/apicompat/chatcompletions_anthropic_bridge.go
+  h_fd85d35ad73d3a 326-336,346
+backend/internal/pkg/gemini/models.go
+  h_fd85d35ad73d3a 26
+backend/internal/pkg/geminicli/models.go
+  h_fd85d35ad73d3a 19
+backend/internal/pkg/openaivideo/errors.go
+  h_fd85d35ad73d3a 90-94,150-152,171-173
+backend/internal/pkg/openaivideo/remote.go
+  h_fd85d35ad73d3a 103,311-383,400-402,635,642-675,707-712,721-787,834-837,844,860-862
+backend/internal/pkg/openaivideo/remote_test.go
+  h_fd85d35ad73d3a 807-958
+backend/internal/pkg/sysutil/binary_verify.go
+  h_fd85d35ad73d3a 1-228
+backend/internal/pkg/sysutil/binary_verify_test.go
+  h_fd85d35ad73d3a 1-159
+backend/internal/pkg/sysutil/boot_id.go
+  h_fd85d35ad73d3a 1-28
+backend/internal/pkg/sysutil/executable.go
+  h_fd85d35ad73d3a 1-134
+backend/internal/pkg/sysutil/executable_test.go
+  h_fd85d35ad73d3a 1-67
+backend/internal/pkg/sysutil/memory_test.go
+  h_fd85d35ad73d3a 4,8-9,94-103
+backend/internal/pkg/sysutil/restart.go
+  h_fd85d35ad73d3a 6,9-12,14-20,22-42,44,51
+backend/internal/pkg/sysutil/restart_other.go
+  h_fd85d35ad73d3a 1-13
+backend/internal/pkg/sysutil/restart_test.go
+  h_fd85d35ad73d3a 1-28
+backend/internal/pkg/sysutil/restart_unix.go
+  h_fd85d35ad73d3a 1-27
+backend/internal/pkg/timezone/timezone.go
+  h_fd85d35ad73d3a 10
+backend/internal/pkg/timezone/timezone_test.go
+  h_fd85d35ad73d3a 4-5,130-131,133,141-158
+backend/internal/pkg/typesafe/systemone.go
+  h_fd85d35ad73d3a 41-43
+backend/internal/pkg/typesafe/systemone_test.go
+  h_fd85d35ad73d3a 13-15,17-30,35,48
+backend/internal/pkg/websearch/manager.go
+  h_fd85d35ad73d3a 400-404
+backend/internal/pkg/websearch/manager_client_cache_test.go
+  h_fd85d35ad73d3a 1-59
+backend/internal/repository/api_key_repo.go
+  h_fd85d35ad73d3a 192,1006
+backend/internal/repository/group_repo.go
+  h_fd85d35ad73d3a 117,311,380-384
+backend/internal/repository/scheduler_cache_ollama_cloud_test.go
+  h_fd85d35ad73d3a 37
+backend/internal/server/api_contract_test.go
+  h_fd85d35ad73d3a 371
+backend/internal/server/drain/drain.go
+  h_fd85d35ad73d3a 1-92
+backend/internal/server/drain/drain_test.go
+  h_fd85d35ad73d3a 1-119
+backend/internal/server/drain/export_test.go
+  h_fd85d35ad73d3a 1-7
+backend/internal/server/graceful/graceful_other.go
+  h_fd85d35ad73d3a 1-76
+backend/internal/server/graceful/graceful_unix_test.go
+  h_fd85d35ad73d3a 1-1121
+backend/internal/server/graceful/listener_unix.go
+  h_fd85d35ad73d3a 1-99
+backend/internal/server/graceful/protocol.go
+  h_fd85d35ad73d3a 1-213
+backend/internal/server/graceful/supervisor_unix.go
+  h_fd85d35ad73d3a 1-924
+backend/internal/server/graceful/worker_unix.go
+  h_fd85d35ad73d3a 1-314
+backend/internal/server/middleware/cors.go
+  h_fd85d35ad73d3a 109
+backend/internal/server/middleware/cors_test.go
+  h_fd85d35ad73d3a 112
+backend/internal/server/router.go
+  h_fd85d35ad73d3a 11,60
+backend/internal/server/routes/common.go
+  h_fd85d35ad73d3a 6-7,13-19,21-23
+backend/internal/server/routes/common_test.go
+  h_fd85d35ad73d3a 1-39
+backend/internal/server/routes/composite_platform_test.go
+  h_fd85d35ad73d3a 484-525
+backend/internal/server/routes/gateway.go
+  h_fd85d35ad73d3a 380,809-820
+backend/internal/server/routes/gateway_video_read_test.go
+  h_fd85d35ad73d3a 623,2073-2335
+backend/internal/server/routes/prompt_audit_route_coverage_test.go
+  h_fd85d35ad73d3a 50
+backend/internal/service/account.go
+  h_fd85d35ad73d3a 1084-1087,1089-1100,1103-1104
+backend/internal/service/account_ollama_cloud_pricing_gate.go
+  h_fd85d35ad73d3a 125-135,140-143,173-175,178-207
+backend/internal/service/account_ollama_cloud_whitelist_test.go
+  h_fd85d35ad73d3a 128,135,141,155
+backend/internal/service/account_systemone.go
+  h_fd85d35ad73d3a 1-55
+backend/internal/service/account_systemone_test.go
+  h_fd85d35ad73d3a 1-155
+backend/internal/service/account_test_service.go
+  h_fd85d35ad73d3a 366,368,394-408,411,619,683-685
+backend/internal/service/account_test_service_anthropic_standard_test.go
+  h_fd85d35ad73d3a 71,105,134,152,166,173-233
+backend/internal/service/account_usage_service.go
+  h_fd85d35ad73d3a 1936-1940
+backend/internal/service/account_usage_service_test.go
+  h_fd85d35ad73d3a 349-395
+backend/internal/service/admin_group.go
+  h_fd85d35ad73d3a 145-146,157-173,517,686,1008-1010
+backend/internal/service/admin_group_duplicate.go
+  h_fd85d35ad73d3a 126
+backend/internal/service/admin_service.go
+  h_fd85d35ad73d3a 270,357
+backend/internal/service/admin_service_composite_group_test.go
+  h_fd85d35ad73d3a 220-293
+backend/internal/service/antigravity_gateway_streaming.go
+  h_fd85d35ad73d3a 147,280,369,480,1225,1229,1246-1248
+backend/internal/service/antigravity_image_test.go
+  h_fd85d35ad73d3a 31-36,71-88,149
+backend/internal/service/antigravity_oauth_service.go
+  h_fd85d35ad73d3a 175-177,339-341
+backend/internal/service/antigravity_quota_fetcher.go
+  h_fd85d35ad73d3a 128,139-140
+backend/internal/service/antigravity_quota_fetcher_test.go
+  h_fd85d35ad73d3a 32,34,37
+backend/internal/service/antigravity_rate_limit_test.go
+  h_fd85d35ad73d3a 1088-1091,1100-1103
+backend/internal/service/antigravity_subscription_test.go
+  h_fd85d35ad73d3a 50-60
+backend/internal/service/api_key_auth_cache.go
+  h_fd85d35ad73d3a 81
+backend/internal/service/api_key_auth_cache_impl.go
+  h_fd85d35ad73d3a 17,401,508
+backend/internal/service/api_key_auth_cache_profit_test.go
+  h_fd85d35ad73d3a 19,44,75-76
+backend/internal/service/batch_image_public.go
+  h_fd85d35ad73d3a 1324
+backend/internal/service/billing_inflight_reservation.go
+  h_fd85d35ad73d3a 694-698
+backend/internal/service/billing_service.go
+  h_fd85d35ad73d3a 796-801,805-807,815-828,1083-1092,1266-1268,1377,1380-1389,1494-1502,2525,2669,2744-2747,2785-2787,2804,2811-2813,2818-2840,2883
+backend/internal/service/billing_service_image_test.go
+  h_fd85d35ad73d3a 165-181
+backend/internal/service/billing_service_test.go
+  h_fd85d35ad73d3a 147-178,228-257,631-644,652-658,756-763,771-784
+backend/internal/service/channel_monitor_runner.go
+  h_fd85d35ad73d3a 8,13,16-17,70-73,78-83,101-109,130,134-141,164,174-177,218-223,274,283,289-291,298-302,318-333
+backend/internal/service/channel_monitor_runner_lock_test.go
+  h_fd85d35ad73d3a 1-74
+backend/internal/service/codex_video_read_apikey_relay.go
+  h_fd85d35ad73d3a 690-700
+backend/internal/service/codex_video_read_bridge.go
+  h_fd85d35ad73d3a 39-42,48-54,155,161-396,647-649,764-809,911,931,1045-1089,1270-1284,2075-2079
+backend/internal/service/composite_account_claims.go
+  h_fd85d35ad73d3a 89-94
+backend/internal/service/composite_account_claims_test.go
+  h_fd85d35ad73d3a 156-176
+backend/internal/service/concurrency_service_test.go
+  h_fd85d35ad73d3a 14,197-215
+backend/internal/service/content_moderation_input.go
+  h_fd85d35ad73d3a 66-67,397-464,482-484
+backend/internal/service/gateway_billing_header.go
+  h_fd85d35ad73d3a 15-16,31-43,49-53,62-65,72-80,84,86-92
+backend/internal/service/gateway_billing_header_test.go
+  h_fd85d35ad73d3a 176-298
+backend/internal/service/gateway_count_tokens.go
+  h_fd85d35ad73d3a 567,630
+backend/internal/service/gateway_image_token_rate_test.go
+  h_fd85d35ad73d3a 1-125
+backend/internal/service/gateway_service.go
+  h_fd85d35ad73d3a 773-774,1732-1737
+backend/internal/service/gateway_systemone.go
+  h_fd85d35ad73d3a 28-40,43,46-81,83-84,86,88,90,94-99,102,111,122,150-151,179,204,222
+backend/internal/service/gateway_systemone_test.go
+  h_fd85d35ad73d3a 66-72,99,124,132,146-246,255,298,314,331,358,372,406,436,456,468,491,504,517
+backend/internal/service/gateway_upstream_request.go
+  h_fd85d35ad73d3a 138,218,527,531-534,761-765,768,1001
+backend/internal/service/gateway_usage_billing.go
+  h_fd85d35ad73d3a 1185-1187,1559-1568,1624-1625
+backend/internal/service/gemini_chat_completions_compat_service.go
+  h_fd85d35ad73d3a 589,737
+backend/internal/service/gemini_image_generation_gate.go
+  h_fd85d35ad73d3a 51-56,62-71,83-90,97-143
+backend/internal/service/gemini_image_generation_gate_test.go
+  h_fd85d35ad73d3a 26-35
+backend/internal/service/gemini_image_output_accounting.go
+  h_fd85d35ad73d3a 92-95,102-103,105-112,116,122-130,137-139,151,154-164
+backend/internal/service/gemini_image_output_accounting_test.go
+  h_fd85d35ad73d3a 6,9,127-157,314-369
+backend/internal/service/gemini_interactions_service.go
+  h_fd85d35ad73d3a 1-1039
+backend/internal/service/gemini_interactions_service_test.go
+  h_fd85d35ad73d3a 1-511
+backend/internal/service/gemini_messages_compat_service.go
+  h_fd85d35ad73d3a 1088,1627,2202,2224,2284,2527,2689,2730,3017,3060,3243-3251,3253-3264,3266-3268,3272-3275,3279-3280,3282-3284,3297-3312,3317-3320,4626-4634,4636-4645,4648-4700
+backend/internal/service/gemini_messages_compat_service_test.go
+  h_fd85d35ad73d3a 1256-1265,1309-1317,1330,1335-1373
+backend/internal/service/gemini_oauth_service.go
+  h_fd85d35ad73d3a 675-677,1000-1002
+backend/internal/service/grok_response_model_audit_test.go
+  h_fd85d35ad73d3a 480
+backend/internal/service/group.go
+  h_fd85d35ad73d3a 53,187-188,399,401
+backend/internal/service/identity_service.go
+  h_fd85d35ad73d3a 37-40,73-75,109,146-177,262-263,281,326
+backend/internal/service/identity_service_user_agent_validation_test.go
+  h_fd85d35ad73d3a 61,66-70,247-316
+backend/internal/service/identity_service_version_floor_test.go
+  h_fd85d35ad73d3a 25-27,140,144
+backend/internal/service/image_billing_multiplier.go
+  h_fd85d35ad73d3a 3-4,15-42
+backend/internal/service/image_billing_size.go
+  h_fd85d35ad73d3a 13,41-42,47-48,64,66-67,233-234,245
+backend/internal/service/image_billing_size_test.go
+  h_fd85d35ad73d3a 20-23
+backend/internal/service/media_price_config.go
+  h_fd85d35ad73d3a 23
+backend/internal/service/model_plaza_service.go
+  h_fd85d35ad73d3a 304-308,313,316,322-327,331-333,335-338,345-349
+backend/internal/service/model_plaza_service_test.go
+  h_fd85d35ad73d3a 401-486
+backend/internal/service/model_protocol_catalog_test.go
+  h_fd85d35ad73d3a 329-334,343,352-354,397,400-401
+backend/internal/service/oauth_retry_cancel_test.go
+  h_fd85d35ad73d3a 1-147
+backend/internal/service/oauth_retry_wait.go
+  h_fd85d35ad73d3a 1-26
+backend/internal/service/openai_codex_max_output_tokens_test.go
+  h_fd85d35ad73d3a 1-477
+backend/internal/service/openai_codex_transform.go
+  h_fd85d35ad73d3a 213-217,229-235
+backend/internal/service/openai_compact_stream_bridge.go
+  h_fd85d35ad73d3a 136-143,147-157
+backend/internal/service/openai_embeddings.go
+  h_fd85d35ad73d3a 152-154
+backend/internal/service/openai_gateway_buffered_hosted_items_test.go
+  h_fd85d35ad73d3a 135,163,355
+backend/internal/service/openai_gateway_chat_completions.go
+  h_fd85d35ad73d3a 485-514,516-528,532-558,560-568,570-580,582-584,589-591,906,932-935,955-959,968,976-984,1237-1238,1244-1246,1248,1250-1256,1278
+backend/internal/service/openai_gateway_chat_completions_test.go
+  h_fd85d35ad73d3a 1130-1132,1177-1178,1180
+backend/internal/service/openai_gateway_count_tokens.go
+  h_fd85d35ad73d3a 7,96,98-100,346,348-350
+backend/internal/service/openai_gateway_count_tokens_limit_test.go
+  h_fd85d35ad73d3a 1-233
+backend/internal/service/openai_gateway_forward.go
+  h_fd85d35ad73d3a 769,782-785,791-793,802
+backend/internal/service/openai_gateway_messages.go
+  h_fd85d35ad73d3a 397-418,420-438,449-451,454-456,461-463,466,469-501,506-508,510,515,665,687-690,708-712,721,729-737,896-910,917,923,1026,1030,1040,1044,1078,1087,1279-1280,1286-1288,1290,1292-1298
+backend/internal/service/openai_gateway_messages_failed_response_test.go
+  h_fd85d35ad73d3a 50-51
+backend/internal/service/openai_gateway_passthrough.go
+  h_fd85d35ad73d3a 1286-1288,1300-1302,2033-2035,2084-2086,2132-2134,2413,2689,2790-2792,2826-2828,2975
+backend/internal/service/openai_gateway_request_body.go
+  h_fd85d35ad73d3a 1720-1810,1829-1833,1846-1860,1896-1904,1906-1917,1920
+backend/internal/service/openai_gateway_response_failed_passthrough_test.go
+  h_fd85d35ad73d3a 217,220-225,227-235,237-238,240-275
+backend/internal/service/openai_gateway_response_handling.go
+  h_fd85d35ad73d3a 256,444-446,591,739,1079-1081,2135,2433-2476,2488-2490
+backend/internal/service/openai_gateway_service.go
+  h_fd85d35ad73d3a 529
+backend/internal/service/openai_gateway_upstream_errors.go
+  h_fd85d35ad73d3a 780,801,1026,1031,1034
+backend/internal/service/openai_gateway_usage.go
+  h_fd85d35ad73d3a 318,569-570,788-790,1248
+backend/internal/service/openai_images.go
+  h_fd85d35ad73d3a 651-653
+backend/internal/service/openai_nonstreaming_terminal_failure_failover_test.go
+  h_fd85d35ad73d3a 5,13,110-111,113-118,121-153,156-161,164-167,173-232,234-244,246-414,417-420,531-637
+backend/internal/service/openai_oauth_input_metadata_test.go
+  h_fd85d35ad73d3a 111-118,137-143,165,191-228
+backend/internal/service/openai_quota_auto_reset_config.go
+  h_fd85d35ad73d3a 45-46
+backend/internal/service/openai_quota_auto_reset_test.go
+  h_fd85d35ad73d3a 568-581
+backend/internal/service/openai_quota_service.go
+  h_fd85d35ad73d3a 515-525
+backend/internal/service/openai_quota_spark_window_test.go
+  h_fd85d35ad73d3a 16,195-225,228-229
+backend/internal/service/openai_responses_rejected_field_retry.go
+  h_fd85d35ad73d3a 20-30,154-155,163-165,189-191,274-289,376-435
+backend/internal/service/openai_responses_rejected_field_retry_test.go
+  h_fd85d35ad73d3a 474,487-498,782-869
+backend/internal/service/openai_sse_empty_data_test.go
+  h_fd85d35ad73d3a 1-86
+backend/internal/service/openai_sse_json_documents.go
+  h_fd85d35ad73d3a 55-59,66-117,124-128,160
+backend/internal/service/openai_stream_failed_temp_unsched_rule_test.go
+  h_fd85d35ad73d3a 243-258
+backend/internal/service/openai_upstream_client_error.go
+  h_fd85d35ad73d3a 77-310
+backend/internal/service/ratelimit_service_ollama_429_test.go
+  h_fd85d35ad73d3a 398-401
+backend/internal/service/scheduled_test_runner_lock_test.go
+  h_fd85d35ad73d3a 1-55
+backend/internal/service/scheduled_test_runner_service.go
+  h_fd85d35ad73d3a 5,11,17-22,31-34,54-62,64-65,113-123
+backend/internal/service/subscription_service.go
+  h_fd85d35ad73d3a 837-855,1206,1209-1213,1215-1220,1223,1228-1230,1330
+backend/internal/service/systemone_platform.go
+  h_fd85d35ad73d3a 1-17
+backend/internal/service/update_service.go
+  h_fd85d35ad73d3a 5,24,70-73,216-218,246-251,256,261-266,273-276,299,309-323,325-327,330-332,337-350,554-557,645-693
+backend/internal/service/update_service_test.go
+  h_fd85d35ad73d3a 6-9,11-12,14-17,198-362
+backend/internal/service/wire.go
+  h_fd85d35ad73d3a 552-555,559-564,762-763,767,1200,1203
+backend/internal/setup/handler.go
+  h_fd85d35ad73d3a 10,21-24,50-53,55-61,379,384-388
+backend/internal/setup/setup_test.go
+  h_fd85d35ad73d3a 6,8-9,19,641-666
+backend/internal/web/embed_on.go
+  h_fd85d35ad73d3a 102-103,113-123,342,346-349,356-359,364-369
+backend/internal/web/embed_test.go
+  h_fd85d35ad73d3a 1064-1114
+backend/internal/web/static_cache.go
+  h_fd85d35ad73d3a 15-23
+backend/migrations/253_group_image_price_8k.sql
+  h_fd85d35ad73d3a 1-4
+backend/resources/model-pricing/model_prices_and_context_window.json
+  h_fd85d35ad73d3a 2393-2429
+deploy/config.example.yaml
+  h_fd85d35ad73d3a 53-60,662-664
+deploy/install.sh
+  h_fd85d35ad73d3a 659-667,737,861-887,903-905,907-910,913-915,923-932,934,967-969,971-974,992,998-1005,1007-1013
+deploy/sub2api.service
+  h_fd85d35ad73d3a 13
+frontend/src/api/admin/system.ts
+  h_fd85d35ad73d3a 96-101,105-106
+frontend/src/api/subscriptions.ts
+  h_fd85d35ad73d3a 14,17,20-26,46-53
+frontend/src/components/account/BulkEditAccountModal.vue
+  h_fd85d35ad73d3a 2303
+frontend/src/components/account/EditAccountModal.vue
+  h_fd85d35ad73d3a 5676,7362-7365
+frontend/src/components/account/__tests__/EditAccountModal.spec.ts
+  h_fd85d35ad73d3a 2963-3004
+frontend/src/components/admin/channel/IntervalRow.vue
+  h_fd85d35ad73d3a 79
+frontend/src/components/admin/channel/PricingEntryCard.vue
+  h_fd85d35ad73d3a 397
+frontend/src/components/common/VersionBadge.vue
+  h_fd85d35ad73d3a 644,852-853,859,862-865,869-878,880-888,890-899,901-904,906-915,919-921,923,926,946-947
+frontend/src/components/common/__tests__/VersionBadge.restart.spec.ts
+  h_fd85d35ad73d3a 1-119
+frontend/src/components/layout/AppSidebar.vue
+  h_fd85d35ad73d3a 720-727,742,770,789-791,805,859,862,864
+frontend/src/components/layout/__tests__/AppSidebar.channels.spec.ts
+  h_fd85d35ad73d3a 1-81
+frontend/src/main.ts
+  h_fd85d35ad73d3a 33-48,53
+frontend/src/types/index.ts
+  h_fd85d35ad73d3a 609,855,926,2253-2262,2264-2271
+frontend/src/views/admin/GroupsView.vue
+  h_fd85d35ad73d3a 937,971-981,990,2549,2583-2593,2602,4985,5354,5420,5438-5441,5493,5497-5507,5833,6071,6159,6473
+frontend/src/views/admin/__tests__/GroupsView.codexManifest.spec.ts
+  h_fd85d35ad73d3a 97
+frontend/src/views/admin/__tests__/GroupsView.columnSettings.spec.ts
+  h_fd85d35ad73d3a 120
+frontend/src/views/admin/__tests__/GroupsView.duplicate.spec.ts
+  h_fd85d35ad73d3a 100
+frontend/src/views/admin/__tests__/GroupsView.openaiForcedTier.spec.ts
+  h_fd85d35ad73d3a 101
+frontend/src/views/admin/__tests__/groupsImagePricing.spec.ts
+  h_fd85d35ad73d3a 64-65
+frontend/src/views/admin/groupsImagePricing.ts
+  h_fd85d35ad73d3a 27-31,45,51
+frontend/src/views/admin/orders/__tests__/PlanEditDialog.spec.ts
+  h_fd85d35ad73d3a 97
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b533c80a71dd48a2df31686965301d0294869070",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
