@@ -209,14 +209,15 @@ func (s *OpenAIQuotaAutoResetService) runScanner() {
 	case <-timer.C:
 		s.scanEnabledAccounts(s.ctx)
 	}
-	ticker := time.NewTicker(openAIAutoResetScanInterval)
-	defer ticker.Stop()
+	scanTimer := time.NewTimer(jitteredInterval(openAIAutoResetScanInterval, 0.15))
+	defer scanTimer.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-scanTimer.C:
 			s.scanEnabledAccounts(s.ctx)
+			scanTimer.Reset(jitteredInterval(openAIAutoResetScanInterval, 0.15))
 		}
 	}
 }

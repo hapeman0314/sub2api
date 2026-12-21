@@ -1060,7 +1060,6 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		} else if isOAuth {
 			req.Host = "chatgpt.com"
 			req.Header.Set("accept", "text/event-stream")
-			req.Header.Set("OpenAI-Beta", "responses=experimental")
 			canonical := resolveCodexOutboundIdentity("")
 			req.Header.Set("Originator", canonical.originator)
 			if customUA := strings.TrimSpace(credentialAccount.GetOpenAIUserAgent()); customUA != "" {
@@ -3429,7 +3428,6 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	} else {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("OpenAI-Beta", "responses=experimental")
 		canonical := resolveCodexOutboundIdentity("")
 		req.Header.Set("originator", canonical.originator)
 		if customUA := strings.TrimSpace(credentialAccount.GetOpenAIUserAgent()); customUA != "" {

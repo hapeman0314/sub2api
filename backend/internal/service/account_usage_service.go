@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
@@ -1028,7 +1030,6 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	canonical := resolveCodexOutboundIdentity("")
 	req.Header.Set("Originator", canonical.originator)
 	req.Header.Set("Version", canonical.version)
@@ -1045,13 +1046,46 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
 
 	proxyURL := AccountProxyURLFailClosed(account)
-	client, err := httppool.GetClient(httppool.Options{
-		ProxyURL:              proxyURL,
-		Timeout:               15 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("build openai probe client: %w", err)
+	var client *http.Client
+	if profile := s.tlsFPProfileService.ResolveOpenAITLSProfile(account); profile != nil {
+		_, parsedProxy, parseErr := proxyurl.Parse(proxyURL)
+		if parseErr != nil {
+			return nil, fmt.Errorf("build openai probe client: %w", parseErr)
+		}
+		dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(profile, parsedProxy)
+		if dialErr != nil {
+			return nil, fmt.Errorf("build openai probe tls dialer: %w", dialErr)
+		}
+		probeTransport := &http.Transport{
+			DialTLSContext:        dialTLS,
+			ForceAttemptHTTP2:     false,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		}
+		if parsedProxy != nil {
+			proxyCopy := *parsedProxy
+			probeTransport.Proxy = func(r *http.Request) (*url.URL, error) {
+				if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+					return nil, nil
+				}
+				return &proxyCopy, nil
+			}
+		}
+		defer probeTransport.CloseIdleConnections()
+		client = &http.Client{
+			Transport: probeTransport,
+			Timeout:   15 * time.Second,
+		}
+	} else {
+		var clientErr error
+		client, clientErr = httppool.GetClient(httppool.Options{
+			ProxyURL:              proxyURL,
+			Timeout:               15 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		})
+		if clientErr != nil {
+			return nil, fmt.Errorf("build openai probe client: %w", clientErr)
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {

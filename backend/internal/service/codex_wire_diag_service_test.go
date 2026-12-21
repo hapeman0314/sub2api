@@ -425,7 +425,7 @@ func TestCodexWireDiagService_Preview_ScenariosAndZeroNetwork(t *testing.T) {
 		require.Equal(t, []string{"h2", "http/1.1"}, res.TLS.ALPN)
 		require.False(t, res.TLS.GREASE)
 		require.Equal(t, 9, res.TLS.CipherSuiteCount)
-		require.Equal(t, 3, res.TLS.CurveCount)
+		require.Equal(t, 4, res.TLS.CurveCount)
 		require.Equal(t, "Built-in Codex WS (rustls)", res.TLS.WSProfileName)
 		require.True(t, res.TLS.HTTP2Enabled)
 

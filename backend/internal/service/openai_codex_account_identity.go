@@ -86,6 +86,8 @@ func codexAccountIdentityNamespace(account *Account) string {
 // isolateOpenAIUpstreamSessionID preserves the existing API-key isolation while
 // adding the selected OAuth credential namespace. A scheduler failover therefore
 // cannot send the same session/conversation identity through two upstream accounts.
+// Uses RFC 4122 UUIDv4 shape to stay consistent with real Codex CLI session IDs
+// and prompt_cache_key / client_metadata.session_id.
 func isolateOpenAIUpstreamSessionID(apiKeyID int64, account *Account, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -95,8 +97,21 @@ func isolateOpenAIUpstreamSessionID(apiKeyID int64, account *Account, raw string
 	if namespace == "" {
 		return isolateOpenAISessionID(apiKeyID, raw)
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("u%d:a%s:%s", apiKeyID, namespace, raw)))
-	return fmt.Sprintf("%x", sum[:8])
+	return deriveStableUUIDv4(fmt.Sprintf("sub2api:openai-session:v2:u%d:a%s:%s", apiKeyID, namespace, raw))
+}
+
+func splitCodexWindowIDGeneration(raw string) (base, suffix string, ok bool) {
+	idx := strings.LastIndexByte(raw, ':')
+	if idx <= 0 || idx >= len(raw)-1 {
+		return "", "", false
+	}
+	gen := raw[idx+1:]
+	for i := 0; i < len(gen); i++ {
+		if gen[i] < '0' || gen[i] > '9' {
+			return "", "", false
+		}
+	}
+	return raw[:idx], raw[idx:], true
 }
 
 func scopeCodexAccountIdentityValue(account *Account, apiKeyID int64, kind, raw string) string {
@@ -105,14 +120,22 @@ func scopeCodexAccountIdentityValue(account *Account, apiKeyID int64, kind, raw 
 	if raw == "" || namespace == "" {
 		return raw
 	}
+	value := raw
+	suffix := ""
+	if kind == "window" {
+		if base, genSuffix, ok := splitCodexWindowIDGeneration(raw); ok {
+			value = base
+			suffix = genSuffix
+		}
+	}
 	return deriveStableUUIDv4(fmt.Sprintf(
 		"sub2api:codex-account-identity:%s:user:%d:account:%s:kind:%s:value:%s",
 		codexAccountIdentityNamespaceVersion,
 		apiKeyID,
 		namespace,
 		kind,
-		raw,
-	))
+		value,
+	)) + suffix
 }
 
 var codexAccountIdentityFields = []struct {

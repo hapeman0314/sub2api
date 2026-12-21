@@ -771,16 +771,17 @@ func (s *SubscriptionOfficialResetSyncer) runTicker() {
 	if interval <= 0 {
 		interval = subscriptionOfficialResetTickInterval
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(jitteredInterval(interval, 0.15))
+	defer timer.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			tickCtx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
 			s.runActiveTick(tickCtx)
 			cancel()
+			timer.Reset(jitteredInterval(interval, 0.15))
 		}
 	}
 }
