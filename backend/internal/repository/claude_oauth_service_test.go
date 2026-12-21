@@ -95,7 +95,7 @@ func (s *ClaudeOAuthServiceSuite) TestGetOrganizationUUID() {
 			require.True(s.T(), ok, "type assertion failed")
 			s.client = client
 			s.client.baseURL = "http://in-process"
-			s.client.clientFactory = func(string) (*req.Client, error) { return newTestReqClient(rt), nil }
+			s.client.webClientFactory = func(string) (*req.Client, error) { return newTestReqClient(rt), nil }
 
 			got, err := s.client.GetOrganizationUUID(context.Background(), "sess", "")
 
@@ -173,7 +173,7 @@ func (s *ClaudeOAuthServiceSuite) TestGetAuthorizationCode() {
 			require.True(s.T(), ok, "type assertion failed")
 			s.client = client
 			s.client.baseURL = "http://in-process"
-			s.client.clientFactory = func(string) (*req.Client, error) { return newTestReqClient(rt), nil }
+			s.client.webClientFactory = func(string) (*req.Client, error) { return newTestReqClient(rt), nil }
 
 			code, err := s.client.GetAuthorizationCode(context.Background(), "sess", "org-1", oauth.ScopeInference, "cc", "st", "")
 
@@ -435,6 +435,7 @@ func TestClaudeOAuthCreateReqClient_NoSecChUAAndUsesUTLS(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "access-token", tokenResp.AccessToken)
 	require.Equal(t, "axios/1.13.6", capturedHeaders.Get("User-Agent"))
+	require.Equal(t, axiosAcceptEncoding, capturedHeaders.Get("Accept-Encoding"))
 	for key := range capturedHeaders {
 		lower := strings.ToLower(key)
 		require.False(t, strings.HasPrefix(lower, "sec-ch-ua"), "token request must not send %q", key)
@@ -477,4 +478,73 @@ func TestClaudeOAuthCreateReqClient_DirectIgnoresEnvHTTPSProxy(t *testing.T) {
 	require.NotNil(t, client)
 	require.Nil(t, client.GetTransport().Proxy, "direct client must clear default ProxyFromEnvironment so HTTPS_PROXY cannot bypass uTLS")
 	require.NotNil(t, client.GetTransport().DialTLSContext)
+}
+
+func TestClaudeOAuthCreateWebReqClient_ImpersonatesChrome134AndSupportsProxiesAndLocalHTTP(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+	t.Setenv("https_proxy", "http://127.0.0.1:9999")
+
+	webClient, err := createClaudeAIWebReqClient("")
+	require.NoError(t, err)
+	require.NotNil(t, webClient)
+	require.Nil(t, webClient.GetClient().Jar, "CookieJar should be disabled")
+	require.Nil(t, webClient.GetTransport().Proxy, "direct web client must ignore env HTTPS_PROXY")
+	require.Equal(t, claudeAIWebUserAgent, webClient.Headers.Get("user-agent"))
+	require.Equal(t, claudeAIWebSecChUA, webClient.Headers.Get("sec-ch-ua"))
+	require.Equal(t, "?0", webClient.Headers.Get("sec-ch-ua-mobile"))
+	require.Equal(t, `"macOS"`, webClient.Headers.Get("sec-ch-ua-platform"))
+	require.Equal(t, "same-origin", webClient.Headers.Get("sec-fetch-site"))
+	require.Equal(t, "cors", webClient.Headers.Get("sec-fetch-mode"))
+	require.Equal(t, "empty", webClient.Headers.Get("sec-fetch-dest"))
+	require.Empty(t, webClient.Headers.Get("upgrade-insecure-requests"))
+	require.Empty(t, webClient.Headers.Get("sec-fetch-user"))
+
+	// Local http:// test server compatibility for both claude.ai web endpoints.
+	var capturedOrgHeaders, capturedAuthHeaders http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/organizations":
+			capturedOrgHeaders = r.Header.Clone()
+			_, _ = w.Write([]byte(`[{"uuid":"org-chrome-1"}]`))
+		case "/v1/oauth/org-chrome-1/authorize":
+			capturedAuthHeaders = r.Header.Clone()
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"redirect_uri": oauth.RedirectURI + "?code=CODE1&state=ST1",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc, ok := NewClaudeOAuthClient().(*claudeOAuthService)
+	require.True(t, ok)
+	svc.baseURL = srv.URL
+
+	orgUUID, err := svc.GetOrganizationUUID(context.Background(), "sk-ant-sid01-test", "")
+	require.NoError(t, err)
+	require.Equal(t, "org-chrome-1", orgUUID)
+	require.Equal(t, claudeAIWebUserAgent, capturedOrgHeaders.Get("User-Agent"))
+	require.Equal(t, claudeAIWebSecChUA, capturedOrgHeaders.Get("Sec-Ch-Ua"))
+	require.Equal(t, "cors", capturedOrgHeaders.Get("Sec-Fetch-Mode"))
+
+	code, err := svc.GetAuthorizationCode(context.Background(), "sk-ant-sid01-test", orgUUID, oauth.ScopeInference, "cc", "ST1", "")
+	require.NoError(t, err)
+	require.Equal(t, "CODE1#ST1", code)
+	require.Equal(t, claudeAIWebUserAgent, capturedAuthHeaders.Get("User-Agent"))
+	require.Equal(t, claudeAIWebSecChUA, capturedAuthHeaders.Get("Sec-Ch-Ua"))
+	require.Equal(t, "same-origin", capturedAuthHeaders.Get("Sec-Fetch-Site"))
+
+	// Proxy schemes (http/https/socks5/socks5h) + invalid proxy validation.
+	for _, proxyURL := range []string{"http://127.0.0.1:8080", "https://127.0.0.1:8443", "socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"} {
+		proxied, pErr := createClaudeAIWebReqClient(proxyURL)
+		require.NoError(t, pErr, proxyURL)
+		require.NotNil(t, proxied.GetTransport().Proxy, "proxy %s must configure Proxy func", proxyURL)
+		resolved, rErr := proxied.GetTransport().Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "claude.ai"}})
+		require.NoError(t, rErr)
+		require.NotNil(t, resolved)
+	}
+	_, err = createClaudeAIWebReqClient("://invalid-proxy")
+	require.Error(t, err)
 }

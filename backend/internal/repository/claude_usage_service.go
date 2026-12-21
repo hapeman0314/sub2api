@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -40,6 +41,15 @@ func (s *claudeUsageService) FetchUsage(ctx context.Context, accessToken, proxyU
 	})
 }
 
+func setHeaderRaw(h http.Header, key, value string) {
+	for k := range h {
+		if strings.EqualFold(k, key) {
+			delete(h, k)
+		}
+	}
+	h[key] = []string{value}
+}
+
 // FetchUsageWithOptions 完整版本，支持 TLS 指纹和自定义 User-Agent
 func (s *claudeUsageService) FetchUsageWithOptions(ctx context.Context, opts *service.ClaudeUsageFetchOptions) (*service.ClaudeUsageResponse, error) {
 	if opts == nil {
@@ -52,18 +62,19 @@ func (s *claudeUsageService) FetchUsageWithOptions(ctx context.Context, opts *se
 		return nil, fmt.Errorf("create request failed: %w", err)
 	}
 
-	// 设置请求头（与抓包一致，但不设置 Accept-Encoding，让 Go 自动处理压缩）
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+opts.AccessToken)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	// 设置请求头（与真实 Claude CLI 抓包一致的 wire casing；GET 不带 Content-Type，
+	// 不设 Accept-Encoding 让 Go/transport 处理压缩）
+	setHeaderRaw(req.Header, "Accept", "application/json, text/plain, */*")
+	setHeaderRaw(req.Header, "authorization", "Bearer "+opts.AccessToken)
+	setHeaderRaw(req.Header, "anthropic-beta", claude.BetaOAuth)
+	setHeaderRaw(req.Header, "x-app", "cli")
 
 	// 设置 User-Agent（优先使用缓存的 Fingerprint，否则回落到与运行期版本同步的 CLI UA）
 	userAgent := claude.DefaultUserAgent()
 	if opts.Fingerprint != nil && opts.Fingerprint.UserAgent != "" {
 		userAgent = opts.Fingerprint.UserAgent
 	}
-	req.Header.Set("User-Agent", userAgent)
+	setHeaderRaw(req.Header, "User-Agent", userAgent)
 
 	var resp *http.Response
 

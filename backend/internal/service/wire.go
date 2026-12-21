@@ -420,6 +420,7 @@ func ProvideAccountTestService(
 	tlsFPProfileService *TLSFingerprintProfileService,
 	openAIGatewayService *OpenAIGatewayService,
 	settingService *SettingService,
+	identityService *IdentityService,
 	pluginManager *PluginManager,
 ) *AccountTestService {
 	service := NewAccountTestService(
@@ -435,6 +436,7 @@ func ProvideAccountTestService(
 	service.agentIdentityWS = openAIGatewayService
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
+	service.SetIdentityService(identityService)
 	service.SetPluginManager(pluginManager)
 	return service
 }
@@ -1203,6 +1205,7 @@ func ProvideDubiasProbeService(
 	grokTokenProvider *GrokTokenProvider,
 	antigravityGatewayService *AntigravityGatewayService,
 	settingService *SettingService,
+	identityService *IdentityService,
 	tlsFPProfileService *TLSFingerprintProfileService,
 	cfg *config.Config,
 ) *DubiasProbeService {
@@ -1219,6 +1222,7 @@ func ProvideDubiasProbeService(
 	svc.SetGrokTokenProvider(grokTokenProvider)
 	svc.SetAntigravityGatewayService(antigravityGatewayService)
 	svc.SetSettingService(settingService)
+	svc.SetIdentityService(identityService)
 	return svc
 }
 
@@ -1304,8 +1308,9 @@ func ProvideChannelMonitorV2Aggregator(repo ChannelMonitorV2Repository, db *sql.
 
 // ProvideClaudeResetCreditService wires the Claude reset query and, with the
 // idempotency store and Redis leases, manual redemption.
-func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, idem *IdempotencyCoordinator, locks LeaderLockCache) *ClaudeResetCreditService {
+func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, identityCache IdentityCache, idem *IdempotencyCoordinator, locks LeaderLockCache) *ClaudeResetCreditService {
 	s := NewClaudeResetCreditService(accounts, tokens, proxies, settings)
+	s.SetIdentityCache(identityCache)
 	s.ConfigureRedemption(idem, locks)
 	return s
 }

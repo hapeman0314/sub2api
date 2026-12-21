@@ -17,26 +17,40 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 
 	"github.com/imroc/req/v3"
+	utls "github.com/refraction-networking/utls"
 )
 
-const claudeAIWebUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+const (
+	claudeAIWebUserAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+	claudeAIWebSecChUA      = `"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"`
+	axiosAcceptEncoding     = "gzip, compress, deflate, br"
+)
 
 func NewClaudeOAuthClient() service.ClaudeOAuthClient {
 	return &claudeOAuthService{
-		baseURL:       "https://claude.ai",
-		tokenURL:      oauth.TokenURL,
-		clientFactory: createReqClient,
+		baseURL:          "https://claude.ai",
+		tokenURL:         oauth.TokenURL,
+		clientFactory:    createReqClient,
+		webClientFactory: createClaudeAIWebReqClient,
 	}
 }
 
 type claudeOAuthService struct {
-	baseURL       string
-	tokenURL      string
-	clientFactory func(proxyURL string) (*req.Client, error)
+	baseURL          string
+	tokenURL         string
+	clientFactory    func(proxyURL string) (*req.Client, error)
+	webClientFactory func(proxyURL string) (*req.Client, error)
+}
+
+func (s *claudeOAuthService) newWebClient(proxyURL string) (*req.Client, error) {
+	if s.webClientFactory != nil {
+		return s.webClientFactory(proxyURL)
+	}
+	return s.clientFactory(proxyURL)
 }
 
 func (s *claudeOAuthService) GetOrganizationUUID(ctx context.Context, sessionKey, proxyURL string) (string, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.newWebClient(proxyURL)
 	if err != nil {
 		return "", fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -100,7 +114,7 @@ func (s *claudeOAuthService) GetOrganizationUUID(ctx context.Context, sessionKey
 }
 
 func (s *claudeOAuthService) GetAuthorizationCode(ctx context.Context, sessionKey, orgUUID, scope, codeChallenge, state, proxyURL string) (string, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.newWebClient(proxyURL)
 	if err != nil {
 		return "", fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -215,6 +229,7 @@ func (s *claudeOAuthService) ExchangeCodeForToken(ctx context.Context, code, cod
 	resp, err := client.R().
 		SetContext(ctx).
 		SetHeader("Accept", "application/json, text/plain, */*").
+		SetHeader("Accept-Encoding", axiosAcceptEncoding).
 		SetHeader("Content-Type", "application/json").
 		SetHeader("User-Agent", "axios/1.13.6").
 		SetBody(reqBody).
@@ -253,6 +268,7 @@ func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, pro
 	resp, err := client.R().
 		SetContext(ctx).
 		SetHeader("Accept", "application/json, text/plain, */*").
+		SetHeader("Accept-Encoding", axiosAcceptEncoding).
 		SetHeader("Content-Type", "application/json").
 		SetHeader("User-Agent", "axios/1.13.6").
 		SetBody(reqBody).
@@ -268,6 +284,50 @@ func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, pro
 	}
 
 	return &tokenResp, nil
+}
+
+// createClaudeAIWebReqClient builds a Chrome-impersonated req/v3 client for
+// claude.ai web endpoints (GetOrganizationUUID, GetAuthorizationCode).
+// ImpersonateChrome() sets Chrome H2 settings/flow/pseudo-header order/priority
+// and uTLS GREASE, upgraded to HelloChrome_Auto (Chrome 133+) with aligned
+// Chrome 134 Client Hints and CORS Fetch Metadata.
+func createClaudeAIWebReqClient(proxyURL string) (*req.Client, error) {
+	trimmed, parsedProxy, err := proxyurl.Parse(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+
+	client := req.C().
+		ImpersonateChrome().
+		SetTLSFingerprint(utls.HelloChrome_Auto).
+		SetTimeout(60 * time.Second).
+		SetCookieJar(nil)
+
+	// Replace ImpersonateChrome's document-navigation headers with Chrome 134
+	// fetch/XHR Client Hints & Fetch Metadata matching claudeAIWebUserAgent.
+	client.Headers.Del("upgrade-insecure-requests")
+	client.Headers.Del("sec-fetch-user")
+	client.Headers.Del("pragma")
+	client.SetCommonHeaders(map[string]string{
+		"sec-ch-ua":          claudeAIWebSecChUA,
+		"sec-ch-ua-mobile":   "?0",
+		"sec-ch-ua-platform": `"macOS"`,
+		"sec-fetch-site":     "same-origin",
+		"sec-fetch-mode":     "cors",
+		"sec-fetch-dest":     "empty",
+		"user-agent":         claudeAIWebUserAgent,
+	})
+
+	if parsedProxy != nil {
+		// req/v3 uses SetTLSHandshake (not DialTLSContext) for SetTLSFingerprint,
+		// so SetProxyURL preserves Chrome uTLS across http/https/socks5/socks5h proxies
+		// while keeping plain http:// test servers working cleanly.
+		client.SetProxyURL(trimmed)
+	} else {
+		client.SetProxy(nil)
+	}
+
+	return instrumentReqClient(client), nil
 }
 
 func createReqClient(proxyURL string) (*req.Client, error) {
