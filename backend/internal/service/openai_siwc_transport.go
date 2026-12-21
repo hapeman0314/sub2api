@@ -16,6 +16,8 @@ import (
 	"go.uber.org/zap"
 )
 
+const siwcDefaultUserAgent = "OpenAI/JS 4.104.0"
+
 // The plan grant is valid only for the public Responses endpoint. Never copy
 // downstream headers, Codex account metadata or an account-configured base URL.
 func buildSIWCRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string) (*http.Request, error) {
@@ -44,6 +46,7 @@ func buildSIWCRequest(ctx context.Context, c *gin.Context, account *Account, bod
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("User-Agent", siwcDefaultUserAgent)
 	return req, nil
 }
 

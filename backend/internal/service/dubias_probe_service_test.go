@@ -1257,4 +1257,70 @@ func TestDubiasProbeService_CodexTLSProfileClientIdentityAndShadowGuard(t *testi
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), "topsecretpass")
 	})
+
+	t.Run("openai cpr account resolves responses target without codex spoof headers", func(t *testing.T) {
+		account := &Account{
+			ID:       950,
+			Name:     "openai-cpr-1",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeCPR,
+			Credentials: map[string]any{
+				"api_key":  "cpr-secret-key-1",
+				"base_url": "https://cpr.example.com",
+			},
+		}
+		var (
+			seenURL        string
+			seenAuth       string
+			seenBeta       string
+			seenOriginator string
+			seenProfile    *tlsfingerprint.Profile
+			seenBody       []byte
+		)
+		upstream := &dubiasStubHTTPUpstream{
+			handler: func(req *http.Request, _ string, _ int64, profile *tlsfingerprint.Profile) (*http.Response, error) {
+				seenURL = req.URL.String()
+				seenAuth = req.Header.Get("Authorization")
+				seenBeta = req.Header.Get("OpenAI-Beta")
+				seenOriginator = req.Header.Get("Originator")
+				seenProfile = profile
+				seenBody, _ = io.ReadAll(req.Body)
+				return makeResp()
+			},
+		}
+		det := buildOfflineDubiasDetector(t)
+		svc := NewDubiasProbeService(
+			&dubiasStubAccountRepo{accounts: map[int64]*Account{account.ID: account}},
+			nil,
+			upstream,
+			nil,
+			nil,
+			nil,
+			&config.Config{},
+		)
+		svc.detectorLoader = func(context.Context) (*dubias.Detector, error) { return det, nil }
+
+		// Reject non-responses protocol on CPR.
+		_, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{
+			Model:    "gpt-5.4",
+			Protocol: "chat_completions",
+			Count:    1,
+		})
+		require.ErrorIs(t, err, ErrDubiasProbeInvalidRequest)
+
+		// Default/auto protocol resolves to responses and posts to CPR gateway.
+		res, err := svc.RunProbe(context.Background(), account.ID, DubiasProbeRequest{
+			Model: "gpt-5.4",
+			Count: 1,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "responses", res.Protocol)
+		require.Equal(t, "https://cpr.example.com/v1/responses", seenURL)
+		require.Equal(t, "Bearer cpr-secret-key-1", seenAuth)
+		require.Empty(t, seenBeta, "CPR probe should not inject legacy OpenAI-Beta header")
+		require.Empty(t, seenOriginator, "CPR probe should not inject Codex originator header")
+		require.Nil(t, seenProfile, "CPR probe should not apply OpenAI rustls TLS profile to CPR relay")
+		require.True(t, gjson.GetBytes(seenBody, "instructions").Exists(), "CPR responses payload should include instructions")
+		require.False(t, gjson.GetBytes(seenBody, "max_output_tokens").Exists(), "CPR responses payload should omit max_output_tokens")
+	})
 }

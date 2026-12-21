@@ -32,6 +32,7 @@ const DUBIAS_PLATFORM_TYPE_PROTOCOLS: Record<string, Record<string, DubiasProbeP
   openai: {
     oauth: ['responses'],
     'setup-token': ['responses'],
+    cpr: ['responses'],
     apikey: ['responses', 'chat_completions']
   },
   gemini: {

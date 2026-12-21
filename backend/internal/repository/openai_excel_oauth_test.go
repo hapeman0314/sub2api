@@ -13,6 +13,7 @@ import (
 func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testing.T) {
 	var seenQuery string
 	var seenOriginator string
+	var seenUserAgent string
 	var seenScope string
 	var seenClientID string
 
@@ -20,6 +21,7 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 		require.NoError(t, r.ParseForm())
 		seenQuery = r.URL.RawQuery
 		seenOriginator = r.Header.Get("originator")
+		seenUserAgent = r.Header.Get("User-Agent")
 		seenScope = r.PostForm.Get("scope")
 		seenClientID = r.PostForm.Get("client_id")
 		w.Header().Set("Content-Type", "application/json")
@@ -35,6 +37,8 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 	require.Equal(t, "at_1", resp.AccessToken)
 	require.Equal(t, "unified=true", seenQuery)
 	require.Empty(t, seenOriginator)
+	require.Contains(t, seenUserAgent, "Edg/")
+	require.NotContains(t, seenUserAgent, "req/v3")
 	require.Equal(t, openai.ExcelClientID, seenClientID)
 
 	// RefreshTokenWithClientID for Excel client omits scope & originator
@@ -43,6 +47,8 @@ func TestOpenAIExcelOAuthClient_UsesUnifiedEndpointAndOmitsCodexHeaders(t *testi
 	require.Equal(t, "at_1", resp.AccessToken)
 	require.Equal(t, "unified=true", seenQuery)
 	require.Empty(t, seenOriginator)
+	require.Contains(t, seenUserAgent, "Edg/")
+	require.NotContains(t, seenUserAgent, "req/v3")
 	require.Empty(t, seenScope)
 	require.Equal(t, openai.ExcelClientID, seenClientID)
 

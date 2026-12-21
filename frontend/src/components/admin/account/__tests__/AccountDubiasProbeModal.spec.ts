@@ -272,6 +272,7 @@ describe('dubiasProbe utils', () => {
     { platform: 'anthropic', type: 'service_account' },
     { platform: 'openai', type: 'oauth' },
     { platform: 'openai', type: 'setup-token' },
+    { platform: 'openai', type: 'cpr' },
     { platform: 'openai', type: 'apikey' },
     { platform: 'gemini', type: 'apikey' },
     { platform: 'gemini', type: 'oauth' },
@@ -321,6 +322,7 @@ describe('dubiasProbe utils', () => {
     expect(getAllowedDubiasProtocols({ platform: 'anthropic', type: 'bedrock' })).toEqual(['auto', 'messages'])
     expect(getAllowedDubiasProtocols({ platform: 'openai', type: 'oauth' })).toEqual(['auto', 'responses'])
     expect(getAllowedDubiasProtocols({ platform: 'openai', type: 'setup-token' })).toEqual(['auto', 'responses'])
+    expect(getAllowedDubiasProtocols({ platform: 'openai', type: 'cpr' })).toEqual(['auto', 'responses'])
     expect(getAllowedDubiasProtocols({ platform: 'openai', type: 'apikey' })).toEqual(['auto', 'responses', 'chat_completions'])
     expect(getAllowedDubiasProtocols({ platform: 'gemini', type: 'apikey' })).toEqual(['auto', 'gemini'])
     expect(getAllowedDubiasProtocols({ platform: 'gemini', type: 'oauth' })).toEqual(['auto', 'gemini'])

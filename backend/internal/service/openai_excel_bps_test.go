@@ -197,6 +197,9 @@ func TestExcelBPS_RequestHeadersAndEncryptedReasoningStrip(t *testing.T) {
 	require.Equal(t, "chatgpt", req.Header.Get("X-Basispoints-Auth-Mode"))
 	require.Equal(t, "basispoints-excel-plugin", req.Header.Get("X-Openai-Internal-Basispoints-Client-Product"))
 	require.Equal(t, "excel", req.Header.Get("X-Openai-Internal-Basispoints-Client-Agent-Profile"))
+	require.NotEqual(t, "Mozilla/5.0", req.Header.Get("User-Agent"))
+	require.Contains(t, req.Header.Get("User-Agent"), "Edg/")
+	require.Equal(t, "en-US,en;q=0.9", req.Header.Get("Accept-Language"))
 
 	require.True(t, isExcelBPSInvalidEncryptedContent([]byte(`{"error":{"code":"invalid_encrypted_content","message":"cannot decrypt"}}`)))
 	require.False(t, isExcelBPSInvalidEncryptedContent([]byte(`{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`)))

@@ -22,7 +22,10 @@ type reqClientOptions struct {
 	Impersonate bool          // 是否模拟浏览器指纹（当前为 Firefox，Chrome 伪装会被 chatgpt.com 的 Cloudflare 质询）
 	ForceHTTP2  bool          // 是否强制使用 HTTP/2
 	CodexTLS    bool          // 是否使用 Codex rustls TLS 指纹（不注入浏览器 UA/sec-fetch 头）
+	AccountID   int64         // 可选：按账号隔离客户端连接池与 TLS 会话，0 表示沿用共享池
 }
+
+const maxSharedReqClients = 1024
 
 // sharedReqClients 存储按配置参数缓存的 req 客户端实例
 //
@@ -48,7 +51,7 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		}
 	}
 
-	client := req.C().SetTimeout(opts.Timeout)
+	client := req.C().SetTimeout(opts.Timeout).SetCookieJar(nil)
 	if opts.ForceHTTP2 {
 		client = client.EnableForceHTTP2()
 	}
@@ -58,7 +61,7 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		// 导致 accounts/check、subscriptions、隐私设置等 backend-api 调用全部失败，
 		// 订阅到期时间因此长期不更新（见 issue #4825）。Firefox 伪装的 UA/头部组合
 		// 在同一出口 IP 下稳定通过，故改用 Firefox 指纹。
-		client = client.ImpersonateFirefox()
+		client = client.ImpersonateFirefox().SetCookieJar(nil)
 	}
 	trimmed, parsed, err := proxyurl.Parse(opts.ProxyURL)
 	if err != nil {
@@ -102,11 +105,33 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 	}
 	client = instrumentReqClient(client)
 
+	evictSharedReqClientsIfOversized()
 	actual, _ := sharedReqClients.LoadOrStore(key, client)
 	if c, ok := actual.(*req.Client); ok {
 		return c, nil
 	}
 	return client, nil
+}
+
+func evictSharedReqClientsIfOversized() {
+	count := 0
+	sharedReqClients.Range(func(_, _ any) bool {
+		count++
+		return count <= maxSharedReqClients
+	})
+	if count <= maxSharedReqClients {
+		return
+	}
+	// 仅在超出上限时回收按账号隔离的条目，保留通用共享池条目。
+	removed := 0
+	target := maxSharedReqClients / 4
+	sharedReqClients.Range(func(k, _ any) bool {
+		if ks, ok := k.(string); ok && strings.Contains(ks, "|acct:") {
+			sharedReqClients.Delete(k)
+			removed++
+		}
+		return removed < target
+	})
 }
 
 func instrumentReqClient(client *req.Client) *req.Client {
@@ -128,7 +153,10 @@ func buildReqClientKey(opts reqClientOptions) string {
 		opts.ForceHTTP2,
 	)
 	if opts.CodexTLS {
-		return base + "|codex_tls"
+		base += "|codex_tls"
+	}
+	if opts.AccountID > 0 {
+		base += fmt.Sprintf("|acct:%d", opts.AccountID)
 	}
 	return base
 }
@@ -137,10 +165,17 @@ func buildReqClientKey(opts reqClientOptions) string {
 // This is exported for use by OpenAIPrivacyService
 // Uses browser TLS fingerprint impersonation to bypass Cloudflare checks on ChatGPT web endpoints
 func CreatePrivacyReqClient(proxyURL string) (*req.Client, error) {
+	return CreatePrivacyReqClientForAccount(0, proxyURL)
+}
+
+// CreatePrivacyReqClientForAccount creates a cookie-less, account-isolated
+// browser-impersonated client for ChatGPT web endpoints.
+func CreatePrivacyReqClientForAccount(accountID int64, proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL:    proxyURL,
 		Timeout:     30 * time.Second,
 		Impersonate: true, // Enable browser TLS fingerprint impersonation (Firefox, see getSharedReqClient)
+		AccountID:   accountID,
 	})
 }
 
@@ -148,10 +183,17 @@ func CreatePrivacyReqClient(proxyURL string) (*req.Client, error) {
 // ChatGPT Codex backend endpoints (e.g. /backend-api/wham/*) using the Codex
 // rustls TLS fingerprint without browser UA or sec-fetch/sec-ch-ua headers.
 func CreateCodexBackendReqClient(proxyURL string) (*req.Client, error) {
+	return CreateCodexBackendReqClientForAccount(0, proxyURL)
+}
+
+// CreateCodexBackendReqClientForAccount creates a cookie-less, account-isolated
+// Codex backend HTTP/2 client so distinct accounts never share H2 connections or cookies.
+func CreateCodexBackendReqClientForAccount(accountID int64, proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL:   proxyURL,
 		Timeout:    30 * time.Second,
 		ForceHTTP2: true,
 		CodexTLS:   true,
+		AccountID:  accountID,
 	})
 }

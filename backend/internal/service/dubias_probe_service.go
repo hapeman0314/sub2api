@@ -429,6 +429,7 @@ type dubiasProbeTransportKind int
 const (
 	dubiasTransportStandard dubiasProbeTransportKind = iota
 	dubiasTransportCodexOAuth
+	dubiasTransportCPR
 	dubiasTransportClaudeOAuth
 	dubiasTransportBedrock
 	dubiasTransportVertexAnthropic
@@ -712,6 +713,40 @@ func (s *DubiasProbeService) resolveOpenAIProbeTarget(
 		}
 		target.authToken = token
 		target.apiURL = chatgptCodexURL
+		return nil
+	}
+
+	if credentialAccount.IsCPR() {
+		if protocol == "" {
+			protocol = dubias.APIResponses
+		}
+		if protocol != dubias.APIResponses {
+			return fmt.Errorf("%w: openai cpr accounts require protocol=responses", ErrDubiasProbeInvalidRequest)
+		}
+		apiKey := strings.TrimSpace(credentialAccount.GetCPRClientKey())
+		if apiKey == "" {
+			return fmt.Errorf("%w: no cpr client key available for account", ErrDubiasProbeInvalidRequest)
+		}
+		baseURL := strings.TrimSpace(credentialAccount.GetCPRGatewayBaseURL())
+		if baseURL == "" {
+			return fmt.Errorf("%w: cpr account requires credentials.base_url", ErrDubiasProbeInvalidRequest)
+		}
+		validated, valErr := s.validateProbeBaseURL(baseURL)
+		if valErr != nil {
+			return fmt.Errorf("%w: invalid base url: %v", ErrDubiasProbeInvalidRequest, valErr)
+		}
+		target.protocol = dubias.APIResponses
+		target.transport = dubiasTransportCPR
+		target.tlsProfile = nil
+
+		requested := strings.TrimSpace(req.Model)
+		if requested == "" {
+			requested = openai.DefaultTestModel
+		}
+		target.requestedModel = requested
+		target.upstreamModel = account.GetMappedModel(requested)
+		target.authToken = apiKey
+		target.apiURL = buildOpenAIResponsesURL(validated)
 		return nil
 	}
 
@@ -1461,7 +1496,7 @@ func buildDubiasProbePayload(target *dubiasProbeTarget, prompt string, isTokeniz
 				},
 			},
 		}
-		if target.transport == dubiasTransportCodexOAuth {
+		if target.transport == dubiasTransportCodexOAuth || target.transport == dubiasTransportCPR {
 			body["instructions"] = defaultCodexSynthInstructions(target.upstreamModel)
 		} else if isTokenizerProbe {
 			body["max_output_tokens"] = dubiasTokenizerMaxOutputTokens
@@ -1561,6 +1596,12 @@ func (s *DubiasProbeService) applyProbeHeaders(ctx context.Context, req *http.Re
 		} else {
 			enforceCodexClientIdentityHeaders(req.Header, target.account, target.credentialAccount)
 		}
+		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
+		return nil
+
+	case dubiasTransportCPR:
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+target.authToken)
 		target.credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 		return nil
 

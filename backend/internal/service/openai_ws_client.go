@@ -131,7 +131,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	wrapped := &coderOpenAIWSClientConn{}
 	opts := &coderws.DialOptions{
 		HTTPHeader:      cloneHeader(headers),
-		CompressionMode: coderws.CompressionContextTakeover,
+		CompressionMode: coderws.CompressionDisabled,
 		OnPingReceived: func(context.Context, []byte) bool {
 			wrapped.upstreamPings.Add(1)
 			return true
@@ -205,6 +205,7 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   false,
+		DisableCompression:  true,
 	}
 	scheme := strings.ToLower(strings.TrimSpace(parsedProxyURL.Scheme))
 	switch scheme {
@@ -261,6 +262,7 @@ func (d *coderOpenAIWSClientDialer) directTLSHTTPClient() (*http.Client, error) 
 			IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
 			TLSHandshakeTimeout: 10 * time.Second,
 			ForceAttemptHTTP2:   false,
+			DisableCompression:  true,
 		}
 		d.directTLSClient = &http.Client{Transport: transport}
 	})

@@ -340,7 +340,7 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 	}
 
 	compatMessagesBridge := isOpenAICompatMessagesBridgePromptCacheKey(requestView.PromptCacheKey) ||
-		bytes.Contains(body, []byte(openAICompatClaudeCodeTodoGuardMarker))
+		hasOpenAICompatClaudeCodeTodoGuardInBytes(body)
 	setOpenAICompatMessagesBridgeContext(c, compatMessagesBridge)
 
 	isCodexCLI := openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) || (s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)

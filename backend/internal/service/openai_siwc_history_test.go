@@ -43,6 +43,8 @@ func TestSIWCHistoryPreservesInputWithTurnMetadata(t *testing.T) {
 			}
 			req, err := buildSIWCRequest(ctx, c, siwcTransportTestAccount(), httpBody, "test")
 			require.NoError(t, err)
+			require.Equal(t, siwcDefaultUserAgent, req.Header.Get("User-Agent"))
+			require.NotContains(t, req.Header.Get("User-Agent"), "Go-http-client")
 			upstream, err := io.ReadAll(req.Body)
 			require.NoError(t, err)
 			require.NoError(t, req.Body.Close())
