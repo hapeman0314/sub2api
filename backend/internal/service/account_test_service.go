@@ -147,6 +147,7 @@ type AccountTestService struct {
 	httpUpstream              HTTPUpstream
 	cfg                       *config.Config
 	settingService            *SettingService
+	identityService           *IdentityService
 	tlsFPProfileService       *TLSFingerprintProfileService
 	modelMetadataRegistryMu   sync.Mutex
 	modelMetadataRegistry     map[string]modelsDevProvider
@@ -163,6 +164,12 @@ type AccountTestService struct {
 func (s *AccountTestService) SetSettingService(settingService *SettingService) {
 	if s != nil {
 		s.settingService = settingService
+	}
+}
+
+func (s *AccountTestService) SetIdentityService(identityService *IdentityService) {
+	if s != nil {
+		s.identityService = identityService
 	}
 }
 
@@ -351,6 +358,132 @@ func shouldUseStandardAnthropicAPIKeyProbe(account *Account) bool {
 	return isOfficialAnthropicAPIBaseURL(account.GetBaseURL())
 }
 
+func (s *AccountTestService) resolveClaudeOAuthFingerprint(ctx context.Context, account *Account) *Fingerprint {
+	if account == nil || !account.IsOAuth() {
+		return nil
+	}
+	if s != nil && s.identityService != nil {
+		if fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, http.Header{}); err == nil && fp != nil {
+			return fp
+		}
+	}
+	df := defaultFingerprintForAccount(account.ID)
+	return &df
+}
+
+// applyClaudeFingerprintHeaders writes a Fingerprint's User-Agent and X-Stainless-*
+// persona headers using exact wire casing.
+func applyClaudeFingerprintHeaders(req *http.Request, fp *Fingerprint) {
+	if req == nil || fp == nil {
+		return
+	}
+	if fp.UserAgent != "" {
+		setHeaderRaw(req.Header, "User-Agent", fp.UserAgent)
+	}
+	if fp.StainlessLang != "" {
+		setHeaderRaw(req.Header, "X-Stainless-Lang", fp.StainlessLang)
+	}
+	if fp.StainlessPackageVersion != "" {
+		setHeaderRaw(req.Header, "X-Stainless-Package-Version", fp.StainlessPackageVersion)
+	}
+	if fp.StainlessOS != "" {
+		setHeaderRaw(req.Header, "X-Stainless-OS", fp.StainlessOS)
+	}
+	if fp.StainlessArch != "" {
+		setHeaderRaw(req.Header, "X-Stainless-Arch", fp.StainlessArch)
+	}
+	if fp.StainlessRuntime != "" {
+		setHeaderRaw(req.Header, "X-Stainless-Runtime", fp.StainlessRuntime)
+	}
+	if fp.StainlessRuntimeVersion != "" {
+		setHeaderRaw(req.Header, "X-Stainless-Runtime-Version", fp.StainlessRuntimeVersion)
+	}
+}
+
+// buildClaudeOAuthProbeIdentity builds the metadata.user_id string, session UUID,
+// and effective User-Agent for Claude OAuth test/probe payloads, preferring cached
+// Fingerprint.ClientID and account_uuid over random/empty placeholders.
+func buildClaudeOAuthProbeIdentity(account *Account, fp *Fingerprint, sessionUUID string) (metadataUserID, resolvedSessionID, userAgent string) {
+	userAgent = claude.DefaultUserAgent()
+	if fp != nil && strings.TrimSpace(fp.UserAgent) != "" {
+		userAgent = fp.UserAgent
+	}
+	resolvedSessionID = strings.TrimSpace(sessionUUID)
+	if resolvedSessionID == "" {
+		resolvedSessionID = uuid.NewString()
+	}
+	deviceID := ""
+	accountUUID := ""
+	if account != nil {
+		deviceID = strings.TrimSpace(account.GetClaudeUserID())
+		accountUUID = strings.TrimSpace(account.GetExtraString("account_uuid"))
+	}
+	if deviceID == "" && fp != nil {
+		deviceID = strings.TrimSpace(fp.ClientID)
+	}
+	if deviceID == "" {
+		deviceID = generateClientID()
+	}
+	uaVersion := ExtractCLIVersion(userAgent)
+	metadataUserID = FormatMetadataUserID(deviceID, accountUUID, resolvedSessionID, uaVersion)
+	return metadataUserID, resolvedSessionID, userAgent
+}
+
+func createClaudeOAuthTestPayloadWithFingerprint(account *Account, modelID string, fp *Fingerprint) (map[string]any, string, error) {
+	metadataUserID, sessionUUID, userAgent := buildClaudeOAuthProbeIdentity(account, fp, "")
+
+	messages := []map[string]any{
+		{
+			"role": "user",
+			"content": []map[string]any{
+				{
+					"type": "text",
+					"text": "hi",
+					"cache_control": map[string]string{
+						"type": "ephemeral",
+					},
+				},
+			},
+		},
+	}
+
+	systemBlocks := make([]map[string]any, 0, 2)
+	if msgBody, err := json.Marshal(map[string]any{"messages": messages}); err == nil {
+		cliVersion := ExtractCLIVersion(userAgent)
+		if cliVersion == "" {
+			cliVersion = claude.EffectiveCLIVersion()
+		}
+		if billingText, err := buildBillingAttributionText(msgBody, cliVersion); err == nil && billingText != "" {
+			systemBlocks = append(systemBlocks, map[string]any{
+				"type": "text",
+				"text": billingText,
+			})
+		}
+	}
+	systemBlocks = append(systemBlocks, map[string]any{
+		"type": "text",
+		"text": claudeCodeSystemPrompt,
+		"cache_control": map[string]string{
+			"type": "ephemeral",
+		},
+	})
+
+	payload := map[string]any{
+		"model":    modelID,
+		"messages": messages,
+		"system":   systemBlocks,
+		"metadata": map[string]string{
+			"user_id": metadataUserID,
+		},
+		"max_tokens": 1024,
+		"stream":     true,
+	}
+	if !claude.RejectsTemperature(modelID) {
+		payload["temperature"] = 1
+	}
+	return payload, sessionUUID, nil
+}
+
 func createClaudeAccountTestPayload(account *Account, modelID string) (map[string]any, error) {
 	if shouldUseStandardAnthropicAPIKeyProbe(account) {
 		return map[string]any{
@@ -360,23 +493,70 @@ func createClaudeAccountTestPayload(account *Account, modelID string) (map[strin
 			"stream":     true,
 		}, nil
 	}
+	if account != nil && account.IsOAuth() {
+		df := defaultFingerprintForAccount(account.ID)
+		payload, _, err := createClaudeOAuthTestPayloadWithFingerprint(account, modelID, &df)
+		return payload, err
+	}
 	return createTestPayload(modelID)
 }
 
 func (s *AccountTestService) applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToken, requestModel string) error {
+	var fp *Fingerprint
+	if account != nil && account.IsOAuth() {
+		fp = s.resolveClaudeOAuthFingerprint(req.Context(), account)
+	}
+	return s.applyClaudeAccountTestHeadersWithFingerprint(req, account, authToken, requestModel, fp, "", true)
+}
+
+func (s *AccountTestService) applyClaudeAccountTestHeadersWithFingerprint(
+	req *http.Request,
+	account *Account,
+	authToken, requestModel string,
+	fp *Fingerprint,
+	sessionID string,
+	isStream bool,
+) error {
 	if req == nil || account == nil {
 		return nil
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
 
 	if account.IsOAuth() {
-		for key, value := range claude.DefaultHeaders() {
-			req.Header.Set(key, value)
+		if fp == nil {
+			fp = s.resolveClaudeOAuthFingerprint(req.Context(), account)
 		}
-		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
-		req.Header.Set("Authorization", "Bearer "+authToken)
+		setHeaderRaw(req.Header, "content-type", "application/json")
+		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
+		setHeaderRaw(req.Header, "authorization", "Bearer "+authToken)
+		setHeaderRaw(req.Header, "Accept", "application/json")
+		setHeaderRaw(req.Header, "accept-language", "*")
+		setHeaderRaw(req.Header, "sec-fetch-mode", "cors")
+		setHeaderRaw(req.Header, resolveWireCasing("accept-encoding"), "br, gzip, deflate")
+
+		applyClaudeFingerprintHeaders(req, fp)
+		for key, value := range claude.DefaultHeaders() {
+			if value == "" {
+				continue
+			}
+			if (isStainlessPersonaHeader(key) || key == "User-Agent") && getHeaderRaw(req.Header, key) != "" {
+				continue
+			}
+			setHeaderRaw(req.Header, resolveWireCasing(key), value)
+		}
+		if isStream {
+			setHeaderRaw(req.Header, "x-stainless-helper-method", "stream")
+		}
+		if getHeaderRaw(req.Header, "x-client-request-id") == "" {
+			setHeaderRaw(req.Header, "x-client-request-id", uuid.NewString())
+		}
+		if strings.TrimSpace(sessionID) == "" {
+			sessionID = uuid.NewString()
+		}
+		setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", sessionID)
+		setHeaderRaw(req.Header, "anthropic-beta", strings.Join(claude.FullClaudeCodeMimicryBetas(), ","))
 	} else {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("anthropic-version", "2023-06-01")
 		if !shouldUseStandardAnthropicAPIKeyProbe(account) {
 			// Third-party Anthropic-compatible relays (e.g. Claude Code-only
 			// relays or cascaded Sub2API groups) often enforce Claude Code
@@ -393,16 +573,24 @@ func (s *AccountTestService) applyClaudeAccountTestHeaders(req *http.Request, ac
 
 	// Test the betas actually requested by the probe. As in Forward, policy
 	// matches the original model and account-level overrides are applied last.
-	header := req.Header.Get("anthropic-beta")
+	header := getHeaderRaw(req.Header, "anthropic-beta")
 	if header != "" && account.Platform == PlatformAnthropic && !account.IsAnthropicAPIKeyPassthroughEnabled() {
 		policy := evaluateAnthropicBetaPolicy(req.Context(), s.settingService, header, account, requestModel)
 		if policy.blockErr != nil {
 			return policy.blockErr
 		}
-		if filtered := stripBetaTokensWithSet(header, mergeDropSets(policy.filterSet)); filtered != "" {
-			req.Header.Set("anthropic-beta", filtered)
+		filtered := stripBetaTokensWithSet(header, mergeDropSets(policy.filterSet))
+		if account.IsOAuth() {
+			deleteHeaderAllForms(req.Header, "anthropic-beta")
+			if filtered != "" {
+				setHeaderRaw(req.Header, "anthropic-beta", filtered)
+			}
 		} else {
-			req.Header.Del("anthropic-beta")
+			if filtered != "" {
+				req.Header.Set("anthropic-beta", filtered)
+			} else {
+				req.Header.Del("anthropic-beta")
+			}
 		}
 	}
 
@@ -666,7 +854,18 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	payload, err := createClaudeAccountTestPayload(account, testModelID)
+	var (
+		payload   map[string]any
+		fp        *Fingerprint
+		sessionID string
+		err       error
+	)
+	if account.IsOAuth() {
+		fp = s.resolveClaudeOAuthFingerprint(ctx, account)
+		payload, sessionID, err = createClaudeOAuthTestPayloadWithFingerprint(account, testModelID, fp)
+	} else {
+		payload, err = createClaudeAccountTestPayload(account, testModelID)
+	}
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create test payload")
 	}
@@ -680,7 +879,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 
-	if err := s.applyClaudeAccountTestHeaders(req, account, authToken, requestModel); err != nil {
+	if err := s.applyClaudeAccountTestHeadersWithFingerprint(req, account, authToken, requestModel, fp, sessionID, true); err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}
 

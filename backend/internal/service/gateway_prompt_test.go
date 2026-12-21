@@ -307,13 +307,13 @@ func TestInjectClaudeCodePrompt(t *testing.T) {
 func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 	tests := []struct {
 		name             string
-		body             string
-		system           any
-		wantSystemText   string // system array 第一个 block 的 text
-		wantMessagesLen  int    // messages 数组长度
-		wantFirstMsgRole string // 第一条消息的 role
-		wantFirstMsgText string // 第一条消息的 content[0].text
-		wantAckMsgText   string // 第二条消息的 content[0].text
+		body               string
+		system             any
+		wantSystemText     string // system array 第二个 block 的 text
+		wantMessagesLen    int    // messages 数组长度
+		wantFirstMsgRole   string // 第一条消息的 role
+		wantFirstUserText  string // 第一条消息 content[0].text（保留真实用户输入）
+		wantMigratedSystem string // 第一条消息末尾追加的原始 system 文本
 	}{
 		{
 			name:            "nil system - no messages injected",
@@ -330,14 +330,14 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name:             "custom string system - migrated to messages",
-			body:             `{"model":"claude-3","messages":[{"role":"user","content":"hello"}]}`,
-			system:           "You are a personal assistant running inside OpenClaw.",
-			wantSystemText:   claudeCodeSystemPrompt,
-			wantMessagesLen:  3, // instruction + ack + original
-			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nYou are a personal assistant running inside OpenClaw.",
-			wantAckMsgText:   "Understood. I will follow these instructions.",
+			name:               "custom string system - migrated after real user text",
+			body:               `{"model":"claude-3","messages":[{"role":"user","content":"hello"}]}`,
+			system:             "You are a personal assistant running inside OpenClaw.",
+			wantSystemText:     claudeCodeSystemPrompt,
+			wantMessagesLen:    1,
+			wantFirstMsgRole:   "user",
+			wantFirstUserText:  "hello",
+			wantMigratedSystem: "You are a personal assistant running inside OpenClaw.",
 		},
 		{
 			name:            "system equals Claude Code prompt - no messages injected",
@@ -347,17 +347,17 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name: "array system with custom blocks - text joined and migrated",
+			name: "array system with custom blocks - text joined and migrated after real user text",
 			body: `{"model":"claude-3","messages":[{"role":"user","content":"hello"}]}`,
 			system: []any{
 				map[string]any{"type": "text", "text": "First instruction"},
 				map[string]any{"type": "text", "text": "Second instruction"},
 			},
-			wantSystemText:   claudeCodeSystemPrompt,
-			wantMessagesLen:  3,
-			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nFirst instruction\n\nSecond instruction",
-			wantAckMsgText:   "Understood. I will follow these instructions.",
+			wantSystemText:     claudeCodeSystemPrompt,
+			wantMessagesLen:    1,
+			wantFirstMsgRole:   "user",
+			wantFirstUserText:  "hello",
+			wantMigratedSystem: "First instruction\n\nSecond instruction",
 		},
 		{
 			name:            "empty array system - no messages injected",
@@ -367,14 +367,14 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name:             "json.RawMessage string system",
-			body:             `{"model":"claude-3","system":"Custom prompt","messages":[{"role":"user","content":"hello"}]}`,
-			system:           json.RawMessage(`"Custom prompt"`),
-			wantSystemText:   claudeCodeSystemPrompt,
-			wantMessagesLen:  3,
-			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nCustom prompt",
-			wantAckMsgText:   "Understood. I will follow these instructions.",
+			name:               "json.RawMessage string system",
+			body:               `{"model":"claude-3","system":"Custom prompt","messages":[{"role":"user","content":"hello"}]}`,
+			system:             json.RawMessage(`"Custom prompt"`),
+			wantSystemText:     claudeCodeSystemPrompt,
+			wantMessagesLen:    1,
+			wantFirstMsgRole:   "user",
+			wantFirstUserText:  "hello",
+			wantMigratedSystem: "Custom prompt",
 		},
 		{
 			name:            "json.RawMessage nil system",
@@ -384,14 +384,14 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			wantMessagesLen: 1,
 		},
 		{
-			name:             "multiple original messages preserved",
-			body:             `{"model":"claude-3","messages":[{"role":"user","content":"msg1"},{"role":"assistant","content":"resp1"},{"role":"user","content":"msg2"}]}`,
-			system:           "Be helpful",
-			wantSystemText:   claudeCodeSystemPrompt,
-			wantMessagesLen:  5, // 2 injected + 3 original
-			wantFirstMsgRole: "user",
-			wantFirstMsgText: "[System Instructions]\nBe helpful",
-			wantAckMsgText:   "Understood. I will follow these instructions.",
+			name:               "multiple original messages preserved without fake assistant turn",
+			body:               `{"model":"claude-3","messages":[{"role":"user","content":"msg1"},{"role":"assistant","content":"resp1"},{"role":"user","content":"msg2"}]}`,
+			system:             "Be helpful",
+			wantSystemText:     claudeCodeSystemPrompt,
+			wantMessagesLen:    3,
+			wantFirstMsgRole:   "user",
+			wantFirstUserText:  "msg1",
+			wantMigratedSystem: "Be helpful",
 		},
 	}
 
@@ -443,30 +443,23 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			require.True(t, ok, "messages should be an array")
 			require.Len(t, messages, tt.wantMessagesLen)
 
-			if tt.wantFirstMsgRole != "" && len(messages) >= 2 {
-				// 检查注入的 instruction 消息
+			if tt.wantFirstMsgRole != "" && len(messages) >= 1 {
 				firstMsg, ok := messages[0].(map[string]any)
 				require.True(t, ok)
 				require.Equal(t, tt.wantFirstMsgRole, firstMsg["role"])
 
 				firstContent, ok := firstMsg["content"].([]any)
 				require.True(t, ok)
-				require.Len(t, firstContent, 1)
-				firstBlock, ok := firstContent[0].(map[string]any)
+				require.Len(t, firstContent, 2)
+				userBlock, ok := firstContent[0].(map[string]any)
 				require.True(t, ok)
-				require.Equal(t, tt.wantFirstMsgText, firstBlock["text"])
+				require.Equal(t, tt.wantFirstUserText, userBlock["text"])
 
-				// 检查注入的 ack 消息
-				ackMsg, ok := messages[1].(map[string]any)
+				sysBlock, ok := firstContent[1].(map[string]any)
 				require.True(t, ok)
-				require.Equal(t, "assistant", ackMsg["role"])
-
-				ackContent, ok := ackMsg["content"].([]any)
-				require.True(t, ok)
-				require.Len(t, ackContent, 1)
-				ackBlock, ok := ackContent[0].(map[string]any)
-				require.True(t, ok)
-				require.Equal(t, tt.wantAckMsgText, ackBlock["text"])
+				require.Equal(t, tt.wantMigratedSystem, sysBlock["text"])
+				require.NotContains(t, string(result), "[System Instructions]")
+				require.NotContains(t, string(result), "Understood. I will follow these instructions.")
 			}
 		})
 	}
@@ -497,9 +490,10 @@ func TestRewriteSystemForNonClaudeCode_PreservesSystemCacheControlOnMigratedMess
 
 	result := rewriteSystemForNonClaudeCode(body, system)
 
-	require.Equal(t, "[System Instructions]\nStable project instructions", gjson.GetBytes(result, "messages.0.content.0.text").String())
-	require.Equal(t, "ephemeral", gjson.GetBytes(result, "messages.0.content.0.cache_control.type").String())
-	require.Equal(t, "1h", gjson.GetBytes(result, "messages.0.content.0.cache_control.ttl").String())
+	require.Equal(t, "hello", gjson.GetBytes(result, "messages.0.content.0.text").String())
+	require.Equal(t, "Stable project instructions", gjson.GetBytes(result, "messages.0.content.1.text").String())
+	require.Equal(t, "ephemeral", gjson.GetBytes(result, "messages.0.content.1.cache_control.type").String())
+	require.Equal(t, "1h", gjson.GetBytes(result, "messages.0.content.1.cache_control.ttl").String())
 }
 
 func TestRewriteSystemForNonClaudeCode_LeavesMigratedMessageUncachedWithoutSystemBreakpoint(t *testing.T) {
@@ -511,6 +505,7 @@ func TestRewriteSystemForNonClaudeCode_LeavesMigratedMessageUncachedWithoutSyste
 	result := rewriteSystemForNonClaudeCode(body, system)
 
 	require.False(t, gjson.GetBytes(result, "messages.0.content.0.cache_control").Exists())
+	require.False(t, gjson.GetBytes(result, "messages.0.content.1.cache_control").Exists())
 }
 
 func TestRewriteSystemForNonClaudeCodeWithPromptBlocks_UsesConfiguredBlocks(t *testing.T) {

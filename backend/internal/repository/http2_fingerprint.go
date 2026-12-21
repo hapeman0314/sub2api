@@ -25,15 +25,20 @@ var (
 	codexHTTP2ConnectionFlow    uint32 = 5177345
 	codexHTTP2PseudoHeaderOrder        = []string{":method", ":scheme", ":authority", ":path"}
 
-	// nodeJSHTTP2Settings mirrors Node.js (undici/nghttp2) client settings.
+	// nodeJSHTTP2Settings mirrors Node.js (undici/nghttp2) client defaults:
+	// 4 KiB HPACK table, 65535 initial stream window, 16 KiB max frame size,
+	// avoiding Chrome's 6 MiB stream window (6291456) and 15 MiB flow update (15663105).
 	nodeJSHTTP2Settings = []reqhttp2.Setting{
-		{ID: reqhttp2.SettingHeaderTableSize, Val: 65536},
+		{ID: reqhttp2.SettingHeaderTableSize, Val: 4096},
 		{ID: reqhttp2.SettingEnablePush, Val: 0},
 		{ID: reqhttp2.SettingMaxConcurrentStreams, Val: 100},
-		{ID: reqhttp2.SettingInitialWindowSize, Val: 6291456},
+		{ID: reqhttp2.SettingInitialWindowSize, Val: 65535},
 		{ID: reqhttp2.SettingMaxFrameSize, Val: 16384},
 	}
-	nodeJSHTTP2ConnectionFlow    uint32 = 15663105
+	// imroc/req/v3 falls back to Go's 1 GiB (1073741824) initial WINDOW_UPDATE when
+	// ConnectionFlow < 1, so use a modest non-zero increment matching nghttp2's 64 KiB
+	// baseline window rather than Chrome's 15663105 or Go's 1073741824.
+	nodeJSHTTP2ConnectionFlow    uint32 = 65535
 	nodeJSHTTP2PseudoHeaderOrder        = []string{":method", ":path", ":scheme", ":authority"}
 )
 

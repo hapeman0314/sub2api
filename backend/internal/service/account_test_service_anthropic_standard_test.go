@@ -127,16 +127,25 @@ func TestClaudeAccountTestOAuthPreservesClaudeCode(t *testing.T) {
 	require.Contains(t, payload, "system")
 	encoded, err := json.Marshal(payload)
 	require.NoError(t, err)
+	require.Contains(t, string(encoded), "x-anthropic-billing-header:")
 	require.Contains(t, string(encoded), claudeCodeSystemPrompt)
 
 	req, err := http.NewRequest(http.MethodPost, testClaudeAPIURL, nil)
 	require.NoError(t, err)
 	require.NoError(t, (&AccountTestService{}).applyClaudeAccountTestHeaders(req, account, "test-oauth-token", "claude-sonnet-4-6"))
-	require.Equal(t, "Bearer test-oauth-token", req.Header.Get("Authorization"))
-	require.Empty(t, req.Header.Get("x-api-key"))
-	require.Equal(t, claude.DefaultBetaHeader, req.Header.Get("anthropic-beta"))
+	require.Equal(t, "Bearer test-oauth-token", getHeaderRaw(req.Header, "authorization"))
+	require.Equal(t, []string{"Bearer test-oauth-token"}, req.Header["authorization"])
+	require.Empty(t, getHeaderRaw(req.Header, "x-api-key"))
+	require.Equal(t, strings.Join(claude.FullClaudeCodeMimicryBetas(), ","), getHeaderRaw(req.Header, "anthropic-beta"))
+	require.Equal(t, "application/json", getHeaderRaw(req.Header, "Accept"))
+	require.Equal(t, "stream", getHeaderRaw(req.Header, "x-stainless-helper-method"))
+	require.NotEmpty(t, getHeaderRaw(req.Header, "x-client-request-id"))
+	require.NotEmpty(t, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
+	require.Equal(t, "*", getHeaderRaw(req.Header, "accept-language"))
+	require.Equal(t, "cors", getHeaderRaw(req.Header, "sec-fetch-mode"))
+	require.Equal(t, "br, gzip, deflate", getHeaderRaw(req.Header, "accept-encoding"))
 	for key, value := range claude.DefaultHeaders() {
-		require.Equal(t, value, req.Header.Get(key))
+		require.Equal(t, value, getHeaderRaw(req.Header, key))
 	}
 }
 
@@ -177,7 +186,7 @@ func TestClaudeConnectionTestUsesBetaPolicy(t *testing.T) {
 		passthrough, mapped                     bool
 	}{
 		{name: "oauth filter", accountType: AccountTypeOAuth, scope: BetaPolicyScopeOAuth, action: BetaPolicyActionFilter,
-			wantBeta: claude.BetaClaudeCode + "," + claude.BetaOAuth + "," + claude.BetaFineGrainedToolStreaming},
+			wantBeta: stripBetaTokens(strings.Join(claude.FullClaudeCodeMimicryBetas(), ","), []string{claude.BetaInterleavedThinking})},
 		{name: "relay block", accountType: AccountTypeAPIKey, scope: BetaPolicyScopeAPIKey, action: BetaPolicyActionBlock, wantError: "disabled for this model"},
 		{name: "match before model mapping", accountType: AccountTypeAPIKey, scope: BetaPolicyScopeAPIKey, action: BetaPolicyActionBlock, mapped: true, wantError: "disabled for this model"},
 		{name: "relay passthrough", accountType: AccountTypeAPIKey, scope: BetaPolicyScopeAll, action: BetaPolicyActionBlock, passthrough: true, wantBeta: claude.APIKeyBetaHeader},
@@ -299,6 +308,9 @@ func TestAccountTestService_ClaudeConnectionTest_OfficialVsRelayEndToEnd(t *test
 			Credentials: map[string]any{
 				"access_token": "oauth-access-token",
 			},
+			Extra: map[string]any{
+				"account_uuid": "acc-uuid-103",
+			},
 		}
 		upstream := &anthropicHTTPUpstreamRecorder{resp: adaptiveCNAnthropicTestResponse()}
 		svc := &AccountTestService{cfg: &config.Config{}, httpUpstream: upstream}
@@ -308,9 +320,15 @@ func TestAccountTestService_ClaudeConnectionTest_OfficialVsRelayEndToEnd(t *test
 		require.Contains(t, rec.Body.String(), `"success":true`)
 		require.NotNil(t, upstream.lastReq)
 		require.Equal(t, testClaudeAPIURL, upstream.lastReq.URL.String())
-		require.Equal(t, "Bearer oauth-access-token", upstream.lastReq.Header.Get("Authorization"))
-		require.Equal(t, claude.DefaultBetaHeader, upstream.lastReq.Header.Get("anthropic-beta"))
-		require.Equal(t, "cli", upstream.lastReq.Header.Get("X-App"))
+		require.Equal(t, "Bearer oauth-access-token", getHeaderRaw(upstream.lastReq.Header, "authorization"))
+		require.Equal(t, strings.Join(claude.FullClaudeCodeMimicryBetas(), ","), getHeaderRaw(upstream.lastReq.Header, "anthropic-beta"))
+		require.Equal(t, "cli", getHeaderRaw(upstream.lastReq.Header, "x-app"))
+		require.Equal(t, "application/json", getHeaderRaw(upstream.lastReq.Header, "Accept"))
+		require.Equal(t, "stream", getHeaderRaw(upstream.lastReq.Header, "x-stainless-helper-method"))
+		require.NotEmpty(t, getHeaderRaw(upstream.lastReq.Header, "x-client-request-id"))
+		require.NotEmpty(t, getHeaderRaw(upstream.lastReq.Header, "X-Claude-Code-Session-Id"))
 		require.Contains(t, string(upstream.lastBody), claudeCodeSystemPrompt)
+		require.Contains(t, string(upstream.lastBody), "x-anthropic-billing-header:")
+		require.Contains(t, string(upstream.lastBody), "acc-uuid-103")
 	})
 }

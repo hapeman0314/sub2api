@@ -6,10 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -215,4 +217,42 @@ func (s *ClaudeUsageServiceSuite) TestFetchUsage_InvalidProxyReturnsError() {
 
 func TestClaudeUsageServiceSuite(t *testing.T) {
 	suite.Run(t, new(ClaudeUsageServiceSuite))
+}
+
+type usageCaptureUpstream struct {
+	lastReq *http.Request
+}
+
+func (u *usageCaptureUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.DoWithTLS(req, "", 0, 0, nil)
+}
+
+func (u *usageCaptureUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	u.lastReq = req.Clone(req.Context())
+	u.lastReq.Header = req.Header.Clone()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"five_hour":{"utilization":10}}`)),
+	}, nil
+}
+
+func TestClaudeUsageFetcher_WireCasingNoContentTypeAndXApp(t *testing.T) {
+	upstream := &usageCaptureUpstream{}
+	fetcher := NewClaudeUsageFetcher(upstream)
+
+	_, err := fetcher.FetchUsageWithOptions(context.Background(), &service.ClaudeUsageFetchOptions{
+		AccessToken: "usage-tok",
+		AccountID:   99,
+		Fingerprint: &service.Fingerprint{UserAgent: "claude-cli/2.1.333 (external, cli)"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, upstream.lastReq)
+	require.Equal(t, []string{"Bearer usage-tok"}, upstream.lastReq.Header["authorization"])
+	require.Equal(t, []string{claude.BetaOAuth}, upstream.lastReq.Header["anthropic-beta"])
+	require.Equal(t, []string{"cli"}, upstream.lastReq.Header["x-app"])
+	require.Equal(t, []string{"application/json, text/plain, */*"}, upstream.lastReq.Header["Accept"])
+	require.Equal(t, []string{"claude-cli/2.1.333 (external, cli)"}, upstream.lastReq.Header["User-Agent"])
+	require.Empty(t, upstream.lastReq.Header["Content-Type"])
+	require.Empty(t, upstream.lastReq.Header["content-type"])
 }

@@ -26,8 +26,12 @@ func TestClaudeResetStatusNativeContract(t *testing.T) {
 	s.do = func(r *http.Request, p string) (*http.Response, error) {
 		require.Equal(t, claudeResetUsageURL, r.URL.String())
 		require.Equal(t, "GET", r.Method)
-		require.Equal(t, "Bearer synthetic-token", r.Header.Get("Authorization"))
-		require.Contains(t, r.Header.Get("User-Agent"), "claude-cli/")
+		require.Equal(t, "Bearer synthetic-token", getHeaderRaw(r.Header, "authorization"))
+		require.Equal(t, []string{"Bearer synthetic-token"}, r.Header["authorization"])
+		require.Equal(t, []string{"cli"}, r.Header["x-app"])
+		require.Equal(t, []string{"oauth-2025-04-20"}, r.Header["anthropic-beta"])
+		require.Empty(t, getHeaderRaw(r.Header, "content-type"), "GET request must omit Content-Type")
+		require.Contains(t, getHeaderRaw(r.Header, "User-Agent"), "claude-cli/")
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"cedar_ember":{"eligible":true,"at_limit":false,"next_grant_id":"launch","grants":[{"id":"launch","resets_left":2,"usable_now":true,"use_requires_limit":false,"ends_at":"2026-10-22T00:00:00Z","clears":["five_hour"],"percent_used":{"five_hour":65},"blocking":[]},{"id":"later","clears":["five_hour"],"resets_left":1,"usable_now":true,"use_requires_limit":false}]}}`))}, nil
 	}
 	r, e := s.Query(context.Background(), 1)

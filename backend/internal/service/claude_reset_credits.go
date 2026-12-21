@@ -9,8 +9,10 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
@@ -72,51 +74,70 @@ type claudeResetTokens interface {
 }
 
 type ClaudeResetCreditService struct {
-	accounts claudeResetAccounts
-	tokens   claudeResetTokens
-	proxies  ProxyRepository
-	settings *SettingService
-	do       func(*http.Request, string) (*http.Response, error)
-	now      func() time.Time
+	accounts      claudeResetAccounts
+	tokens        claudeResetTokens
+	proxies       ProxyRepository
+	settings      *SettingService
+	identityCache IdentityCache
+	do            func(*http.Request, string) (*http.Response, error)
+	now           func() time.Time
 
 	// Redemption only; both are mandatory and never fail open.
 	idempotency *IdempotencyCoordinator
 	locks       LeaderLockCache
 }
 
+// SetIdentityCache wires IdentityCache so reset-credit requests prefer the
+// account's cached Fingerprint.UserAgent when available.
+func (s *ClaudeResetCreditService) SetIdentityCache(cache IdentityCache) {
+	if s != nil {
+		s.identityCache = cache
+	}
+}
+
 func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService) *ClaudeResetCreditService {
 	s := &ClaudeResetCreditService{accounts: accounts, tokens: tokens, proxies: proxies, settings: settings, now: time.Now}
+	var clientMu sync.Mutex
+	clients := make(map[string]*http.Client)
 	s.do = func(req *http.Request, proxy string) (*http.Response, error) {
-		_, parsedProxy, err := proxyurl.Parse(proxy)
+		trimmedProxy, parsedProxy, err := proxyurl.Parse(proxy)
 		if err != nil {
 			return nil, err
 		}
-		dialTLS, err := tlsfingerprint.NewDialTLSContext(tlsfingerprint.NodeJSDefaultProfile(), parsedProxy)
-		if err != nil {
-			return nil, err
-		}
-		tr := &http.Transport{
-			DialTLSContext:        dialTLS,
-			ForceAttemptHTTP2:     false,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 15 * time.Second,
-			DisableKeepAlives:     true,
-		}
-		if parsedProxy != nil {
-			proxyCopy := *parsedProxy
-			tr.Proxy = func(r *http.Request) (*url.URL, error) {
-				if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
-					return nil, nil
-				}
-				return &proxyCopy, nil
+		clientMu.Lock()
+		client, ok := clients[trimmedProxy]
+		if !ok {
+			dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(tlsfingerprint.NodeJSDefaultProfile(), parsedProxy)
+			if dialErr != nil {
+				clientMu.Unlock()
+				return nil, dialErr
 			}
+			tr := &http.Transport{
+				DialTLSContext:        dialTLS,
+				ForceAttemptHTTP2:     false,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 15 * time.Second,
+				IdleConnTimeout:       60 * time.Second,
+				MaxIdleConnsPerHost:   4,
+			}
+			if parsedProxy != nil {
+				proxyCopy := *parsedProxy
+				tr.Proxy = func(r *http.Request) (*url.URL, error) {
+					if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+						return nil, nil
+					}
+					return &proxyCopy, nil
+				}
+			}
+			client = &http.Client{
+				Transport: tr,
+				Timeout:   25 * time.Second,
+				// Never forward OAuth credentials across redirects, even to another public host.
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}
+			clients[trimmedProxy] = client
 		}
-		client := &http.Client{
-			Transport: tr,
-			Timeout:   25 * time.Second,
-			// Never forward OAuth credentials across redirects, even to another public host.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+		clientMu.Unlock()
 		return client.Do(req)
 	}
 	return s
@@ -154,13 +175,29 @@ func (s *ClaudeResetCreditService) account(ctx context.Context, id int64) (*Acco
 	return a, token, proxy, nil
 }
 
-func (s *ClaudeResetCreditService) headers(ctx context.Context, req *http.Request, token string) {
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	req.Header.Set("x-app", "cli")
-	req.Header.Set("User-Agent", "claude-cli/"+s.settings.GetClaudeCodeClientVersion(ctx)+" (external, cli)")
+func (s *ClaudeResetCreditService) resolveUserAgent(ctx context.Context, accountID int64) string {
+	if s.identityCache != nil && accountID > 0 {
+		if fp, err := s.identityCache.GetFingerprint(ctx, accountID); err == nil && fp != nil {
+			if ua := strings.TrimSpace(fp.UserAgent); isAcceptableFingerprintUserAgent(ua) {
+				if floored, changed := floorClaudeCLIUserAgentVersion(ua); changed {
+					ua = floored
+				}
+				return ua
+			}
+		}
+	}
+	return "claude-cli/" + s.settings.GetClaudeCodeClientVersion(ctx) + " (external, cli)"
+}
+
+func (s *ClaudeResetCreditService) headers(ctx context.Context, req *http.Request, accountID int64, token string) {
+	setHeaderRaw(req.Header, "authorization", "Bearer "+token)
+	setHeaderRaw(req.Header, "Accept", "application/json")
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		setHeaderRaw(req.Header, "content-type", "application/json")
+	}
+	setHeaderRaw(req.Header, "anthropic-beta", claude.BetaOAuth)
+	setHeaderRaw(req.Header, "x-app", "cli")
+	setHeaderRaw(req.Header, "User-Agent", s.resolveUserAgent(ctx, accountID))
 }
 
 func (s *ClaudeResetCreditService) query(ctx context.Context, id int64) (*ClaudeResetCredits, error) {
@@ -168,7 +205,7 @@ func (s *ClaudeResetCreditService) query(ctx context.Context, id int64) (*Claude
 	if err != nil {
 		return nil, err
 	}
-	block, err := s.fetchBlock(ctx, token, proxy)
+	block, err := s.fetchBlock(ctx, id, token, proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -177,12 +214,12 @@ func (s *ClaudeResetCreditService) query(ctx context.Context, id int64) (*Claude
 
 // fetchBlock returns the raw cedar_ember block (nil when absent). It carries grant
 // IDs, so it must never leave the service.
-func (s *ClaudeResetCreditService) fetchBlock(ctx context.Context, token, proxy string) (*claudeResetBlock, error) {
+func (s *ClaudeResetCreditService) fetchBlock(ctx context.Context, accountID int64, token, proxy string) (*claudeResetBlock, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, claudeResetUsageURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	s.headers(ctx, req, token)
+	s.headers(ctx, req, accountID, token)
 	resp, err := s.do(req, proxy)
 	if err != nil {
 		return nil, infraerrors.ServiceUnavailable("CLAUDE_RESET_QUERY_FAILED", "reset status request failed")
