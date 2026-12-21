@@ -176,8 +176,9 @@ func TestCodexHTTP1UTLSTransportsAdvertiseHTTP1OnlyALPN(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
 
-	t.Run("newCodexAuthUTLSHTTPClient", func(t *testing.T) {
-		// Verify newCodexAuthUTLSHTTPClient configures ForceAttemptHTTP2=false with http/1.1-only ALPN.
+	t.Run("newCodexAuthUTLSHTTPClient_direct_clienthello", func(t *testing.T) {
+		// Exercise the exact production newCodexAuthUTLSHTTPClient dialer without replacing
+		// DialTLSContext: the server captures ClientHello ALPN before client cert verification.
 		client, closeIdle, err := newCodexAuthUTLSHTTPClient("", 5*time.Second, 5*time.Second)
 		require.NoError(t, err)
 		defer closeIdle()
@@ -185,12 +186,20 @@ func TestCodexHTTP1UTLSTransportsAdvertiseHTTP1OnlyALPN(t *testing.T) {
 		require.True(t, ok)
 		require.False(t, tr.ForceAttemptHTTP2)
 
-		// Replace DialTLSContext only with custom RootCAs using the exact same CloneWithHTTP1ALPN profile.
-		profile := tlsfingerprint.CodexRustlsProfile().CloneWithHTTP1ALPN()
-		profile.RootCAs = roots
-		dialTLS, err := tlsfingerprint.NewDialTLSContext(profile, nil)
+		resp, err := client.Get(srv.URL)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		require.Error(t, err, "untrusted self-signed test cert should fail verification after sending ClientHello")
+	})
+
+	t.Run("newCodexAuthUTLSHTTPClient_with_root_cas", func(t *testing.T) {
+		client, closeIdle, err := newCodexAuthUTLSHTTPClientWithRootCAs("", 5*time.Second, 5*time.Second, roots)
 		require.NoError(t, err)
-		tr.DialTLSContext = dialTLS
+		defer closeIdle()
+		tr, ok := client.Transport.(*http.Transport)
+		require.True(t, ok)
+		require.False(t, tr.ForceAttemptHTTP2)
 
 		resp, err := client.Get(srv.URL)
 		require.NoError(t, err)
@@ -217,9 +226,12 @@ func TestCodexHTTP1UTLSTransportsAdvertiseHTTP1OnlyALPN(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, observedALPNs, 2)
+	require.Len(t, observedALPNs, 3)
 	for i, alpn := range observedALPNs {
 		require.Equal(t, []string{"http/1.1"}, alpn, "call %d must advertise HTTP/1.1-only ALPN", i)
-		require.Equal(t, 1, observedProtos[i], "call %d must negotiate HTTP/1.1 on the wire", i)
+	}
+	require.Len(t, observedProtos, 2)
+	for i, proto := range observedProtos {
+		require.Equal(t, 1, proto, "completed request %d must negotiate HTTP/1.1 on the wire", i)
 	}
 }

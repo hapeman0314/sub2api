@@ -1018,9 +1018,9 @@ func TestOpenAIWSConnPool_PreventsCrossUserReuseWhenFingerprintModeOffOrDevice(t
 	for _, mode := range []string{"off", "device"} {
 		t.Run("mode_"+mode, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 4
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 6
 			cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
-			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 4
+			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 6
 
 			pool := newOpenAIWSConnPool(cfg)
 			dialer := &openAIWSCountingDialer{}
@@ -1051,24 +1051,48 @@ func TestOpenAIWSConnPool_PreventsCrossUserReuseWhenFingerprintModeOffOrDevice(t
 			connA := leaseA.ConnID()
 			leaseA.Release()
 
-			// User B with a different session_id (even if installation ID matches, as in device mode).
-			userBHeaders := make(http.Header)
-			userBHeaders.Set("x-codex-installation-id", "shared-or-user-a-install")
-			userBHeaders.Set("session_id", "user-b-session")
-			userBHeaders.Set("session-id", "user-b-session")
+			// Independent dimension 1: same APIKeyID (101), different session_id must NOT reuse.
+			sameAPIKeyDiffSession := userAHeaders.Clone()
+			sameAPIKeyDiffSession.Set("session_id", "user-a-other-session")
+			sameAPIKeyDiffSession.Set("session-id", "user-a-other-session")
+			leaseDiffSession, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+				Account:  account,
+				APIKeyID: 101,
+				WSURL:    "wss://example.com/v1/responses",
+				Headers:  sameAPIKeyDiffSession,
+			})
+			require.NoError(t, err)
+			require.False(t, leaseDiffSession.Reused(), "different session_id must not reuse idle WS even with same APIKeyID")
+			require.NotEqual(t, connA, leaseDiffSession.ConnID())
+			leaseDiffSession.Release()
 
-			leaseB, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+			// Independent dimension 2: same session_id, different APIKeyID (202) must NOT reuse.
+			leaseDiffAPIKey, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
 				Account:  account,
 				APIKeyID: 202,
 				WSURL:    "wss://example.com/v1/responses",
-				Headers:  userBHeaders,
+				Headers:  userAHeaders.Clone(),
 			})
 			require.NoError(t, err)
-			require.False(t, leaseB.Reused(), "User B must not reuse User A idle WebSocket")
-			require.NotEqual(t, connA, leaseB.ConnID())
-			leaseB.Release()
+			require.False(t, leaseDiffAPIKey.Reused(), "different APIKeyID must not reuse idle WS even with identical headers")
+			require.NotEqual(t, connA, leaseDiffAPIKey.ConnID())
+			leaseDiffAPIKey.Release()
 
-			// Even with identical empty session headers, distinct APIKeyIDs must never share a WS connection.
+			// Independent dimension 3: same APIKeyID + same session_id, different installation ID must NOT reuse.
+			diffInstall := userAHeaders.Clone()
+			diffInstall.Set("x-codex-installation-id", "user-b-install")
+			leaseDiffInstall, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+				Account:  account,
+				APIKeyID: 101,
+				WSURL:    "wss://example.com/v1/responses",
+				Headers:  diffInstall,
+			})
+			require.NoError(t, err)
+			require.False(t, leaseDiffInstall.Reused(), "different installation ID must not reuse idle WS")
+			require.NotEqual(t, connA, leaseDiffInstall.ConnID())
+			leaseDiffInstall.Release()
+
+			// Independent dimension 4: empty session headers + distinct APIKeyIDs must NOT reuse.
 			leaseEmptyA, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
 				Account:  account,
 				APIKeyID: 101,

@@ -2391,20 +2391,16 @@ func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Head
 		betaFeatures:     normalizeOpenAIWSBetaFeatures(headers),
 		reportedIdentity: account.headerOverrideReportedIdentity(headers),
 	}
-	if account != nil && account.UsesOpenAICodexProtocol() {
+	mode := activeCodexFingerprintMode(account)
+	if (account != nil && account.UsesOpenAICodexProtocol()) || (mode != codexFingerprintOff && mode != codexFingerprintDevice) {
 		key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
 		key.sessionIDHyphen = normalizeOpenAIWSStableIdentityHeader(headers, "session-id")
 		key.sessionIDUnderscore = normalizeOpenAIWSStableIdentityHeader(headers, "session_id")
 		key.threadID = normalizeOpenAIWSStableIdentityHeader(headers, "thread-id")
 	}
-	mode := activeCodexFingerprintMode(account)
 	if mode == codexFingerprintOff || mode == codexFingerprintDevice {
 		return key
 	}
-	key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
-	key.sessionIDHyphen = normalizeOpenAIWSStableIdentityHeader(headers, "session-id")
-	key.sessionIDUnderscore = normalizeOpenAIWSStableIdentityHeader(headers, "session_id")
-	key.threadID = normalizeOpenAIWSStableIdentityHeader(headers, "thread-id")
 	key.clientRequestID = normalizeOpenAIWSStableIdentityHeader(headers, "x-client-request-id")
 	key.codexWindowID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-window-id")
 	return key

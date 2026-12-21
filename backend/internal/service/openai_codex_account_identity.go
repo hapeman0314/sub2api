@@ -124,16 +124,17 @@ func isolateOpenAIUpstreamSessionID(apiKeyID int64, account *Account, raw string
 	return scopeCodexAccountIdentityValue(account, apiKeyID, "session", raw)
 }
 
-// ensureSessionUUID returns value unchanged when it is already a valid UUID,
-// avoiding double-hashing of UUIDs emitted by isolateOpenAIUpstreamSessionID.
-// Non-UUID keys (e.g. API-key accounts) still fall back to generateSessionUUID.
+// ensureSessionUUID returns the canonical lowercase UUID string when value is
+// already a valid RFC 4122 UUIDv4, avoiding double-hashing of UUIDs emitted by
+// isolateOpenAIUpstreamSessionID. Non-v4, nil, or non-UUID keys (e.g. API-key
+// accounts) fall back to generateSessionUUID.
 func ensureSessionUUID(value string) string {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		return ""
 	}
-	if _, err := uuid.Parse(trimmed); err == nil {
-		return trimmed
+	if parsed, err := uuid.Parse(trimmed); err == nil && parsed.Version() == 4 && parsed.Variant() == uuid.RFC4122 {
+		return parsed.String()
 	}
 	return generateSessionUUID(trimmed)
 }
