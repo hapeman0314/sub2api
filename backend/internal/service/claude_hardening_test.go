@@ -286,7 +286,7 @@ func TestForwardCountTokens_OAuthMimic_CompleteMimicryAndBetaFiltering(t *testin
 		Schedulable: true,
 	}
 
-	rawBody := []byte(`{"model":"claude-sonnet-4-6","system":"Custom count_tokens system prompt","messages":[{"role":"user","content":"Count tokens for this message please"}]}`)
+	rawBody := []byte(`{"model":"claude-sonnet-4-6","max_tokens":128,"temperature":0.7,"system":"Custom count_tokens system prompt","messages":[{"role":"user","content":"Count tokens for this message please"}]}`)
 	parsed, err := ParseGatewayRequest(NewRequestBodyRef(rawBody), PlatformAnthropic)
 	require.NoError(t, err)
 
@@ -362,6 +362,7 @@ func TestAccountTestService_ClaudeOAuth_ReusesCachedFingerprintAndBilling(t *tes
 	svc.SetIdentityService(NewIdentityService(&stubIdentityCache{fingerprint: cachedFP}))
 
 	c, rec := newTestContext()
+	require.NoError(t, svc.applyClaudeAccountTestHeaders(nil, account, "oauth-test-token", "claude-sonnet-4-6"))
 	require.NoError(t, svc.testClaudeAccountConnection(c, account, "claude-sonnet-4-6"))
 	require.Contains(t, rec.Body.String(), `"success":true`)
 	require.NotNil(t, upstream.lastReq)
@@ -509,7 +510,9 @@ func TestClaudeResetCreditService_CachedFingerprintUAAndKeepAlive(t *testing.T) 
 		require.NoError(t, err)
 		require.NotNil(t, gotReq)
 		require.Equal(t, []string{cachedUA}, gotReq.Header["User-Agent"])
-		require.Empty(t, getHeaderRaw(gotReq.Header, "content-type"))
+		for k := range gotReq.Header {
+			require.False(t, strings.EqualFold(k, "content-type"), "GET request must not carry %q header", k)
+		}
 	})
 
 	t.Run("default transport does not send Connection close", func(t *testing.T) {

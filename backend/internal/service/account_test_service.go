@@ -502,8 +502,11 @@ func createClaudeAccountTestPayload(account *Account, modelID string) (map[strin
 }
 
 func (s *AccountTestService) applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToken, requestModel string) error {
+	if req == nil || account == nil {
+		return nil
+	}
 	var fp *Fingerprint
-	if account != nil && account.IsOAuth() {
+	if account.IsOAuth() {
 		fp = s.resolveClaudeOAuthFingerprint(req.Context(), account)
 	}
 	return s.applyClaudeAccountTestHeadersWithFingerprint(req, account, authToken, requestModel, fp, "", true)

@@ -95,18 +95,29 @@ func (s *ClaudeResetCreditService) SetIdentityCache(cache IdentityCache) {
 	}
 }
 
+const maxClaudeResetClients = 64
+
+type claudeResetClientEntry struct {
+	client   *http.Client
+	lastUsed time.Time
+}
+
 func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService) *ClaudeResetCreditService {
 	s := &ClaudeResetCreditService{accounts: accounts, tokens: tokens, proxies: proxies, settings: settings, now: time.Now}
 	var clientMu sync.Mutex
-	clients := make(map[string]*http.Client)
+	clients := make(map[string]*claudeResetClientEntry)
 	s.do = func(req *http.Request, proxy string) (*http.Response, error) {
 		trimmedProxy, parsedProxy, err := proxyurl.Parse(proxy)
 		if err != nil {
 			return nil, err
 		}
+		now := time.Now()
+		var evicted *http.Client
 		clientMu.Lock()
-		client, ok := clients[trimmedProxy]
-		if !ok {
+		entry, ok := clients[trimmedProxy]
+		if ok {
+			entry.lastUsed = now
+		} else {
 			dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(tlsfingerprint.NodeJSDefaultProfile(), parsedProxy)
 			if dialErr != nil {
 				clientMu.Unlock()
@@ -129,15 +140,36 @@ func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeToken
 					return &proxyCopy, nil
 				}
 			}
-			client = &http.Client{
-				Transport: tr,
-				Timeout:   25 * time.Second,
-				// Never forward OAuth credentials across redirects, even to another public host.
-				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			if len(clients) >= maxClaudeResetClients {
+				var oldestKey string
+				var oldestTime time.Time
+				for k, v := range clients {
+					if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = v.lastUsed
+					}
+				}
+				if oldestKey != "" {
+					evicted = clients[oldestKey].client
+					delete(clients, oldestKey)
+				}
 			}
-			clients[trimmedProxy] = client
+			entry = &claudeResetClientEntry{
+				client: &http.Client{
+					Transport: tr,
+					Timeout:   25 * time.Second,
+					// Never forward OAuth credentials across redirects, even to another public host.
+					CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+				},
+				lastUsed: now,
+			}
+			clients[trimmedProxy] = entry
 		}
+		client := entry.client
 		clientMu.Unlock()
+		if evicted != nil {
+			evicted.CloseIdleConnections()
+		}
 		return client.Do(req)
 	}
 	return s

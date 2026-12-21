@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -41,8 +42,11 @@ func (s *claudeUsageService) FetchUsage(ctx context.Context, accessToken, proxyU
 }
 
 func setHeaderRaw(h http.Header, key, value string) {
-	h.Del(key)
-	delete(h, key)
+	for k := range h {
+		if strings.EqualFold(k, key) {
+			delete(h, k)
+		}
+	}
 	h[key] = []string{value}
 }
 
