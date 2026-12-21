@@ -1,0 +1,24 @@
+backend/internal/service/openai_codex_account_identity.go
+  h_fd85d35ad73d3a 127-130,136-137
+backend/internal/service/openai_codex_account_identity_test.go
+  h_fd85d35ad73d3a 359-363,367,372,374-379,392-395,418-421
+backend/internal/service/openai_codex_pat_service.go
+  h_fd85d35ad73d3a 5,19-22,34-38
+backend/internal/service/openai_codex_pat_service_test.go
+  h_fd85d35ad73d3a 179-181,189-197,199-202,229,232-235
+backend/internal/service/openai_ws_pool.go
+  h_fd85d35ad73d3a 2394-2395
+backend/internal/service/openai_ws_pool_test.go
+  h_fd85d35ad73d3a 1021,1023,1054-1067,1069-1070,1074-1088,1091-1093,1095
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9546829491f1a980728c0cff07e8346ab9d19486",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
