@@ -31,7 +31,9 @@ type openAIOAuthOperations interface {
 	GenerateAuthURL(context.Context, *int64, string, string, ...string) (*service.OpenAIAuthURLResult, error)
 	ExchangeCode(context.Context, *service.OpenAIExchangeCodeInput) (*service.OpenAITokenInfo, error)
 	RefreshTokenWithClientID(context.Context, string, string, string) (*service.OpenAITokenInfo, error)
+	ImportRefreshTokenWithClientID(context.Context, string, string, string) (*service.OpenAITokenInfo, error)
 	RefreshAccountToken(context.Context, *service.Account) (*service.OpenAITokenInfo, error)
+	ManualRefreshAccountToken(context.Context, *service.Account) (*service.OpenAITokenInfo, error)
 	ValidateCodexPersonalAccessToken(context.Context, string, string) (*service.OpenAITokenInfo, error)
 	BuildAccountCredentials(*service.OpenAITokenInfo) map[string]any
 }
@@ -315,7 +317,7 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		clientID, _ = openai.OAuthClientConfigByPlatform(platform)
 	}
 
-	tokenInfo, err := h.openaiOAuthService.RefreshTokenWithClientID(c.Request.Context(), refreshToken, proxyURL, clientID)
+	tokenInfo, err := h.openaiOAuthService.ImportRefreshTokenWithClientID(c.Request.Context(), refreshToken, proxyURL, clientID)
 	if err != nil {
 		if scoped {
 			response.Error(c, 502, "调用方令牌刷新失败")
@@ -385,8 +387,8 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		return
 	}
 
-	// Use OpenAI OAuth service to refresh token
-	tokenInfo, err := h.openaiOAuthService.RefreshAccountToken(c.Request.Context(), account)
+	// Explicit admin refresh: refresh token and force-update subscription expiry
+	tokenInfo, err := h.openaiOAuthService.ManualRefreshAccountToken(c.Request.Context(), account)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

@@ -175,10 +175,13 @@ func openAIOAuthReqClientOptions(proxyURL, clientID, targetURL string) reqClient
 func openAIOAuthReqClientOptionsForAccount(proxyURL, clientID, targetURL string, accountID int64) reqClientOptions {
 	isHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "https://")
 	if clientID == openai.ExcelClientID {
+		// Do NOT set ForceHTTP2 here: imroc/req/v3 skips Transport.Proxy when
+		// EnableForceHTTP2() is combined with SetProxyURL (bypassing bound/fail-closed proxies).
+		// Normal ALPN negotiation with ImpersonateChrome still negotiates h2 over HTTPS proxies.
 		return reqClientOptions{
 			ProxyURL:          proxyURL,
 			Timeout:           120 * time.Second,
-			ForceHTTP2:        isHTTPS,
+			ForceHTTP2:        false,
 			ImpersonateChrome: true,
 			AccountID:         accountID,
 		}

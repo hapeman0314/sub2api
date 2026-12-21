@@ -490,10 +490,10 @@ func TestRewriteSystemForNonClaudeCode_PreservesSystemCacheControlOnMigratedMess
 
 	result := rewriteSystemForNonClaudeCode(body, system)
 
-	require.Equal(t, "hello", gjson.GetBytes(result, "messages.0.content.0.text").String())
-	require.Equal(t, "Stable project instructions", gjson.GetBytes(result, "messages.0.content.1.text").String())
-	require.Equal(t, "ephemeral", gjson.GetBytes(result, "messages.0.content.1.cache_control.type").String())
-	require.Equal(t, "1h", gjson.GetBytes(result, "messages.0.content.1.cache_control.ttl").String())
+	require.Equal(t, "Stable project instructions", gjson.GetBytes(result, "messages.0.content.0.text").String())
+	require.Equal(t, "ephemeral", gjson.GetBytes(result, "messages.0.content.0.cache_control.type").String())
+	require.Equal(t, "1h", gjson.GetBytes(result, "messages.0.content.0.cache_control.ttl").String())
+	require.Equal(t, "hello", gjson.GetBytes(result, "messages.0.content.1.text").String())
 }
 
 func TestRewriteSystemForNonClaudeCode_LeavesMigratedMessageUncachedWithoutSystemBreakpoint(t *testing.T) {

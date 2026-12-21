@@ -93,6 +93,7 @@ type openAIWSHandshakeCompatibilityKey struct {
 	codexInstallationID string
 	sessionIDHyphen     string
 	sessionIDUnderscore string
+	conversationID      string
 	threadID            string
 	clientRequestID     string
 	codexWindowID       string
@@ -2132,6 +2133,9 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	if p == nil || p.clientDialer == nil {
 		return nil, errors.New("openai ws client dialer is nil")
 	}
+	if req.Account != nil && req.Account.ID > 0 {
+		ctx = withOpenAIWSDialAccountID(ctx, req.Account.ID)
+	}
 	headers := cloneHeader(req.Headers)
 	var err error
 	if req.HeadersFactory != nil {
@@ -2396,6 +2400,7 @@ func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Head
 		key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
 		key.sessionIDHyphen = normalizeOpenAIWSStableIdentityHeader(headers, "session-id")
 		key.sessionIDUnderscore = normalizeOpenAIWSStableIdentityHeader(headers, "session_id")
+		key.conversationID = normalizeOpenAIWSStableIdentityHeader(headers, "conversation_id")
 		key.threadID = normalizeOpenAIWSStableIdentityHeader(headers, "thread-id")
 	}
 	if mode == codexFingerprintOff || mode == codexFingerprintDevice {

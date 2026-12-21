@@ -126,6 +126,7 @@ type AnthropicTool struct {
 	Name         string                 `json:"name"`
 	Description  string                 `json:"description,omitempty"`
 	InputSchema  json.RawMessage        `json:"input_schema,omitempty"` // JSON Schema object
+	UserLocation json.RawMessage        `json:"user_location,omitempty"`
 	CacheControl *AnthropicCacheControl `json:"cache_control,omitempty"`
 	// DeferLoading marks a tool Claude Code reveals through ToolSearch.
 	DeferLoading bool `json:"defer_loading,omitempty"`
@@ -470,6 +471,9 @@ type ResponsesTool struct {
 	// type=namespace 的子工具列表（tools 与 children 二选一，语义相同）。
 	Tools    []ResponsesTool `json:"tools,omitempty"`
 	Children []ResponsesTool `json:"children,omitempty"`
+
+	// type=web_search
+	UserLocation json.RawMessage `json:"user_location,omitempty"`
 
 	// type=x_search
 	AllowedXHandles          []string `json:"allowed_x_handles,omitempty"`
@@ -895,6 +899,9 @@ type ChatFile struct {
 type ChatTool struct {
 	Type     string        `json:"type"` // "function" | "web_search" | "code_execution" | "x_search"
 	Function *ChatFunction `json:"function,omitempty"`
+
+	// type=web_search
+	UserLocation json.RawMessage `json:"user_location,omitempty"`
 
 	// type=x_search
 	AllowedXHandles          []string `json:"allowed_x_handles,omitempty"`

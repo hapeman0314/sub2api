@@ -200,6 +200,67 @@ func TestOpenAIGatewayService_ForwardResponsesInputTokens_OAuthEstimatesLocallyW
 	require.Nil(t, upstream.lastReq, "OpenAI OAuth must not call api.openai.com/v1/responses/input_tokens")
 }
 
+func TestOpenAIGatewayService_SetupTokenEstimatesLocallyWithoutUpstreamCall(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	account := &Account{
+		ID:          204,
+		Name:        "openai-setup-token",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeSetupToken,
+		Concurrency: 1,
+		Credentials: map[string]any{
+			"access_token": "setup-access-token",
+		},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+
+	t.Run("ForwardCountTokensAsAnthropic", func(t *testing.T) {
+		body := []byte(`{"model":"claude-opus-4-1","messages":[{"role":"user","content":"hello setup token"}]}`)
+		prepared, err := prepareOpenAIInputTokensCountRequest(body, account, "gpt-5.4")
+		require.NoError(t, err)
+		expectedEstimate, err := estimateOpenAIInputTokens(prepared.Request)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+
+		err = svc.ForwardCountTokensAsAnthropic(context.Background(), c, account, body, "gpt-5.4")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.JSONEq(t, `{"input_tokens":`+strconv.Itoa(expectedEstimate)+`}`, rec.Body.String())
+		require.Nil(t, upstream.lastReq, "OpenAI setup-token must estimate input tokens locally without hitting api.openai.com")
+	})
+
+	t.Run("ForwardResponsesInputTokens", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"hello setup token native"}]}`)
+		prepared, err := prepareNativeOpenAIInputTokensCountRequest(body, account)
+		require.NoError(t, err)
+		expectedEstimate, err := estimateOpenAIInputTokens(prepared.Request)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/input_tokens", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+
+		upstream := &httpUpstreamRecorder{}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+
+		err = svc.ForwardResponsesInputTokens(context.Background(), c, account, body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.JSONEq(t, `{"object":"response.input_tokens","input_tokens":`+strconv.Itoa(expectedEstimate)+`}`, rec.Body.String())
+		require.Nil(t, upstream.lastReq, "OpenAI setup-token must not hit api.openai.com/v1/responses/input_tokens")
+	})
+}
+
 func TestOpenAIGatewayService_OpenAIOAuthInputTokensFallbackUsesMinimumWhenEstimateFails(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

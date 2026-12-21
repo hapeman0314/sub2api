@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func (s *openaiOAuthClientRefreshStub) ExchangeCode(ctx context.Context, code, c
 
 func (s *openaiOAuthClientRefreshStub) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*openai.TokenResponse, error) {
 	atomic.AddInt32(&s.refreshCalls, 1)
-	s.lastAccountID = OpenAIOAuthAccountIDFromContext(ctx)
+	atomic.StoreInt64(&s.lastAccountID, OpenAIOAuthAccountIDFromContext(ctx))
 	if s.refreshResp != nil {
 		return s.refreshResp, nil
 	}
@@ -35,7 +36,7 @@ func (s *openaiOAuthClientRefreshStub) RefreshToken(ctx context.Context, refresh
 
 func (s *openaiOAuthClientRefreshStub) RefreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL string, clientID string) (*openai.TokenResponse, error) {
 	atomic.AddInt32(&s.refreshCalls, 1)
-	s.lastAccountID = OpenAIOAuthAccountIDFromContext(ctx)
+	atomic.StoreInt64(&s.lastAccountID, OpenAIOAuthAccountIDFromContext(ctx))
 	if s.refreshResp != nil {
 		return s.refreshResp, nil
 	}
@@ -258,6 +259,193 @@ func TestOpenAIOAuthService_RoutineRefreshSkipsFirefoxEnrichAndPassesAccountID(t
 	require.NotNil(t, info)
 	require.Equal(t, "fresh-access-token", info.AccessToken)
 	require.Equal(t, int32(1), atomic.LoadInt32(&client.refreshCalls))
-	require.Equal(t, int64(88), client.lastAccountID, "accountID must be passed via context for account-isolated req.Client pool")
+	require.Equal(t, int64(88), atomic.LoadInt64(&client.lastAccountID), "accountID must be passed via context for account-isolated req.Client pool")
 	require.Zero(t, atomic.LoadInt32(&privacyCalls), "routine token refresh must NOT trigger Firefox enrichTokenInfo burst")
+}
+
+func TestOpenAIOAuthService_ImportRefreshTokenWithClientID_RunsEnrichWhileRoutineRefreshSkips(t *testing.T) {
+	client := &openaiOAuthClientRefreshStub{
+		refreshResp: &openai.TokenResponse{
+			AccessToken:  "imported-access-token",
+			RefreshToken: "imported-refresh-token",
+			ExpiresIn:    3600,
+		},
+	}
+	svc := NewOpenAIOAuthService(nil, client)
+	defer svc.Stop()
+
+	var enrichClientCalls int32
+	svc.SetPrivacyClientFactory(func(proxyURL string) (*req.Client, error) {
+		atomic.AddInt32(&enrichClientCalls, 1)
+		return nil, errors.New("stop before network")
+	})
+
+	// Routine RefreshTokenWithClientID does not run Firefox enrichTokenInfo.
+	_, err := svc.RefreshTokenWithClientID(context.Background(), "rt-routine", "", openai.ClientID)
+	require.NoError(t, err)
+	require.Zero(t, atomic.LoadInt32(&enrichClientCalls), "RefreshTokenWithClientID must skip enrichTokenInfo")
+
+	// Initial RT import runs enrichTokenInfo to populate privacy & subscription metadata.
+	info, err := svc.ImportRefreshTokenWithClientID(context.Background(), "rt-import", "", openai.ClientID)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	require.Equal(t, "imported-access-token", info.AccessToken)
+	require.Positive(t, atomic.LoadInt32(&enrichClientCalls), "ImportRefreshTokenWithClientID must run enrichTokenInfo")
+
+	// CRS initial account import also enriches missing subscription metadata while passing accountID.
+	atomic.StoreInt32(&enrichClientCalls, 0)
+	account := &Account{
+		ID:       91,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"refresh_token": "rt-crs-import",
+			"client_id":     openai.ClientID,
+		},
+	}
+	imported, err := svc.ImportAccountToken(context.Background(), account)
+	require.NoError(t, err)
+	require.NotNil(t, imported)
+	require.Equal(t, int64(91), atomic.LoadInt64(&client.lastAccountID))
+	require.Positive(t, atomic.LoadInt32(&enrichClientCalls), "ImportAccountToken must run enrichTokenInfo for CRS imported accounts")
+}
+
+func TestOpenAIOAuthService_RefreshAccountToken_RefreshesExpiryOnlyNearOrPastExpiryWithCooldown(t *testing.T) {
+	client := &openaiOAuthClientRefreshStub{
+		refreshResp: &openai.TokenResponse{
+			AccessToken:  "fresh-access-token",
+			RefreshToken: "fresh-refresh-token",
+			ExpiresIn:    3600,
+		},
+	}
+	svc := NewOpenAIOAuthService(nil, client)
+	defer svc.Stop()
+
+	var (
+		privacyClientCalls int32
+		delayCalls         int32
+		seenAccountID      int64
+	)
+	svc.subscriptionLookupDelay = func(ctx context.Context) error {
+		atomic.AddInt32(&delayCalls, 1)
+		return ctx.Err()
+	}
+	svc.SetPrivacyAccountClientFactory(func(accountID int64, proxyURL string) (*req.Client, error) {
+		atomic.AddInt32(&privacyClientCalls, 1)
+		atomic.StoreInt64(&seenAccountID, accountID)
+		return nil, errors.New("stop before network")
+	})
+
+	// 1. Far from expiry (+15d): routine refresh must NOT hit ChatGPT web endpoints.
+	farAccount := &Account{
+		ID:       92,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"refresh_token":           "rt-far",
+			"client_id":               openai.ClientID,
+			"subscription_expires_at": time.Now().Add(15 * 24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	_, err := svc.RefreshAccountToken(context.Background(), farAccount)
+	require.NoError(t, err)
+	require.Zero(t, atomic.LoadInt32(&privacyClientCalls), "far-from-expiry account must skip subscription web lookup")
+
+	// 2. Past/near expiry (-1h): routine refresh checks subscription expiry once (without privacy toggle).
+	nearAccount := &Account{
+		ID:       93,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"refresh_token":           "rt-near",
+			"client_id":               openai.ClientID,
+			"subscription_expires_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	info, err := svc.RefreshAccountToken(context.Background(), nearAccount)
+	require.NoError(t, err)
+	require.Empty(t, info.PrivacyMode, "expiry-only refresh must not invoke disableOpenAITraining")
+	require.Equal(t, int64(93), atomic.LoadInt64(&seenAccountID))
+	require.Equal(t, int32(1), atomic.LoadInt32(&privacyClientCalls), "expired/near-expiry account should refresh subscription expiry once")
+
+	// 3. Immediate second refresh within 24h cooldown must NOT repeat the web lookup.
+	_, err = svc.RefreshAccountToken(context.Background(), nearAccount)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), atomic.LoadInt32(&privacyClientCalls), "24h per-account cooldown must prevent repeated lookups")
+
+	// 4. Explicit admin manual refresh bypasses both the 24h expiry window and cooldown
+	//    (without invoking disableOpenAITraining).
+	manualFarInfo, err := svc.ManualRefreshAccountToken(context.Background(), farAccount)
+	require.NoError(t, err)
+	require.Empty(t, manualFarInfo.PrivacyMode)
+	require.Equal(t, int64(92), atomic.LoadInt64(&seenAccountID))
+	require.Equal(t, int32(2), atomic.LoadInt32(&privacyClientCalls), "ManualRefreshAccountToken must refresh subscription expiry even when far from expiry")
+
+	manualNearInfo, err := svc.ManualRefreshAccountToken(context.Background(), nearAccount)
+	require.NoError(t, err)
+	require.Empty(t, manualNearInfo.PrivacyMode)
+	require.Equal(t, int64(93), atomic.LoadInt64(&seenAccountID))
+	require.Equal(t, int32(3), atomic.LoadInt32(&privacyClientCalls), "ManualRefreshAccountToken must bypass 24h cooldown")
+
+	// 5. No-RT account on routine RefreshAccountToken also honors 24h cooldown and
+	//    checks expired subscription_expires_at without invoking disableOpenAITraining.
+	noRTExpired := &Account{
+		ID:       94,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":            "existing-at",
+			"plan_type":               "plus",
+			"subscription_expires_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	noRTInfo, err := svc.RefreshAccountToken(context.Background(), noRTExpired)
+	require.NoError(t, err)
+	require.Empty(t, noRTInfo.PrivacyMode)
+	require.NotEmpty(t, noRTInfo.SubscriptionExpiresAt, "failed lookup must preserve previous expiry")
+	require.Equal(t, int32(4), atomic.LoadInt32(&privacyClientCalls))
+	_, err = svc.RefreshAccountToken(context.Background(), noRTExpired)
+	require.NoError(t, err)
+	require.Equal(t, int32(4), atomic.LoadInt32(&privacyClientCalls), "no-RT account routine refresh must honor 24h cooldown")
+	require.Equal(t, int32(2), atomic.LoadInt32(&delayCalls), "routine expiry refreshes must invoke the 1~3s call-gap delay hook")
+
+	// 6. Default call-gap delay respects canceled context immediately.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, defaultOpenAISubscriptionLookupDelay(canceledCtx), context.Canceled)
+
+	// 7. Concurrent refreshes on the same account claim cooldown atomically (at most 1 lookup),
+	//    and a canceled call never deletes a newer cooldown set by another caller.
+	concurrentAccount := &Account{
+		ID:       95,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"refresh_token":           "rt-concurrent",
+			"client_id":               openai.ClientID,
+			"subscription_expires_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	beforeConcurrent := atomic.LoadInt32(&privacyClientCalls)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, rErr := svc.RefreshAccountToken(context.Background(), concurrentAccount)
+			require.NoError(t, rErr)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	require.Equal(t, beforeConcurrent+1, atomic.LoadInt32(&privacyClientCalls), "atomic cooldown must allow only one lookup under concurrency")
+
+	// Release with a stale deadline must NOT clear a newer cooldown entry.
+	newerDeadline := time.Now().UTC().Add(24 * time.Hour)
+	svc.setSubscriptionRefreshCooldown(96, newerDeadline)
+	svc.releaseSubscriptionRefreshCooldown(96, newerDeadline.Add(-time.Minute))
+	_, claimedAgain := svc.tryClaimSubscriptionRefreshCooldown(96, time.Now().UTC())
+	require.False(t, claimedAgain, "releasing a stale deadline must not erase a newer cooldown entry")
 }

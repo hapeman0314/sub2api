@@ -1,6 +1,7 @@
 package apicompat
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -94,7 +95,14 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 		out.Tools = convertChatToolsToResponses(req.Tools, req.Functions)
 	}
 	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out.Tools) {
-		out.Tools = append(out.Tools, ResponsesTool{Type: "web_search"})
+		wsTool := ResponsesTool{Type: "web_search"}
+		var wsOpts struct {
+			UserLocation json.RawMessage `json:"user_location,omitempty"`
+		}
+		if err := json.Unmarshal(req.WebSearchOptions, &wsOpts); err == nil {
+			wsTool.UserLocation = normalizeChatWebSearchUserLocation(wsOpts.UserLocation)
+		}
+		out.Tools = append(out.Tools, wsTool)
 	}
 
 	// tool_choice: strings and Responses-shaped objects pass through; a named
@@ -532,7 +540,10 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 		}
 		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" || toolType == "code_execution" {
 			if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
-				out = append(out, ResponsesTool{Type: "web_search"})
+				out = append(out, ResponsesTool{
+					Type:         "web_search",
+					UserLocation: normalizeChatWebSearchUserLocation(t.UserLocation),
+				})
 			} else {
 				out = append(out, ResponsesTool{Type: toolType})
 			}
@@ -641,4 +652,47 @@ func convertChatFunctionCallToToolChoice(raw json.RawMessage) (json.RawMessage, 
 		"type": "function",
 		"name": obj.Name,
 	})
+}
+
+// normalizeChatWebSearchUserLocation converts OpenAI Chat Completions nested
+// user_location ({"type":"approximate","approximate":{"city":...,"country":...}})
+// into the flat Responses API web_search user_location shape
+// ({"type":"approximate","city":...,"country":...}). Already-flat payloads pass
+// through unchanged.
+func normalizeChatWebSearchUserLocation(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var outer map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &outer); err != nil {
+		return raw
+	}
+	approxRaw, hasApprox := outer["approximate"]
+	if !hasApprox {
+		return trimmed
+	}
+	var approx map[string]any
+	if err := json.Unmarshal(approxRaw, &approx); err != nil || len(approx) == 0 {
+		return trimmed
+	}
+	flat := make(map[string]any, len(approx)+1)
+	flat["type"] = "approximate"
+	if typeRaw, ok := outer["type"]; ok {
+		var t string
+		if err := json.Unmarshal(typeRaw, &t); err == nil && strings.TrimSpace(t) != "" {
+			flat["type"] = t
+		}
+	}
+	for k, v := range approx {
+		if k == "" || v == nil {
+			continue
+		}
+		flat[k] = v
+	}
+	encoded, err := json.Marshal(flat)
+	if err != nil {
+		return trimmed
+	}
+	return encoded
 }

@@ -688,8 +688,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				result.Items = append(result.Items, item)
 				continue
 			}
-			// 🔄 Refresh OAuth token after creation
-			if refreshedCreds := s.refreshOAuthToken(ctx, account); refreshedCreds != nil {
+			// 🔄 Refresh OAuth token after creation (enrich subscription metadata once on initial import)
+			if refreshedCreds := s.refreshOAuthToken(ctx, account, true); refreshedCreds != nil {
 				_ = persistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
 			}
 			item.Action = "created"
@@ -1420,9 +1420,11 @@ func crsExportAccounts(ctx context.Context, client *http.Client, baseURL, adminT
 	return &parsed, nil
 }
 
-// refreshOAuthToken attempts to refresh OAuth token for a synced account
-// Returns updated credentials or nil if refresh failed/not applicable
-func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account) map[string]any {
+// refreshOAuthToken attempts to refresh OAuth token for a synced account.
+// When isNewAccount is true (initial CRS creation), OpenAI OAuth runs
+// ImportAccountToken to populate subscription/privacy metadata once; updates
+// use routine RefreshAccountToken to avoid repeated Firefox enrichment bursts.
+func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account, isNewAccount ...bool) map[string]any {
 	if account.Type != AccountTypeOAuth {
 		return nil
 	}
@@ -1460,7 +1462,15 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account
 		if s.openaiOAuthService == nil {
 			return nil
 		}
-		tokenInfo, refreshErr := s.openaiOAuthService.RefreshAccountToken(ctx, account)
+		var (
+			tokenInfo  *OpenAITokenInfo
+			refreshErr error
+		)
+		if len(isNewAccount) > 0 && isNewAccount[0] {
+			tokenInfo, refreshErr = s.openaiOAuthService.ImportAccountToken(ctx, account)
+		} else {
+			tokenInfo, refreshErr = s.openaiOAuthService.RefreshAccountToken(ctx, account)
+		}
 		if refreshErr != nil {
 			err = refreshErr
 		} else {

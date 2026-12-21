@@ -216,6 +216,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	ingressSessionOriginalModel := ""
 	activeTurnMetadata := ""
 	activeWindowID := ""
+	var activeEnvTargets []codexEnvironmentTarget
 	if c != nil {
 		activeTurnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 		activeWindowID = strings.TrimSpace(c.GetHeader("x-codex-window-id"))
@@ -295,10 +296,17 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		if account.UsesOpenAICodexProtocol() {
-			// Project <environment_context> timezone/date and align web_search
-			// user_location before normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig
-			// strips internal_chat_message_metadata_passthrough.
+			// Project initial primary timezone, then capture verified <environment_context>
+			// text+timestamp pairs BEFORE normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig
+			// strips internal_chat_message_metadata_passthrough, so sendAndRelay can safely
+			// re-project to activeProxyRoute even if history replay shifts input[] indices.
 			normalized = rewriteCodexEnvironmentTimezone(account, normalized)
+			if extracted := extractCodexEnvironmentTargets(normalized); len(extracted) > 0 {
+				activeEnvTargets = append(activeEnvTargets, extracted...)
+				if len(activeEnvTargets) > 64 {
+					activeEnvTargets = activeEnvTargets[len(activeEnvTargets)-64:]
+				}
+			}
 			normalized = rewriteCodexWebSearchUserLocation(account, normalized)
 		}
 		responsesLite := isOpenAIResponsesLiteWebSocketPayload(normalized)
@@ -1310,6 +1318,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if converted {
 				upstreamPayload = listPayload
 			}
+			// Re-align timezone & web_search user_location to the settled activeProxyRoute
+			// (primary or backup failover proxy) right before writing upstream.
+			upstreamPayload = rewriteCodexEnvironmentTargetsForRoute(account, activeProxyRoute, upstreamPayload, activeEnvTargets)
+			upstreamPayload = rewriteCodexWebSearchUserLocationForRoute(account, activeProxyRoute, upstreamPayload)
 		}
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
 			if shouldTriggerOpenAIProxyStreamFailover(ctx, err) {

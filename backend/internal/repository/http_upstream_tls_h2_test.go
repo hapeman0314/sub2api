@@ -3,6 +3,8 @@ package repository
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
+	"compress/zlib"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -525,4 +527,95 @@ func TestTLSUpstream_CodexH2DisablesAggressiveIdlePing(t *testing.T) {
 
 	require.Nil(t, nonCodexH2.headerOrder)
 	require.Equal(t, 15*time.Second, nonCodexH2.h2ReadIdleTimeout, "non-Codex TLS H2 profiles must keep 15s ReadIdleTimeout unchanged")
+}
+
+func TestDecompressResponseBody_SupportsStandardZlibAndRawDeflate(t *testing.T) {
+	payload := `{"id":"msg_deflate","content":[{"type":"text","text":"hello deflate world"}]}`
+
+	t.Run("RFC 9110 zlib-wrapped deflate", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		_, err := zw.Write([]byte(payload))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+
+		resp := &http.Response{
+			Header: http.Header{
+				"Content-Encoding": []string{"deflate"},
+				"Content-Length":   []string{"123"},
+			},
+			Body: io.NopCloser(bytes.NewReader(buf.Bytes())),
+		}
+		decompressResponseBody(resp)
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, payload, string(got))
+		require.Empty(t, resp.Header.Get("Content-Encoding"))
+	})
+
+	t.Run("legacy raw RFC 1951 deflate", func(t *testing.T) {
+		var buf bytes.Buffer
+		fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		require.NoError(t, err)
+		_, err = fw.Write([]byte(payload))
+		require.NoError(t, err)
+		require.NoError(t, fw.Close())
+
+		resp := &http.Response{
+			Header: http.Header{
+				"Content-Encoding": []string{"deflate"},
+			},
+			Body: io.NopCloser(bytes.NewReader(buf.Bytes())),
+		}
+		decompressResponseBody(resp)
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, payload, string(got))
+		require.Empty(t, resp.Header.Get("Content-Encoding"))
+	})
+
+	t.Run("lazy non-blocking on streaming pipe", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		resp := &http.Response{
+			Header: http.Header{"Content-Encoding": []string{"deflate"}},
+			Body:   pr,
+		}
+		done := make(chan struct{})
+		go func() {
+			decompressResponseBody(resp)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("decompressResponseBody must not block reading deflate bytes before caller reads body")
+		}
+
+		go func() {
+			zw := zlib.NewWriter(pw)
+			_, _ = zw.Write([]byte(payload))
+			_ = zw.Close()
+			_ = pw.Close()
+		}()
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, payload, string(got))
+	})
+
+	t.Run("propagates initial transport error instead of EOF", func(t *testing.T) {
+		wantErr := errors.New("connection reset by peer")
+		pr, pw := io.Pipe()
+		_ = pw.CloseWithError(wantErr)
+		resp := &http.Response{
+			Header: http.Header{"Content-Encoding": []string{"deflate"}},
+			Body:   pr,
+		}
+		decompressResponseBody(resp)
+		_, err := io.ReadAll(resp.Body)
+		require.ErrorIs(t, err, wantErr)
+		_ = resp.Body.Close()
+	})
 }

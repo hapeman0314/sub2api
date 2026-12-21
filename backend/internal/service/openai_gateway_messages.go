@@ -244,7 +244,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
 		route := getOpenAIProxyRoute(c, account)
 		s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
-		responsesBody = rewriteCodexEnvironmentTimezoneForRoute(account, route, responsesBody)
 		responsesBody = rewriteCodexWebSearchUserLocationForRoute(account, route, responsesBody)
 		var reqBody map[string]any
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {

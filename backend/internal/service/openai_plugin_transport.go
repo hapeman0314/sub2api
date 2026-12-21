@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -182,7 +183,8 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithRoute(
 			s.releaseOpenAIProxyProbe(route)
 		}
 	}()
-	attemptReq := request
+	baseUncompressedBody := snapshotUncompressedOpenAICodexBody(request, account)
+	attemptReq := rewriteOpenAICodexRequestBodyForRoute(request, account, route, baseUncompressedBody)
 
 	for attempt := 0; attempt <= maxOpenAIProxyFailoverHops; attempt++ {
 		resp, err := s.doOpenAIUpstreamOnRoute(ctx, attemptReq, route, account)
@@ -236,10 +238,54 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithRoute(
 		}
 		route = nextRoute
 		routeSettled = false
-		attemptReq = retryReq
+		attemptReq = rewriteOpenAICodexRequestBodyForRoute(retryReq, account, nextRoute, baseUncompressedBody)
 	}
 
 	return nil, route, context.Canceled
+}
+
+func snapshotUncompressedOpenAICodexBody(req *http.Request, account *Account) []byte {
+	if req == nil || account == nil || !account.UsesOpenAICodexProtocol() || account.Platform == PlatformGrok {
+		return nil
+	}
+	if !codexWireTimezoneEnabled(account) || req.Body == nil || req.Body == http.NoBody || req.GetBody == nil {
+		return nil
+	}
+	if req.Header != nil && req.Header.Get("Content-Encoding") != "" {
+		return nil
+	}
+	rc, err := req.GetBody()
+	if err != nil {
+		return nil
+	}
+	raw, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	return raw
+}
+
+func rewriteOpenAICodexRequestBodyForRoute(req *http.Request, account *Account, route openAIProxyRoute, baseUncompressedBody []byte) *http.Request {
+	if req == nil || account == nil || !account.UsesOpenAICodexProtocol() || account.Platform == PlatformGrok {
+		return req
+	}
+	if !codexWireTimezoneEnabled(account) || len(baseUncompressedBody) == 0 {
+		return req
+	}
+	rewritten := rewriteCodexEnvironmentTimezoneForRoute(account, route, baseUncompressedBody)
+	rewritten = rewriteCodexWebSearchUserLocationForRoute(account, route, rewritten)
+	if bytes.Equal(rewritten, baseUncompressedBody) && (req.Header == nil || req.Header.Get("Content-Encoding") == "") {
+		return req
+	}
+	cloned := req.Clone(req.Context())
+	cloned.Header.Del("Content-Encoding")
+	cloned.Body = io.NopCloser(bytes.NewReader(rewritten))
+	cloned.ContentLength = int64(len(rewritten))
+	cloned.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(rewritten)), nil
+	}
+	return cloned
 }
 
 // doOpenAIAccountTestUpstream 让 OpenAI OAuth 账号测试与真实转发使用同一插件路径。

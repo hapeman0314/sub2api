@@ -542,3 +542,174 @@ func TestClaudeResetCreditService_CachedFingerprintUAAndKeepAlive(t *testing.T) 
 		require.NotEqual(t, "close", strings.ToLower(connectionHeader), "reset credits client must keep-alive instead of sending Connection: close")
 	})
 }
+
+func TestClaudeOAuthMimic_SystemCacheControlPreservesTTLOrder(t *testing.T) {
+	body := []byte(`{
+		"model":"claude-sonnet-4-6",
+		"system":[{"type":"text","text":"Large static system prompt","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+		"messages":[{"role":"user","content":[{"type":"text","text":"Hello user prompt","cache_control":{"type":"ephemeral","ttl":"5m"}}]}]
+	}`)
+	parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+	require.NoError(t, err)
+	systemVal, _ := parsed.SystemValue()
+
+	rewritten := rewriteSystemForNonClaudeCodeWithPromptBlocks(body, systemVal, claudeCodeSystemPrompt, "")
+	normalized := enforceCacheControlLimit(rewritten)
+
+	// No fixed synthetic prefix leaked.
+	require.NotContains(t, string(normalized), "[System Instructions]")
+	// Migrated 1h system block stays BEFORE the 5m user block so TTL order (1h -> 5m) is preserved
+	// and normalizeCacheControlTTLOrder does NOT silently promote the user 5m block to 1h.
+	require.Equal(t, "Large static system prompt", gjson.GetBytes(normalized, "messages.0.content.0.text").String())
+	require.Equal(t, "1h", gjson.GetBytes(normalized, "messages.0.content.0.cache_control.ttl").String())
+	require.Equal(t, "Hello user prompt", gjson.GetBytes(normalized, "messages.0.content.1.text").String())
+	require.Equal(t, "5m", gjson.GetBytes(normalized, "messages.0.content.1.cache_control.ttl").String())
+}
+
+func TestClaudeOAuthMimic_PreservesSecondBlockAfterCCBannerAndMultipleBreakpoints(t *testing.T) {
+	t.Run("keeps second system block when first block is Claude Code banner", func(t *testing.T) {
+		body := []byte(`{
+			"model":"claude-sonnet-4-6",
+			"system":[
+				{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+				{"type":"text","text":"Strict project rule: always return JSON."}
+			],
+			"messages":[{"role":"user","content":"Review this diff"}]
+		}`)
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+		require.NoError(t, err)
+		systemVal, _ := parsed.SystemValue()
+
+		rewritten := rewriteSystemForNonClaudeCodeWithPromptBlocks(body, systemVal, claudeCodeSystemPrompt, "")
+		require.Equal(t, "Review this diff", gjson.GetBytes(rewritten, "messages.0.content.0.text").String())
+		require.Equal(t, "Strict project rule: always return JSON.", gjson.GetBytes(rewritten, "messages.0.content.1.text").String())
+	})
+
+	t.Run("preserves multiple system cache_control breakpoints and uncached tail block separately", func(t *testing.T) {
+		body := []byte(`{
+			"model":"claude-sonnet-4-6",
+			"system":[
+				{"type":"text","text":"Static prefix 1h","cache_control":{"type":"ephemeral","ttl":"1h"}},
+				{"type":"text","text":"Dynamic uncached instructions"},
+				{"type":"text","text":"Project context 5m","cache_control":{"type":"ephemeral","ttl":"5m"}}
+			],
+			"messages":[{"role":"user","content":[{"type":"text","text":"User turn","cache_control":{"type":"ephemeral","ttl":"5m"}}]}]
+		}`)
+		parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+		require.NoError(t, err)
+		systemVal, _ := parsed.SystemValue()
+
+		rewritten := rewriteSystemForNonClaudeCodeWithPromptBlocks(body, systemVal, claudeCodeSystemPrompt, "")
+		normalized := enforceCacheControlLimit(rewritten)
+
+		require.Equal(t, "Static prefix 1h", gjson.GetBytes(normalized, "messages.0.content.0.text").String())
+		require.Equal(t, "1h", gjson.GetBytes(normalized, "messages.0.content.0.cache_control.ttl").String())
+		require.Equal(t, "Dynamic uncached instructions", gjson.GetBytes(normalized, "messages.0.content.1.text").String())
+		require.False(t, gjson.GetBytes(normalized, "messages.0.content.1.cache_control").Exists(), "uncached block after breakpoint must NOT be merged into cached block")
+		require.Equal(t, "Project context 5m", gjson.GetBytes(normalized, "messages.0.content.2.text").String())
+		require.Equal(t, "5m", gjson.GetBytes(normalized, "messages.0.content.2.cache_control.ttl").String())
+		require.Equal(t, "User turn", gjson.GetBytes(normalized, "messages.0.content.3.text").String())
+		require.Equal(t, "5m", gjson.GetBytes(normalized, "messages.0.content.3.cache_control.ttl").String())
+	})
+}
+
+func TestCountTokensBetaHeader_EmptyClientBetaRespectsDropSet(t *testing.T) {
+	svc := &GatewayService{cfg: &config.Config{}}
+	dropSet := map[string]struct{}{
+		claude.BetaFastMode:     {},
+		claude.BetaTokenCounting: {},
+	}
+	beta, shouldSet := svc.computeFinalCountTokensAnthropicBeta(
+		"oauth",
+		false,
+		"claude-sonnet-4-6",
+		http.Header{},
+		[]byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`),
+		dropSet,
+	)
+	require.True(t, shouldSet)
+	require.False(t, anthropicBetaTokensContains(beta, claude.BetaTokenCounting), "empty clientBeta passthrough must still strip dropped betas")
+	require.True(t, anthropicBetaTokensContains(beta, claude.BetaOAuth), "non-dropped betas should remain")
+}
+
+func TestClaudeOAuthMimic_MessagesAndCountTokensParity_EmptyLeadingTextAndFablePrompt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	resetGatewayForwardingSettingsCacheForTest(t)
+
+	cache := &stubIdentityCache{fingerprint: &Fingerprint{
+		ClientID:  "6666666666666666666666666666666666666666666666666666666666666666",
+		UserAgent: claude.DefaultUserAgent(),
+		UpdatedAt: time.Now().Unix(),
+	}}
+	account := &Account{
+		ID:          708,
+		Name:        "parity-test",
+		Platform:    PlatformAnthropic,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "oauth-parity-token"},
+		Extra:       map[string]any{"account_uuid": "acc-uuid-708"},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+
+	rawBody := []byte(`{
+		"model":"claude-fable-5",
+		"max_tokens":128,
+		"system":"Custom parity system prompt",
+		"messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"Real user question after empty leading block"}]}]
+	}`)
+
+	msgUpstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"msg_parity","type":"message","role":"assistant","model":"claude-fable-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":5}}`)),
+	}}
+	msgSvc := &GatewayService{
+		cfg:              &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
+		httpUpstream:     msgUpstream,
+		identityService:  NewIdentityService(cache),
+		rateLimitService: &RateLimitService{},
+	}
+	parsedMsg, err := ParseGatewayRequest(NewRequestBodyRef(rawBody), PlatformAnthropic)
+	require.NoError(t, err)
+	cMsg, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cMsg.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	cMsg.Request.Header.Set("User-Agent", "third-party-sdk/1.0")
+	_, err = msgSvc.Forward(context.Background(), cMsg, account, parsedMsg)
+	require.NoError(t, err)
+
+	ctUpstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"input_tokens":42}`)),
+	}}
+	ctSvc := &GatewayService{
+		cfg:              &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
+		httpUpstream:     ctUpstream,
+		identityService:  NewIdentityService(cache),
+		rateLimitService: &RateLimitService{},
+	}
+	parsedCT, err := ParseGatewayRequest(NewRequestBodyRef(rawBody), PlatformAnthropic)
+	require.NoError(t, err)
+	cCT, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cCT.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil)
+	cCT.Request.Header.Set("User-Agent", "third-party-sdk/1.0")
+	require.NoError(t, ctSvc.ForwardCountTokens(context.Background(), cCT, account, parsedCT))
+
+	// Both paths must derive the exact same session_id (because StripEmptyTextBlocks ran before extractFirstUserText).
+	msgUID := ParseMetadataUserID(gjson.GetBytes(msgUpstream.lastBody, "metadata.user_id").String())
+	ctUID := ParseMetadataUserID(gjson.GetBytes(ctUpstream.lastBody, "metadata.user_id").String())
+	require.NotNil(t, msgUID)
+	require.NotNil(t, ctUID)
+	require.Equal(t, ctUID.SessionID, msgUID.SessionID, "/v1/messages and /v1/messages/count_tokens must derive identical session_id when leading user text block is empty")
+
+	// Both paths must emit the exact same Fable system blocks (confirming isAnthropicFableModel was exercised).
+	require.True(t, isAnthropicFableModel("claude-fable-5"))
+	msgSys := gjson.GetBytes(msgUpstream.lastBody, "system").Array()
+	ctSys := gjson.GetBytes(ctUpstream.lastBody, "system").Array()
+	require.Equal(t, len(ctSys), len(msgSys), "/v1/messages and /v1/messages/count_tokens must emit matching system prompt block counts")
+	for i := range msgSys {
+		require.Equal(t, ctSys[i].Get("text").String(), msgSys[i].Get("text").String(), "system[%d] mismatch between messages and count_tokens", i)
+	}
+}

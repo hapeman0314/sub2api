@@ -936,17 +936,21 @@ func TestGatewayService_AnthropicOAuthMimic_RewritesSystemWithBillingBlock(t *te
 			require.Equal(t, claudeCodeSystemPromptExpansion, arr[2].Get("text").String())
 			require.Equal(t, "ephemeral", arr[2].Get("cache_control.type").String())
 
-			// 原始 system prompt 应迁移至 messages[0] 尾部，真实首条 user 消息保持在最前。
+			// 原始 system prompt 迁移规则：
+			// - 带 cache_control 时前置在 messages[0].content[0]，保持客户端缓存前缀边界与 TTL 顺序；
+			// - 不带 cache_control 时追加在 messages[0].content 尾部，让真实首条 user 消息保持在最前。
 			messages := gjson.GetBytes(upstream.lastBody, "messages")
 			require.True(t, messages.IsArray())
 			firstMsg := messages.Array()[0]
 			require.Equal(t, "user", firstMsg.Get("role").String())
-			require.Equal(t, "hello", firstMsg.Get("content.0.text").String())
-			require.Contains(t, firstMsg.Get("content.1.text").String(), tt.wantOriginalSystem)
 			if tt.wantOriginalSystemCacheTTL != "" {
-				require.Equal(t, "ephemeral", firstMsg.Get("content.1.cache_control.type").String())
-				require.Equal(t, tt.wantOriginalSystemCacheTTL, firstMsg.Get("content.1.cache_control.ttl").String())
+				require.Contains(t, firstMsg.Get("content.0.text").String(), tt.wantOriginalSystem)
+				require.Equal(t, "ephemeral", firstMsg.Get("content.0.cache_control.type").String())
+				require.Equal(t, tt.wantOriginalSystemCacheTTL, firstMsg.Get("content.0.cache_control.ttl").String())
+				require.Equal(t, "hello", firstMsg.Get("content.1.text").String())
 			} else {
+				require.Equal(t, "hello", firstMsg.Get("content.0.text").String())
+				require.Contains(t, firstMsg.Get("content.1.text").String(), tt.wantOriginalSystem)
 				require.False(t, firstMsg.Get("content.1.cache_control").Exists())
 			}
 

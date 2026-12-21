@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -1925,7 +1926,7 @@ func decompressResponseBody(resp *http.Response) {
 	case "br":
 		reader = brotli.NewReader(resp.Body)
 	case "deflate":
-		reader = flate.NewReader(resp.Body)
+		reader = newDeflateResponseReader(resp.Body)
 	case "zstd":
 		bufferedBody := bufio.NewReader(resp.Body)
 		resp.Body = &decompressedBody{reader: bufferedBody, closer: originalBody}
@@ -1951,6 +1952,56 @@ func decompressResponseBody(resp *http.Response) {
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length") // 解压后长度不确定
 	resp.ContentLength = -1
+}
+
+// newDeflateResponseReader returns a lazy io.ReadCloser that supports both
+// RFC 9110 standard zlib-wrapped deflate and legacy raw RFC 1951 deflate streams.
+// Header probing is deferred until the first Read so Do() never blocks before
+// returning streaming response headers and never swallows initial transport errors.
+func newDeflateResponseReader(r io.Reader) io.ReadCloser {
+	return &deflateResponseReader{src: r}
+}
+
+type deflateResponseReader struct {
+	src    io.Reader
+	reader io.ReadCloser
+}
+
+func (d *deflateResponseReader) Read(p []byte) (int, error) {
+	if d.reader == nil {
+		var head [2]byte
+		n, err := io.ReadFull(d.src, head[:])
+		if n == 0 {
+			if err == nil {
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		replayed := io.MultiReader(bytes.NewReader(head[:n]), d.src)
+		if err == nil {
+			// Validate RFC 1950 zlib header (CM=8, CINFO<=7, FDICT=0, FCHECK mod 31 == 0)
+			// before creating the streaming zlib.Reader so fallback stays lossless.
+			cmf, flg := head[0], head[1]
+			if (cmf&0x0f) == 8 && (cmf>>4) <= 7 && (flg&0x20) == 0 && (uint16(cmf)*256+uint16(flg))%31 == 0 {
+				if zr, zerr := zlib.NewReader(replayed); zerr == nil {
+					d.reader = zr
+				} else {
+					replayed = io.MultiReader(bytes.NewReader(head[:n]), d.src)
+				}
+			}
+		}
+		if d.reader == nil {
+			d.reader = flate.NewReader(replayed)
+		}
+	}
+	return d.reader.Read(p)
+}
+
+func (d *deflateResponseReader) Close() error {
+	if d.reader != nil {
+		return d.reader.Close()
+	}
+	return nil
 }
 
 type zstdResponseReader struct {

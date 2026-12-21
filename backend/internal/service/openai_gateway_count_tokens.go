@@ -163,7 +163,7 @@ func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
 	if account.Type == AccountTypeCPR {
 		return true
 	}
-	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
+	if account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -314,10 +314,10 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		return err
 	}
 
-	// OpenAI OAuth accounts hold ChatGPT bearer tokens which lack the Platform
+	// OpenAI OAuth / SetupToken accounts hold ChatGPT bearer tokens which lack the Platform
 	// API api.responses.write scope; probing api.openai.com/v1/responses/input_tokens
-	// always fails with 401/403 and leaks ChatGPT OAuth tokens to api.openai.com.
-	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
+	// always fails with 401/403 and leaks ChatGPT tokens to api.openai.com.
+	if account.IsOpenAIOAuthLike() && !account.IsOpenAISIWC() {
 		writeOpenAIOAuthInputTokensFallback(c, account, prepared, 0)
 		return nil
 	}

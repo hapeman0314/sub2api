@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -44,8 +46,36 @@ type OpenAIOAuthService struct {
 	sessionStore                *openai.SessionStore
 	proxyRepo                   ProxyRepository
 	oauthClient                 OpenAIOAuthClient
-	privacyClientFactory        PrivacyClientFactory        // 用于调用 chatgpt.com/backend-api（Firefox 伪装）
-	privacyAccountClientFactory PrivacyAccountClientFactory // 按账号隔离的 Firefox 伪装客户端工厂
+	privacyClientFactory           PrivacyClientFactory         // 用于调用 chatgpt.com/backend-api（Firefox 伪装）
+	privacyAccountClientFactory    PrivacyAccountClientFactory  // 按账号隔离的 Firefox 伪装客户端工厂
+	subscriptionRefreshMu          sync.Mutex                   // 保护 subscriptionRefreshNextAllowed 的原子占位与释放
+	subscriptionRefreshNextAllowed map[int64]time.Time          // 下次允许自动补查订阅的时间（含随机冷却抖动）
+	subscriptionLookupDelay        func(context.Context) error  // 可注入的调用间隔随机延迟（默认 1~3s）
+}
+
+const (
+	openAISubscriptionExpiryRefreshWindow        = 24 * time.Hour
+	openAISubscriptionExpiryRefreshWindowJitter  = 0.25 // 18h ~ 30h
+	openAISubscriptionExpiryRefreshCooldown      = 24 * time.Hour
+	openAISubscriptionExpiryRefreshCooldownJitter = 0.17 // ~20h ~ 28h
+	openAISubscriptionLookupDelayMin             = 1 * time.Second
+	openAISubscriptionLookupDelayMax             = 3 * time.Second
+)
+
+func defaultOpenAISubscriptionLookupDelay(ctx context.Context) error {
+	span := openAISubscriptionLookupDelayMax - openAISubscriptionLookupDelayMin
+	wait := openAISubscriptionLookupDelayMin
+	if span > 0 {
+		wait += time.Duration(rand.Int64N(int64(span) + 1))
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
@@ -331,7 +361,18 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 
 	// Do not trigger Firefox-impersonated ChatGPT web calls (accounts/check,
 	// subscriptions, account_user_setting) on routine rustls token refreshes;
-	// enrichment stays on initial OAuth ExchangeCode / onboarding.
+	// enrichment stays on initial OAuth ExchangeCode / RT import onboarding.
+	return tokenInfo, nil
+}
+
+// ImportRefreshTokenWithClientID exchanges a refresh token during initial
+// operator RT import and enriches subscription/privacy metadata once.
+func (s *OpenAIOAuthService) ImportRefreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL, clientID string) (*OpenAITokenInfo, error) {
+	tokenInfo, err := s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
 	return tokenInfo, nil
 }
 
@@ -339,6 +380,10 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 // 从 accounts/check 获取最新 plan_type、subscription_expires_at、email，
 // 然后尝试关闭训练数据共享。仅在首次 OAuth 换码或显式补齐缺失元数据时调用。
 func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string, accountID ...int64) {
+	s.enrichTokenInfoWithOptions(ctx, tokenInfo, proxyURL, true, accountID...)
+}
+
+func (s *OpenAIOAuthService) enrichTokenInfoWithOptions(ctx context.Context, tokenInfo *OpenAITokenInfo, proxyURL string, includePrivacyDisable bool, accountID ...int64) {
 	var acctID int64
 	if len(accountID) > 0 && accountID[0] > 0 {
 		acctID = accountID[0]
@@ -389,8 +434,100 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 		}
 	}
 
-	// 尝试设置隐私（关闭训练数据共享），best-effort
-	tokenInfo.PrivacyMode = disableOpenAITraining(ctx, clientFactory, tokenInfo.AccessToken, proxyURL)
+	if includePrivacyDisable {
+		// 尝试设置隐私（关闭训练数据共享），best-effort
+		tokenInfo.PrivacyMode = disableOpenAITraining(ctx, clientFactory, tokenInfo.AccessToken, proxyURL)
+	}
+}
+
+func (s *OpenAIOAuthService) nextSubscriptionRefreshCooldownDeadline(now time.Time) time.Time {
+	return now.Add(jitteredInterval(openAISubscriptionExpiryRefreshCooldown, openAISubscriptionExpiryRefreshCooldownJitter))
+}
+
+func (s *OpenAIOAuthService) tryClaimSubscriptionRefreshCooldown(accountID int64, now time.Time) (time.Time, bool) {
+	if accountID <= 0 {
+		return time.Time{}, true
+	}
+	s.subscriptionRefreshMu.Lock()
+	defer s.subscriptionRefreshMu.Unlock()
+	if s.subscriptionRefreshNextAllowed == nil {
+		s.subscriptionRefreshNextAllowed = make(map[int64]time.Time)
+	}
+	if nextAllowed, ok := s.subscriptionRefreshNextAllowed[accountID]; ok && now.Before(nextAllowed) {
+		return time.Time{}, false
+	}
+	deadline := s.nextSubscriptionRefreshCooldownDeadline(now)
+	s.subscriptionRefreshNextAllowed[accountID] = deadline
+	return deadline, true
+}
+
+func (s *OpenAIOAuthService) releaseSubscriptionRefreshCooldown(accountID int64, claimedDeadline time.Time) {
+	if accountID <= 0 || claimedDeadline.IsZero() {
+		return
+	}
+	s.subscriptionRefreshMu.Lock()
+	defer s.subscriptionRefreshMu.Unlock()
+	if current, ok := s.subscriptionRefreshNextAllowed[accountID]; ok && current.Equal(claimedDeadline) {
+		delete(s.subscriptionRefreshNextAllowed, accountID)
+	}
+}
+
+func (s *OpenAIOAuthService) setSubscriptionRefreshCooldown(accountID int64, deadline time.Time) {
+	if accountID <= 0 {
+		return
+	}
+	s.subscriptionRefreshMu.Lock()
+	defer s.subscriptionRefreshMu.Unlock()
+	if s.subscriptionRefreshNextAllowed == nil {
+		s.subscriptionRefreshNextAllowed = make(map[int64]time.Time)
+	}
+	s.subscriptionRefreshNextAllowed[accountID] = deadline
+}
+
+func (s *OpenAIOAuthService) waitSubscriptionLookupDelay(ctx context.Context) error {
+	if s != nil && s.subscriptionLookupDelay != nil {
+		return s.subscriptionLookupDelay(ctx)
+	}
+	return defaultOpenAISubscriptionLookupDelay(ctx)
+}
+
+// refreshSubscriptionExpiryIfNearOrPast refreshes subscription_expires_at on a
+// routine token refresh ONLY when the recorded expiry is within a jittered
+// 18h~30h window or already past (monthly auto-renewal window), throttled with
+// an atomic jittered ~20h~28h per-account cooldown, separated from the preceding
+// oauth/token refresh by a 1~3s random delay, and without re-calling
+// disableOpenAITraining.
+func (s *OpenAIOAuthService) refreshSubscriptionExpiryIfNearOrPast(ctx context.Context, account *Account, tokenInfo *OpenAITokenInfo, proxyURL string) {
+	if s == nil || account == nil || account.ID <= 0 || tokenInfo == nil || account.IsOpenAIPersonalAccessToken() {
+		return
+	}
+	rawExpiry := strings.TrimSpace(account.GetCredential("subscription_expires_at"))
+	if rawExpiry == "" {
+		return
+	}
+	expiresAt, err := time.Parse(time.RFC3339, rawExpiry)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	window := jitteredInterval(openAISubscriptionExpiryRefreshWindow, openAISubscriptionExpiryRefreshWindowJitter)
+	if now.Before(expiresAt.Add(-window)) {
+		return
+	}
+	claimedDeadline, claimed := s.tryClaimSubscriptionRefreshCooldown(account.ID, now)
+	if !claimed {
+		return
+	}
+	if err := s.waitSubscriptionLookupDelay(ctx); err != nil {
+		s.releaseSubscriptionRefreshCooldown(account.ID, claimedDeadline)
+		return
+	}
+	prevExpiry := tokenInfo.SubscriptionExpiresAt
+	tokenInfo.SubscriptionExpiresAt = ""
+	s.enrichTokenInfoWithOptions(ctx, tokenInfo, proxyURL, false, account.ID)
+	if strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
+		tokenInfo.SubscriptionExpiresAt = prevExpiry
+	}
 }
 
 func shouldApplyChatGPTAccountInfoPlanType(current, candidate string) bool {
@@ -421,30 +558,30 @@ func resolveChatGPTSubscriptionAccountID(tokenInfo *OpenAITokenInfo, orgID strin
 	return ""
 }
 
-// RefreshAccountToken refreshes token for an OpenAI OAuth account
-func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+func (s *OpenAIOAuthService) refreshAccountTokenCore(ctx context.Context, account *Account) (tokenInfo *OpenAITokenInfo, proxyURL string, usedNoRT bool, err error) {
 	if account.Platform != PlatformOpenAI {
-		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI account")
+		return nil, "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI account")
 	}
 	if account.Type != AccountTypeOAuth {
-		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
+		return nil, "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
 
-	var proxyURL string
 	if account.ProxyID != nil {
 		proxyURL = ResolveProxyIDURLFailClosed(ctx, s.proxyRepo, account.ID, account.ProxyID)
 	}
 
 	if account.IsOpenAISIWC() {
-		return s.refreshSIWC(ctx, account, proxyURL)
+		info, siwcErr := s.refreshSIWC(ctx, account, proxyURL)
+		return info, proxyURL, false, siwcErr
 	}
 
 	accessToken := account.GetCredential("access_token")
 	if account.IsOpenAIPersonalAccessToken() {
 		if accessToken == "" {
-			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_PAT_REQUIRED", "access token is required")
+			return nil, proxyURL, false, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_PAT_REQUIRED", "access token is required")
 		}
-		return s.ValidateCodexPersonalAccessToken(ctx, accessToken, proxyURL)
+		info, patErr := s.ValidateCodexPersonalAccessToken(ctx, accessToken, proxyURL)
+		return info, proxyURL, false, patErr
 	}
 
 	if account.ID > 0 {
@@ -454,7 +591,7 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	refreshToken := account.GetCredential("refresh_token")
 	if refreshToken == "" {
 		if accessToken != "" {
-			tokenInfo := &OpenAITokenInfo{
+			info := &OpenAITokenInfo{
 				AccessToken:           accessToken,
 				RefreshToken:          "",
 				IDToken:               account.GetCredential("id_token"),
@@ -467,19 +604,75 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 				SubscriptionExpiresAt: account.GetCredential("subscription_expires_at"),
 			}
 			if expiresAt := account.GetCredentialAsTime("expires_at"); expiresAt != nil {
-				tokenInfo.ExpiresAt = expiresAt.Unix()
-				tokenInfo.ExpiresIn = int64(time.Until(*expiresAt).Seconds())
+				info.ExpiresAt = expiresAt.Unix()
+				info.ExpiresIn = int64(time.Until(*expiresAt).Seconds())
 			}
-			if strings.TrimSpace(tokenInfo.PlanType) == "" || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
-				s.enrichTokenInfo(ctx, tokenInfo, proxyURL, account.ID)
-			}
-			return tokenInfo, nil
+			return info, proxyURL, true, nil
 		}
-		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_NO_REFRESH_TOKEN", "no refresh token available")
+		return nil, proxyURL, false, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_NO_REFRESH_TOKEN", "no refresh token available")
 	}
 
 	clientID := account.GetCredential("client_id")
-	return s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	info, refreshErr := s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	return info, proxyURL, false, refreshErr
+}
+
+// RefreshAccountToken refreshes token for an OpenAI OAuth account (routine
+// background scheduler / sync update path). Routine refreshes skip Firefox
+// enrichment unless the recorded subscription_expires_at is within 24h or past.
+func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	tokenInfo, proxyURL, usedNoRT, err := s.refreshAccountTokenCore(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	if tokenInfo == nil || account == nil || account.IsOpenAIPersonalAccessToken() || account.IsOpenAISIWC() {
+		return tokenInfo, nil
+	}
+	if usedNoRT && (strings.TrimSpace(tokenInfo.PlanType) == "" || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "") {
+		if _, claimed := s.tryClaimSubscriptionRefreshCooldown(account.ID, time.Now().UTC()); claimed {
+			s.enrichTokenInfoWithOptions(ctx, tokenInfo, proxyURL, false, account.ID)
+		}
+		return tokenInfo, nil
+	}
+	s.refreshSubscriptionExpiryIfNearOrPast(ctx, account, tokenInfo, proxyURL)
+	return tokenInfo, nil
+}
+
+// ManualRefreshAccountToken handles explicit admin "Refresh Credentials" clicks:
+// refreshes the OAuth token and forcibly refreshes subscription_expires_at
+// (bypassing the 24h expiry window/cooldown, without re-toggling privacy).
+func (s *OpenAIOAuthService) ManualRefreshAccountToken(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	tokenInfo, proxyURL, _, err := s.refreshAccountTokenCore(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	if tokenInfo == nil || account == nil || account.IsOpenAIPersonalAccessToken() || account.IsOpenAISIWC() {
+		return tokenInfo, nil
+	}
+	prevExpiry := tokenInfo.SubscriptionExpiresAt
+	tokenInfo.SubscriptionExpiresAt = ""
+	s.setSubscriptionRefreshCooldown(account.ID, s.nextSubscriptionRefreshCooldownDeadline(time.Now().UTC()))
+	s.enrichTokenInfoWithOptions(ctx, tokenInfo, proxyURL, false, account.ID)
+	if strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
+		tokenInfo.SubscriptionExpiresAt = prevExpiry
+	}
+	return tokenInfo, nil
+}
+
+// ImportAccountToken refreshes a newly imported OpenAI OAuth account (such as
+// CRS initial sync) and enriches missing subscription/privacy metadata once.
+func (s *OpenAIOAuthService) ImportAccountToken(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	tokenInfo, proxyURL, _, err := s.refreshAccountTokenCore(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	if tokenInfo == nil || account == nil || account.IsOpenAIPersonalAccessToken() || account.IsOpenAISIWC() {
+		return tokenInfo, nil
+	}
+	if strings.TrimSpace(tokenInfo.PlanType) == "" || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
+		s.enrichTokenInfo(ctx, tokenInfo, proxyURL, account.ID)
+	}
+	return tokenInfo, nil
 }
 
 // resolveOpenAIAccountProxyURL resolves the outbound proxy URL for an OpenAI

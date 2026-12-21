@@ -258,8 +258,11 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	shouldMimicClaudeCode := account.IsOAuth() && !isClaudeCode
 
 	if shouldMimicClaudeCode {
-		// 先于 system 合并捕获真实首条 user 文本，确保不同对话（相同 system prompt、
-		// 不同用户首句）派生出独立的 metadata.user_id.session_id。
+		// 与 count_tokens 对齐：在清理空文本块之后、合并 system 之前捕获真实首条 user 文本，
+		// 避免首块为空文本块时 messages 与 count_tokens 派生出不同 session_id。
+		if err := replaceBody(StripEmptyTextBlocks(body)); err != nil {
+			return nil, err
+		}
 		preMergeFirstUserText := extractFirstUserText(body)
 
 		// 与 Parrot 对齐：OAuth 账号无条件重写 system（即使客户端已发了 Claude Code
@@ -270,6 +273,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		systemRaw, _ := parsed.SystemValue()
 		systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 		if systemPromptInjectionEnabled {
+			systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(reqModel, systemPromptBlocks)
 			if err := replaceBody(rewriteSystemForNonClaudeCodeWithPromptBlocks(body, systemRaw, systemPrompt, systemPromptBlocks)); err != nil {
 				return nil, err
 			}

@@ -897,33 +897,72 @@ func ValidateClaudeOAuthSystemPromptBlocksConfig(raw string) error {
 	return nil
 }
 
-func extractSystemTextAndCacheControl(system any) (string, any) {
+type migratedSystemBlock struct {
+	Text         string
+	CacheControl any
+}
+
+func stripLeadingClaudeCodeIdentityBanner(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
+	ccBannerNoPeriod := strings.TrimSuffix(ccPromptTrimmed, ".")
+	if trimmed == ccPromptTrimmed || trimmed == ccBannerNoPeriod {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, ccPromptTrimmed) {
+		rest := strings.TrimSpace(trimmed[len(ccPromptTrimmed):])
+		// Only strip when followed by whitespace/newline separator, not a longer
+		// sentence such as "You are Claude Code, ... running within ...".
+		if rest == "" {
+			return ""
+		}
+		if len(trimmed) > len(ccPromptTrimmed) && (trimmed[len(ccPromptTrimmed)] == '\n' || trimmed[len(ccPromptTrimmed)] == '\r') {
+			return rest
+		}
+	}
+	return text
+}
+
+func extractMigratableSystemBlocks(system any) ([]migratedSystemBlock, bool) {
 	switch v := system.(type) {
 	case string:
-		return strings.TrimSpace(v), nil
+		cleaned := strings.TrimSpace(stripLeadingClaudeCodeIdentityBanner(v))
+		if cleaned == "" {
+			return nil, false
+		}
+		return []migratedSystemBlock{{Text: cleaned}}, false
 	case []any:
-		var parts []string
-		var cacheControl any
+		var blocks []migratedSystemBlock
+		hasCacheControl := false
 		for _, item := range v {
 			m, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
 			text, ok := m["text"].(string)
-			if !ok || strings.TrimSpace(text) == "" {
+			if !ok {
 				continue
 			}
-			parts = append(parts, text)
-			// system blocks are collapsed into one messages text block below.
-			// Preserve the last original breakpoint as the closest equivalent
-			// boundary, including its client-selected TTL.
-			if cc, exists := m["cache_control"]; exists && cc != nil {
-				cacheControl = cc
+			cleaned := stripLeadingClaudeCodeIdentityBanner(text)
+			if strings.TrimSpace(cleaned) == "" {
+				continue
 			}
+			var cc any
+			if rawCC, exists := m["cache_control"]; exists && rawCC != nil {
+				cc = rawCC
+				hasCacheControl = true
+			}
+			blocks = append(blocks, migratedSystemBlock{
+				Text:         cleaned,
+				CacheControl: cc,
+			})
 		}
-		return strings.Join(parts, "\n\n"), cacheControl
+		return blocks, hasCacheControl
 	default:
-		return "", nil
+		return nil, false
 	}
 }
 
@@ -931,34 +970,54 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expa
 	system = normalizeSystemParam(system)
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
 
-	// 1. 提取原始 system prompt 文本及其缓存断点
-	originalSystemText, originalSystemCacheControl := extractSystemTextAndCacheControl(system)
+	// 1. 逐块提取可迁移的原始 system blocks 及其各自的 cache_control 断点：
+	//    - 仅跳过纯 Claude Code 身份横幅块，不因首块匹配前缀而误丢后续业务/项目指令块；
+	//    - 若原始 system 包含任意 cache_control 断点，按原块边界保留每个块（含各自的
+	//      cache_control 或无断点状态），避免合并多断点或将断点后的动态文本并入缓存区间。
+	migratedBlocks, hasSystemCacheControl := extractMigratableSystemBlocks(system)
 
 	out := body
 
-	// 2. 将原始 system prompt 迁移至 messages[0] 尾部（保留真实首条 user 文本在最前），
-	//    不注入固定 "[System Instructions]\n" 前缀或伪造 assistant 回复轮次：
-	//    - 避免 messages[0] 下标 4/7/20 坍缩为固定字符导致 cc_version.{fp} 全量撞车；
-	//    - 确保后续计算的 billing block cc_version.{fp} 与最终出站 wire messages[0] 一致，
-	//      且随真实用户首句自然变化；
-	//    - 保留客户端原始 system cache_control 断点在迁移后的 system block 上。
-	ccPromptTrimmed := strings.TrimSpace(claudeCodeSystemPrompt)
-	if originalSystemText != "" && originalSystemText != ccPromptTrimmed && !hasClaudeCodePrefix(originalSystemText) {
-		instructionBlock := map[string]any{
-			"type": "text",
-			"text": originalSystemText,
+	// 2. 将原始 system prompt 迁移至 messages[0]（不注入固定 "[System Instructions]\n" 前缀
+	//    或伪造 assistant 回复轮次）：
+	//    - 含 cache_control 断点时前置在 messages[0].content 头部，维持客户端缓存前缀边界
+	//      与 TTL 顺序（例如 1h system 在 5m user 之前）；
+	//    - 无 cache_control 断点时合并为单块追加在真实用户内容之后，让 messages[0] 开头
+	//      随真实用户输入自然变化，避免 cc_version.{fp} 全量撞车。
+	if len(migratedBlocks) > 0 {
+		var instructionBlockRaws [][]byte
+		if hasSystemCacheControl {
+			for _, blk := range migratedBlocks {
+				m := map[string]any{
+					"type": "text",
+					"text": blk.Text,
+				}
+				if blk.CacheControl != nil {
+					m["cache_control"] = blk.CacheControl
+				}
+				if raw, errBlock := json.Marshal(m); errBlock == nil {
+					instructionBlockRaws = append(instructionBlockRaws, raw)
+				}
+			}
+		} else {
+			parts := make([]string, 0, len(migratedBlocks))
+			for _, blk := range migratedBlocks {
+				parts = append(parts, blk.Text)
+			}
+			if raw, errBlock := json.Marshal(map[string]any{
+				"type": "text",
+				"text": strings.Join(parts, "\n\n"),
+			}); errBlock == nil {
+				instructionBlockRaws = append(instructionBlockRaws, raw)
+			}
 		}
-		if originalSystemCacheControl != nil {
-			instructionBlock["cache_control"] = originalSystemCacheControl
-		}
-		instructionBlockRaw, errBlock := json.Marshal(instructionBlock)
-		if errBlock == nil {
+
+		if len(instructionBlockRaws) > 0 {
 			messagesResult := gjson.GetBytes(out, "messages")
 			firstMsg := messagesResult.Get("0")
 			if messagesResult.IsArray() && firstMsg.Exists() && firstMsg.Get("role").String() == "user" {
-				// 保留真实首条 user 消息内容在前，将原始 system block 追加到 messages[0].content 尾部。
 				content := firstMsg.Get("content")
-				var contentItems [][]byte
+				var userItems [][]byte
 				switch {
 				case content.Type == gjson.String:
 					if userText := content.String(); userText != "" {
@@ -966,27 +1025,37 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expa
 							"type": "text",
 							"text": userText,
 						}); errUser == nil {
-							contentItems = append(contentItems, userBlockRaw)
+							userItems = append(userItems, userBlockRaw)
 						}
 					}
-					contentItems = append(contentItems, instructionBlockRaw)
 				case content.IsArray():
 					content.ForEach(func(_, blk gjson.Result) bool {
-						contentItems = append(contentItems, []byte(blk.Raw))
+						userItems = append(userItems, []byte(blk.Raw))
 						return true
 					})
-					contentItems = append(contentItems, instructionBlockRaw)
-				default:
-					contentItems = [][]byte{instructionBlockRaw}
+				}
+				var contentItems [][]byte
+				if hasSystemCacheControl {
+					contentItems = make([][]byte, 0, len(instructionBlockRaws)+len(userItems))
+					contentItems = append(contentItems, instructionBlockRaws...)
+					contentItems = append(contentItems, userItems...)
+				} else {
+					contentItems = make([][]byte, 0, len(userItems)+len(instructionBlockRaws))
+					contentItems = append(contentItems, userItems...)
+					contentItems = append(contentItems, instructionBlockRaws...)
 				}
 				if next, setOk := setJSONRawBytes(out, "messages.0.content", buildJSONArrayRaw(contentItems)); setOk {
 					out = next
 				}
 			} else {
 				// 兜底：无 messages 或首条非 user 时，前置单条 user 消息承载 system 文本（不构造伪造 assistant 回复）。
+				rawBlocks := make([]json.RawMessage, 0, len(instructionBlockRaws))
+				for _, b := range instructionBlockRaws {
+					rawBlocks = append(rawBlocks, json.RawMessage(b))
+				}
 				if instrMsg, errMsg := json.Marshal(map[string]any{
 					"role":    "user",
-					"content": []json.RawMessage{instructionBlockRaw},
+					"content": rawBlocks,
 				}); errMsg == nil {
 					items := [][]byte{instrMsg}
 					if messagesResult.IsArray() {

@@ -23,7 +23,7 @@ import (
 const (
 	claudeAIWebUserAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 	claudeAIWebSecChUA      = `"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"`
-	axiosAcceptEncoding     = "gzip, compress, deflate, br"
+	axiosAcceptEncoding     = "gzip, deflate, br"
 )
 
 func NewClaudeOAuthClient() service.ClaudeOAuthClient {
@@ -301,6 +301,7 @@ func createClaudeAIWebReqClient(proxyURL string) (*req.Client, error) {
 		ImpersonateChrome().
 		SetTLSFingerprint(utls.HelloChrome_Auto).
 		SetTimeout(60 * time.Second).
+		DisableAutoDecompress().
 		SetCookieJar(nil)
 
 	// Replace ImpersonateChrome's document-navigation headers with Chrome 134
@@ -327,6 +328,19 @@ func createClaudeAIWebReqClient(proxyURL string) (*req.Client, error) {
 		client.SetProxy(nil)
 	}
 
+	// Use shared decompressResponseBody instead of req/v3's AutoDecompression
+	// because req/v3@v3.59.0 decodes Content-Encoding: deflate with raw
+	// flate.NewReader and fails on RFC 9110 zlib-wrapped deflate responses.
+	client.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
+		return func(r *http.Request) (*http.Response, error) {
+			resp, err := rt.RoundTrip(r)
+			if err == nil && resp != nil {
+				decompressResponseBody(resp)
+			}
+			return resp, err
+		}
+	})
+
 	return instrumentReqClient(client), nil
 }
 
@@ -336,6 +350,7 @@ func createReqClient(proxyURL string) (*req.Client, error) {
 	// 注入过期的 Chrome/120 TLS 与 sec-ch-ua 请求头与 User-Agent: axios/1.13.6 冲突。
 	client := req.C().
 		SetTimeout(60 * time.Second).
+		DisableAutoDecompress().
 		SetCookieJar(nil) // 禁用 CookieJar
 
 	trimmed, parsedProxy, err := proxyurl.Parse(proxyURL)
@@ -373,6 +388,19 @@ func createReqClient(proxyURL string) (*req.Client, error) {
 			client.SetProxyURL(trimmed)
 		}
 	}
+
+	// Use shared decompressResponseBody instead of req/v3's AutoDecompression
+	// because req/v3@v3.59.0 decodes Content-Encoding: deflate with raw
+	// flate.NewReader and fails on RFC 9110 zlib-wrapped deflate responses.
+	client.GetTransport().WrapRoundTripFunc(func(rt http.RoundTripper) req.HttpRoundTripFunc {
+		return func(r *http.Request) (*http.Response, error) {
+			resp, err := rt.RoundTrip(r)
+			if err == nil && resp != nil {
+				decompressResponseBody(resp)
+			}
+			return resp, err
+		}
+	})
 
 	return instrumentReqClient(client), nil
 }

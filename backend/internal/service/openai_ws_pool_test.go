@@ -2879,3 +2879,107 @@ func TestOpenAIWSConnPool_ProxyChangePreventsIdleReuse(t *testing.T) {
 		FailClosedProxyURL,
 	}, gotProxies)
 }
+
+type openAIWSAccountIDRecordingDialer struct {
+	mu         sync.Mutex
+	accountIDs []int64
+}
+
+func (d *openAIWSAccountIDRecordingDialer) Dial(
+	ctx context.Context,
+	_ string,
+	_ http.Header,
+	_ string,
+) (openAIWSClientConn, int, http.Header, error) {
+	d.mu.Lock()
+	d.accountIDs = append(d.accountIDs, openAIWSDialAccountIDFromContext(ctx))
+	d.mu.Unlock()
+	return &openAIWSFakeConn{}, http.StatusSwitchingProtocols, http.Header{}, nil
+}
+
+func TestOpenAIWSConnPool_PrewarmInjectsAccountIDIntoDialContext(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 4
+	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 1
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 1
+
+	pool := newOpenAIWSConnPool(cfg)
+	dialer := &openAIWSAccountIDRecordingDialer{}
+	pool.setClientDialerForTest(dialer)
+
+	accountID := int64(612)
+	account := &Account{ID: accountID, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	ap := pool.getOrCreateAccountPool(accountID)
+	ap.mu.Lock()
+	ap.lastAcquire = &openAIWSAcquireRequest{
+		Account: account,
+		WSURL:   "wss://example.com/v1/responses",
+	}
+	ap.mu.Unlock()
+
+	pool.ensureTargetIdleAsync(accountID)
+	require.Eventually(t, func() bool {
+		dialer.mu.Lock()
+		defer dialer.mu.Unlock()
+		return len(dialer.accountIDs) >= 1
+	}, 2*time.Second, 20*time.Millisecond)
+
+	dialer.mu.Lock()
+	ids := append([]int64(nil), dialer.accountIDs...)
+	dialer.mu.Unlock()
+	require.Equal(t, []int64{accountID}, ids, "background prewarm must inject accountID into dial context for per-account TLS profile lookup")
+}
+
+func TestOpenAIWSConnPool_DistinctConversationIDPreventsIdleReuse(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 4
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 4
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 2
+
+	pool := newOpenAIWSConnPool(cfg)
+	dialer := &openAIWSCountingDialer{}
+	pool.setClientDialerForTest(dialer)
+
+	acc := &Account{ID: 613, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	h1 := http.Header{}
+	h1.Set("session_id", "sess-shared")
+	h1.Set("conversation_id", "conv-A")
+	lease1, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  acc,
+		WSURL:    "wss://example.com/v1/responses",
+		Headers:  h1,
+		APIKeyID: 99,
+	})
+	require.NoError(t, err)
+	require.False(t, lease1.Reused())
+	lease1.Release()
+
+	// Different conversation_id must NOT reuse the connection even with same APIKeyID & session_id.
+	h2 := http.Header{}
+	h2.Set("session_id", "sess-shared")
+	h2.Set("conversation_id", "conv-B")
+	lease2, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  acc,
+		WSURL:    "wss://example.com/v1/responses",
+		Headers:  h2,
+		APIKeyID: 99,
+	})
+	require.NoError(t, err)
+	require.False(t, lease2.Reused(), "distinct conversation_id must dial a fresh WS connection")
+	require.NotEqual(t, lease1.ConnID(), lease2.ConnID())
+	lease2.Release()
+	require.Equal(t, 2, dialer.DialCount())
+
+	// Same conversation_id reuses its matching idle connection.
+	lease3, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account:  acc,
+		WSURL:    "wss://example.com/v1/responses",
+		Headers:  h2,
+		APIKeyID: 99,
+	})
+	require.NoError(t, err)
+	require.True(t, lease3.Reused())
+	require.Equal(t, lease2.ConnID(), lease3.ConnID())
+	lease3.Release()
+}

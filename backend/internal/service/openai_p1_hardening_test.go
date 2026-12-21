@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type wsPassthroughRecordingDialer struct {
@@ -363,11 +365,13 @@ func TestForwardAsAnthropic_HonorsAccountCodexClientProfileAndGeoRewrites(t *tes
 	require.NotContains(t, upstream.lastReq.Header.Get("User-Agent"), "claude-cli")
 
 	// Verify upstream.lastBody directly from ForwardAsAnthropic: AnthropicToResponses
-	// emits bare {"type":"web_search"} (no user_location or environment_context metadata),
-	// and our route geo/timezone hooks run cleanly without leaking client geo or breaking
-	// the outbound Responses payload.
+	// preserves web_search user_location and rewriteCodexWebSearchUserLocationForRoute
+	// rewrites it to the active proxy exit geo/timezone without leaking client geo.
 	require.Equal(t, "web_search", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
-	require.False(t, gjson.GetBytes(upstream.lastBody, "tools.0.user_location").Exists())
+	require.Equal(t, "America/Los_Angeles", gjson.GetBytes(upstream.lastBody, "tools.0.user_location.timezone").String())
+	require.Equal(t, "San Jose", gjson.GetBytes(upstream.lastBody, "tools.0.user_location.city").String())
+	require.Equal(t, "California", gjson.GetBytes(upstream.lastBody, "tools.0.user_location.region").String())
+	require.Equal(t, "US", gjson.GetBytes(upstream.lastBody, "tools.0.user_location.country").String())
 	require.NotContains(t, string(upstream.lastBody), "Asia/Shanghai")
 	require.NotContains(t, string(upstream.lastBody), "Shanghai")
 }
@@ -453,4 +457,130 @@ func TestFetchCodexModelsManifest_OAuthAlignsVersionAndQueryWithAccountProfileUA
 	require.Equal(t, wantVersion, gotVersion)
 	require.Equal(t, "0.165.0-alpha.2", gotVersion)
 	require.Equal(t, "0.165.0", gotClientVersion, "query client_version must align with outbound User-Agent whole version")
+}
+
+func TestChatCompletionsAndProxyFailoverRoute_PreservesAndRewritesUserLocation(t *testing.T) {
+	t.Run("ChatCompletionsToResponses preserves tools and web_search_options user_location", func(t *testing.T) {
+		req1 := &apicompat.ChatCompletionsRequest{
+			Model: "gpt-5.4",
+			Messages: []apicompat.ChatMessage{
+				{Role: "user", Content: json.RawMessage(`"latest news"`)},
+			},
+			Tools: []apicompat.ChatTool{
+				{
+					Type:         "web_search",
+					UserLocation: json.RawMessage(`{"type":"approximate","city":"Shanghai","country":"CN","timezone":"Asia/Shanghai"}`),
+				},
+			},
+		}
+		resp1, err := apicompat.ChatCompletionsToResponses(req1)
+		require.NoError(t, err)
+		require.Len(t, resp1.Tools, 1)
+		require.Equal(t, "web_search", resp1.Tools[0].Type)
+		require.JSONEq(t, `{"type":"approximate","city":"Shanghai","country":"CN","timezone":"Asia/Shanghai"}`, string(resp1.Tools[0].UserLocation))
+
+		req2 := &apicompat.ChatCompletionsRequest{
+			Model: "gpt-5.4",
+			Messages: []apicompat.ChatMessage{
+				{Role: "user", Content: json.RawMessage(`"latest weather"`)},
+			},
+			WebSearchOptions: json.RawMessage(`{"search_context_size":"medium","user_location":{"type":"approximate","approximate":{"city":"Beijing","region":"Beijing","country":"CN","timezone":"Asia/Shanghai"}}}`),
+		}
+		resp2, err := apicompat.ChatCompletionsToResponses(req2)
+		require.NoError(t, err)
+		require.Len(t, resp2.Tools, 1)
+		require.Equal(t, "web_search", resp2.Tools[0].Type)
+		require.JSONEq(t, `{"type":"approximate","city":"Beijing","region":"Beijing","country":"CN","timezone":"Asia/Shanghai"}`, string(resp2.Tools[0].UserLocation))
+	})
+
+	t.Run("rewriteOpenAICodexRequestBodyForRoute re-aligns user_location on backup proxy route even after zstd compression", func(t *testing.T) {
+		primaryID := int64(46041)
+		primary := &Proxy{ID: primaryID, Protocol: "socks5h", Host: "sanjose-primary-4604.internal", Port: 1080}
+		backup := &Proxy{ID: 46042, Protocol: "socks5h", Host: "tokyo-backup-4604.internal", Port: 1080}
+		account := &Account{
+			ID:       4604,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			ProxyID:  &primaryID,
+			Proxy:    primary,
+			Extra: map[string]any{
+				codexWireTimezoneResolvedExtraKey:   "America/Los_Angeles",
+				codexWireTimezoneResolvedAtExtraKey: time.Now().UTC().Format(time.RFC3339),
+				codexWireLocationCityExtraKey:       "San Jose",
+				codexWireLocationRegionExtraKey:     "California",
+				codexWireLocationCountryExtraKey:    "US",
+			},
+		}
+		account.Extra[codexWireTimezoneResolvedProxyExtraKey] = codexWireTimezoneProxyTag(account)
+		backupRoute := openAIProxyRoute{
+			PrimaryProxyID: primary.ID,
+			EffectiveID:    backup.ID,
+			EffectiveProxy: backup,
+			ProxyURL:       backup.URL(),
+			IsFailover:     true,
+		}
+		backupTag := codexWireTimezoneProxyTag(backupRoute.accountView(account))
+		setCodexWireProxyGeoCache(backupTag, codexWireExit{
+			ip:       "203.0.113.88",
+			timezone: "Asia/Tokyo",
+			city:     "Tokyo",
+			region:   "Tokyo",
+			country:  "JP",
+		})
+		raw := []byte(`{"model":"gpt-5.4","tools":[{"type":"web_search","user_location":{"type":"approximate","city":"San Jose","region":"California","country":"US","timezone":"America/Los_Angeles"}}],"input":[]}`)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", bytes.NewReader(raw))
+		require.NoError(t, err)
+
+		// Snapshot uncompressed body before attempt 0, then simulate zstd mutation in place.
+		snapshot := snapshotUncompressedOpenAICodexBody(req, account)
+		require.Equal(t, raw, snapshot)
+		req.Header.Set("Content-Encoding", "zstd")
+		req.Body = io.NopCloser(bytes.NewReader([]byte("not-valid-json-zstd-bytes")))
+
+		rewrittenReq := rewriteOpenAICodexRequestBodyForRoute(req, account, backupRoute, snapshot)
+		gotBody, err := io.ReadAll(rewrittenReq.Body)
+		require.NoError(t, err)
+		require.Empty(t, rewrittenReq.Header.Get("Content-Encoding"), "rebuilt retry request must clear stale Content-Encoding")
+		require.Equal(t, int64(len(gotBody)), rewrittenReq.ContentLength)
+		require.Equal(t, "Asia/Tokyo", gjson.GetBytes(gotBody, "tools.0.user_location.timezone").String())
+		require.Equal(t, "Tokyo", gjson.GetBytes(gotBody, "tools.0.user_location.city").String())
+		require.Equal(t, "JP", gjson.GetBytes(gotBody, "tools.0.user_location.country").String())
+
+		// Verify WS ingress env target re-projection works even after metadata strip AND
+		// real json.Marshal history replay (which HTML-escapes "<" / ">" as \u003c / \u003e
+		// and shifts input[] indices while keeping prepended messages untouched).
+		wsRaw := []byte(`{"type":"response.create","input":[{"type":"message","role":"user","internal_chat_message_metadata_passthrough":{"create_time":1735689600,"content_item_kinds":["environments.environment_context"]},"content":[{"type":"input_text","text":"<environment_context>\n  <timezone>America/Los_Angeles</timezone>\n  <current_date>2024-12-31</current_date>\n</environment_context>"}]}]}`)
+		targets := extractCodexEnvironmentTargets(wsRaw)
+		require.Len(t, targets, 1)
+		stripped, err := sjson.DeleteBytes(wsRaw, "input.0.internal_chat_message_metadata_passthrough")
+		require.NoError(t, err)
+		var strippedItem map[string]any
+		require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(stripped, "input.0").Raw), &strippedItem))
+		replayedWithHistory, err := json.Marshal(map[string]any{
+			"type": "response.create",
+			"input": []any{
+				map[string]any{
+					"type": "message",
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "input_text", "text": "<environment_context>\n  <timezone>UTC</timezone>\n  <current_date>2020-01-01</current_date>\n</environment_context>"},
+					},
+				},
+				map[string]any{
+					"type": "message",
+					"role": "assistant",
+					"content": []any{
+						map[string]any{"type": "output_text", "text": "ack"},
+					},
+				},
+				strippedItem,
+			},
+		})
+		require.NoError(t, err)
+		require.Contains(t, string(replayedWithHistory), `\u003ctimezone\u003e`, "test must exercise real json.Marshal HTML escaping")
+		reprojected := rewriteCodexEnvironmentTargetsForRoute(account, backupRoute, replayedWithHistory, targets)
+		require.Contains(t, gjson.GetBytes(reprojected, "input.0.content.0.text").String(), "<timezone>UTC</timezone>", "unverified prepended history item must remain untouched")
+		require.Contains(t, gjson.GetBytes(reprojected, "input.2.content.0.text").String(), "<timezone>Asia/Tokyo</timezone>")
+		require.Contains(t, gjson.GetBytes(reprojected, "input.2.content.0.text").String(), "<current_date>2025-01-01</current_date>")
+	})
 }

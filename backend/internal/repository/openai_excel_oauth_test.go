@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -147,4 +148,36 @@ func TestOpenAIExcelOAuthClient_UsesChromeUTLSFingerprintOnHTTPS(t *testing.T) {
 	firstCipher := hello.CipherSuites[0]
 	require.True(t, firstCipher&0x0f0f == 0x0a0a && firstCipher>>8 == firstCipher&0xff,
 		"expected Chromium GREASE first cipher suite from uTLS, got 0x%04x", firstCipher)
+}
+
+func TestOpenAIExcelOAuthClient_RespectsConfiguredProxyInsteadOfBypassing(t *testing.T) {
+	var directHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"leaked_direct","refresh_token":"rt","expires_in":3600}`))
+	}))
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	svc := &openaiOAuthService{
+		tokenURL: srv.URL + "/oauth/token",
+		clientFactory: func(proxyURL, clientID, targetURL string) (*req.Client, error) {
+			opts := openAIOAuthReqClientOptions(proxyURL, clientID, targetURL)
+			require.False(t, opts.ForceHTTP2, "Excel OAuth must not force HTTP/2 because req/v3 EnableForceHTTP2 bypasses Transport.Proxy")
+			c, err := newReqClient(opts)
+			if err != nil {
+				return nil, err
+			}
+			c.GetTLSClientConfig().RootCAs = roots
+			return c, nil
+		},
+	}
+
+	// Unreachable proxy must fail the request instead of bypassing directly to the TLS server.
+	_, err := svc.RefreshTokenWithClientID(context.Background(), "rt_proxy", "http://127.0.0.1:1", openai.ExcelClientID)
+	require.Error(t, err)
+	require.Zero(t, directHits.Load(), "Excel OAuth must NEVER bypass configured proxy and dial target directly")
 }

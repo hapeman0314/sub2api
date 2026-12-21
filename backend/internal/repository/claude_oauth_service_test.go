@@ -1,6 +1,10 @@
 package repository
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"io"
@@ -547,4 +551,82 @@ func TestClaudeOAuthCreateWebReqClient_ImpersonatesChrome134AndSupportsProxiesAn
 	}
 	_, err = createClaudeAIWebReqClient("://invalid-proxy")
 	require.Error(t, err)
+}
+
+func TestClaudeOAuthService_AutoDecompressesGzipResponseWithExplicitAcceptEncoding(t *testing.T) {
+	cases := []struct {
+		name     string
+		encoding string
+		compress func(t *testing.T, payload []byte) []byte
+	}{
+		{
+			name:     "gzip",
+			encoding: "gzip",
+			compress: func(t *testing.T, payload []byte) []byte {
+				var buf bytes.Buffer
+				gw := gzip.NewWriter(&buf)
+				_, err := gw.Write(payload)
+				require.NoError(t, err)
+				require.NoError(t, gw.Close())
+				return buf.Bytes()
+			},
+		},
+		{
+			name:     "RFC 9110 zlib deflate",
+			encoding: "deflate",
+			compress: func(t *testing.T, payload []byte) []byte {
+				var buf bytes.Buffer
+				zw := zlib.NewWriter(&buf)
+				_, err := zw.Write(payload)
+				require.NoError(t, err)
+				require.NoError(t, zw.Close())
+				return buf.Bytes()
+			},
+		},
+		{
+			name:     "legacy raw RFC 1951 deflate",
+			encoding: "deflate",
+			compress: func(t *testing.T, payload []byte) []byte {
+				var buf bytes.Buffer
+				fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+				require.NoError(t, err)
+				_, err = fw.Write(payload)
+				require.NoError(t, err)
+				require.NoError(t, fw.Close())
+				return buf.Bytes()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var seenAcceptEncoding string
+			rawJSON, err := json.Marshal(oauth.TokenResponse{
+				AccessToken:  "decoded-access-" + tc.name,
+				TokenType:    "bearer",
+				ExpiresIn:    3600,
+				RefreshToken: "decoded-refresh-" + tc.name,
+			})
+			require.NoError(t, err)
+			compressed := tc.compress(t, rawJSON)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seenAcceptEncoding = r.Header.Get("Accept-Encoding")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", tc.encoding)
+				_, _ = w.Write(compressed)
+			}))
+			defer srv.Close()
+
+			svc, ok := NewClaudeOAuthClient().(*claudeOAuthService)
+			require.True(t, ok)
+			svc.tokenURL = srv.URL + "/v1/oauth/token"
+
+			resp, err := svc.RefreshToken(context.Background(), "rt-compressed", "")
+			require.NoError(t, err)
+			require.Equal(t, "gzip, deflate, br", seenAcceptEncoding)
+			require.Equal(t, "decoded-access-"+tc.name, resp.AccessToken)
+			require.Equal(t, "decoded-refresh-"+tc.name, resp.RefreshToken)
+		})
+	}
 }
