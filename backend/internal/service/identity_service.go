@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -64,9 +66,13 @@ func isAcceptableFingerprintUserAgent(ua string) bool {
 	if !fingerprintUserAgentPattern.MatchString(ua) {
 		return false
 	}
-	// 非 claude-cli 产品不做版本区间约束：形态合法即可，避免误伤其他合法客户端。
+	// IdentityService 仅用于 Claude OAuth 账号：非 claude-cli 产品或带 -3p 第三方标记的 UA
+	// 一旦持久化会把账号锁定为第三方身份并触发限流/降级，一律拒绝写入。
 	if extractProduct(ua) != claudeCLIUserAgentProduct {
-		return true
+		return false
+	}
+	if strings.Contains(strings.ToLower(ua), "-3p") {
+		return false
 	}
 	major, _, _, ok := parseUserAgentVersion(ua)
 	if !ok {
@@ -117,6 +123,19 @@ func floorClaudeCLIUserAgentVersion(ua string) (string, bool) {
 	return floored, true
 }
 
+type claudeDevicePersona struct {
+	os             string
+	arch           string
+	runtimeVersion string
+}
+
+var defaultClaudeDevicePersonas = []claudeDevicePersona{
+	{os: "MacOS", arch: "arm64", runtimeVersion: "v24.3.0"},
+	{os: "Linux", arch: "x64", runtimeVersion: "v24.3.0"},
+	{os: "Linux", arch: "arm64", runtimeVersion: "v24.3.0"},
+	{os: "Windows", arch: "x64", runtimeVersion: "v24.3.0"},
+}
+
 // defaultFingerprint 返回默认指纹值（当客户端未提供时使用）。
 // UserAgent 不能在包 init 时固化：必须在每次使用时经 EffectiveCLIVersion 现取，
 // 否则运行期同步到新版本后，新建账号会写入过期版本作为持久身份。
@@ -130,6 +149,24 @@ func defaultFingerprint() Fingerprint {
 		StainlessRuntime:        "node",
 		StainlessRuntimeVersion: "v24.3.0",
 	}
+}
+
+// defaultFingerprintForAccount 为不同账号按 accountID 确定性分配多样化的设备画像，
+// 避免所有账号共享完全一致的 Linux/arm64/v24.3.0 克隆指纹。
+func defaultFingerprintForAccount(accountID int64) Fingerprint {
+	df := defaultFingerprint()
+	if accountID <= 0 || len(defaultClaudeDevicePersonas) == 0 {
+		return df
+	}
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(accountID))
+	_, _ = h.Write(buf[:])
+	persona := defaultClaudeDevicePersonas[h.Sum64()%uint64(len(defaultClaudeDevicePersonas))]
+	df.StainlessOS = persona.os
+	df.StainlessArch = persona.arch
+	df.StainlessRuntimeVersion = persona.runtimeVersion
+	return df
 }
 
 // Fingerprint represents account fingerprint data
@@ -249,7 +286,7 @@ func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID 
 			"Rejected fingerprint user-agent for account %d: %q (malformed or implausible version)",
 			accountID, clientUA)
 	}
-	fp := s.createFingerprintFromHeaders(headers)
+	fp := s.createFingerprintFromHeadersForAccount(accountID, headers)
 
 	// 生成随机ClientID
 	fp.ClientID = generateClientID()
@@ -266,7 +303,12 @@ func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID 
 
 // createFingerprintFromHeaders 从请求头创建指纹
 func (s *IdentityService) createFingerprintFromHeaders(headers http.Header) *Fingerprint {
+	return s.createFingerprintFromHeadersForAccount(0, headers)
+}
+
+func (s *IdentityService) createFingerprintFromHeadersForAccount(accountID int64, headers http.Header) *Fingerprint {
 	fp := &Fingerprint{}
+	df := defaultFingerprintForAccount(accountID)
 
 	// 获取User-Agent：只接受形态合法且版本合理的值，否则回退默认指纹。
 	// 首次创建同样是持久化写入，必须与升级路径共用同一套校验。
@@ -275,11 +317,10 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header) *Fin
 		// 落库时同样不能低于运行期生效版本（EffectiveCLIVersion），否则新账号一开始就带着过旧的持久身份。
 		fp.UserAgent, _ = floorClaudeCLIUserAgentVersion(ua)
 	} else {
-		fp.UserAgent = defaultFingerprint().UserAgent
+		fp.UserAgent = df.UserAgent
 	}
 
-	// 获取x-stainless-*头，如果没有则使用默认值
-	df := defaultFingerprint()
+	// 获取x-stainless-*头，如果没有则使用账号级默认设备画像
 	fp.StainlessLang = getHeaderOrDefault(headers, "X-Stainless-Lang", df.StainlessLang)
 	fp.StainlessPackageVersion = getHeaderOrDefault(headers, "X-Stainless-Package-Version", df.StainlessPackageVersion)
 	fp.StainlessOS = getHeaderOrDefault(headers, "X-Stainless-OS", df.StainlessOS)

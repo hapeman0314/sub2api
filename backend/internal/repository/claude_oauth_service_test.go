@@ -461,7 +461,8 @@ func TestClaudeOAuthCreateReqClient_NoSecChUAAndUsesUTLS(t *testing.T) {
 
 	httpsProxy, err := createReqClient("https://127.0.0.1:8443")
 	require.NoError(t, err)
-	require.Nil(t, httpsProxy.GetTransport().DialTLSContext, "https proxy should use req native HTTPS proxy support")
+	require.NotNil(t, httpsProxy.GetTransport().DialTLSContext, "https proxy should use HTTPSProxyDialer uTLS")
+	require.NotNil(t, httpsProxy.GetTransport().Proxy)
 
 	_, err = createReqClient("://invalid-proxy")
 	require.Error(t, err)

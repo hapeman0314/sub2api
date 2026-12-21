@@ -105,11 +105,18 @@ func TestTLSFingerprintProfileService_ResolveOpenAITLSProfile(t *testing.T) {
 			ID:       9,
 			Platform: PlatformAnthropic,
 			Type:     AccountTypeOAuth,
-			Extra:    map[string]any{"enable_tls_fingerprint": true},
 		}
 		profile := svc.ResolveOpenAITLSProfile(anthropic)
-		require.NotNil(t, profile)
+		require.NotNil(t, profile, "anthropic oauth must enable TLS fingerprint by default")
 		require.Equal(t, tlsfingerprint.NodeJSDefaultProfile().Name, profile.Name)
+
+		anthropicOptOut := &Account{
+			ID:       90,
+			Platform: PlatformAnthropic,
+			Type:     AccountTypeOAuth,
+			Extra:    map[string]any{"enable_tls_fingerprint": false},
+		}
+		require.Nil(t, svc.ResolveOpenAITLSProfile(anthropicOptOut), "anthropic oauth explicit opt-out must disable TLS fingerprint")
 	})
 
 	t.Run("nil_receiver_safe_for_codex_default_and_opt_out", func(t *testing.T) {
