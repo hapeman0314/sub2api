@@ -52,6 +52,21 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 		}
 	}
 
+	client, err := newReqClient(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	evictSharedReqClientsIfOversized()
+	actual, _ := sharedReqClients.LoadOrStore(key, client)
+	if c, ok := actual.(*req.Client); ok {
+		return c, nil
+	}
+	return client, nil
+}
+
+// newReqClient constructs an uncached req.Client with the requested options.
+func newReqClient(opts reqClientOptions) (*req.Client, error) {
 	client := req.C().SetTimeout(opts.Timeout).SetCookieJar(nil)
 	if opts.ForceHTTP2 {
 		client = client.EnableForceHTTP2()
@@ -117,14 +132,7 @@ func getSharedReqClient(opts reqClientOptions) (*req.Client, error) {
 	} else if trimmed != "" {
 		client.SetProxyURL(trimmed)
 	}
-	client = instrumentReqClient(client)
-
-	evictSharedReqClientsIfOversized()
-	actual, _ := sharedReqClients.LoadOrStore(key, client)
-	if c, ok := actual.(*req.Client); ok {
-		return c, nil
-	}
-	return client, nil
+	return instrumentReqClient(client), nil
 }
 
 func evictSharedReqClientsIfOversized() {

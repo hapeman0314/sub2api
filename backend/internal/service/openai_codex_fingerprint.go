@@ -376,15 +376,9 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 	// Only rewrite alternate session headers if the client actually sent them;
 	// do not inject redundant session-id / thread-id / conversation_id headers
 	// alongside session_id (real codex-rs only sends session_id).
-	if strings.TrimSpace(h.Get("session-id")) != "" {
-		h.Set("session-id", ids.sessionID)
-	}
-	if strings.TrimSpace(h.Get("thread-id")) != "" {
-		h.Set("thread-id", ids.threadID)
-	}
-	if strings.TrimSpace(h.Get("conversation_id")) != "" {
-		h.Set("conversation_id", ids.sessionID)
-	}
+	rewriteHeaderIfPresent(h, "session-id", ids.sessionID)
+	rewriteHeaderIfPresent(h, "thread-id", ids.threadID)
+	rewriteHeaderIfPresent(h, "conversation_id", ids.sessionID)
 
 	rewriteCodexTurnMetadataFields(h, map[string]any{
 		"installation_id":         ids.installationID,
@@ -394,6 +388,26 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 		"window_id":               ids.windowID,
 		"turn_started_at_unix_ms": ids.turnStartedAtUnixMs,
 	})
+}
+
+// rewriteHeaderIfPresent rewrites key to value when any non-empty value exists
+// across all header entries (preventing empty-first multi-value bypass such as
+// ["", "raw"]), and deletes blank-only entries so they are never forwarded.
+func rewriteHeaderIfPresent(h http.Header, key, value string) {
+	if h == nil {
+		return
+	}
+	values := h.Values(key)
+	if len(values) == 0 {
+		return
+	}
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			h.Set(key, value)
+			return
+		}
+	}
+	h.Del(key)
 }
 
 // rewriteCodexTurnMetadataFields 解析 x-codex-turn-metadata 头中的 JSON，

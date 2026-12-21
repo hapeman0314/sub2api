@@ -511,4 +511,18 @@ func TestTLSUpstream_CodexH2DisablesAggressiveIdlePing(t *testing.T) {
 	require.Equal(t, codexHTTP2HeaderOrder, h2rt.headerOrder)
 	require.Equal(t, time.Duration(0), h2rt.h2ReadIdleTimeout, "Codex uTLS H2 must not emit periodic idle PING frames")
 	require.GreaterOrEqual(t, openAIHTTP2ReadIdleTimeout, 60*time.Second, "plain OpenAI H2 idle PING cadence must be relaxed from 15s")
+
+	// Non-Codex H2 profiles (e.g., Node.js/Claude) must retain their 15s keepalive cadence.
+	nonCodexProfile := tlsfingerprint.NodeJSDefaultProfile()
+	nonCodexProfile.ALPNProtocols = []string{"h2", "http/1.1"}
+	nonCodexRT, err := buildUpstreamTransportWithTLSFingerprint(poolSettings{
+		idleConnTimeout: 90 * time.Second,
+	}, nil, nonCodexProfile)
+	require.NoError(t, err)
+	nonCodexH2, ok := nonCodexRT.(*tlsFingerprintH2RoundTripper)
+	require.True(t, ok)
+	defer nonCodexH2.CloseIdleConnections()
+
+	require.Nil(t, nonCodexH2.headerOrder)
+	require.Equal(t, 15*time.Second, nonCodexH2.h2ReadIdleTimeout, "non-Codex TLS H2 profiles must keep 15s ReadIdleTimeout unchanged")
 }

@@ -252,6 +252,18 @@ func TestApplyCodexFingerprintHeaders_SessionMode(t *testing.T) {
 	assert.Equal(t, convergedThread, hWithPassthrough.Get("thread-id"))
 	assert.Equal(t, convergedSession, hWithPassthrough.Get("conversation_id"))
 
+	// 多值头（首项为空如 ["", "raw"]）也必须被收敛，纯空白头必须被清除
+	hMulti := http.Header{}
+	hMulti.Add("session-id", "")
+	hMulti.Add("session-id", "raw-leaked-session")
+	hMulti.Add("thread-id", "  ")
+	hMulti.Add("thread-id", "raw-leaked-thread")
+	hMulti.Add("conversation_id", "   ")
+	applyCodexFingerprintHeaders(hMulti, ids)
+	assert.Equal(t, []string{convergedSession}, hMulti.Values("session-id"))
+	assert.Equal(t, []string{convergedThread}, hMulti.Values("thread-id"))
+	assert.Empty(t, hMulti.Values("conversation_id"), "blank-only alternate session header must be stripped")
+
 	var meta map[string]any
 	require.NoError(t, json.Unmarshal([]byte(h.Get("x-codex-turn-metadata")), &meta))
 	assert.Equal(t, convergedInstall, meta["installation_id"])

@@ -83,6 +83,9 @@ const (
 	// 同时仍能在代理/NAT 静默断连进入分钟级 TCP 重传超时前剔除死连接。
 	openAIHTTP2ReadIdleTimeout = 60 * time.Second
 	openAIHTTP2PingTimeout     = 15 * time.Second
+	// 非 Codex 的 TLS 指纹 H2 预设（如 Node.js/Claude）维持原有 15s 空闲 PING 探测。
+	tlsFingerprintDefaultHTTP2ReadIdleTimeout = 15 * time.Second
+	tlsFingerprintDefaultHTTP2PingTimeout     = 15 * time.Second
 	// 长流 HTTP/2 连接健康探测：池化连接被代理/NAT
 	// 静默掐断会成为“死连接”（两端都以为存活），请求落上去会挂到 TCP 重传超时
 	// （分钟级）。Go 的 http2.Transport 默认 ReadIdleTimeout=0（不发健康 PING），
@@ -1836,9 +1839,9 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 	// uTLS profiles and rely on IdleConnTimeout so we never emit a fixed Go PING cadence.
 	var h2ReadIdleTimeout time.Duration
 	if !isCodexRustlsTLSProfile(profile) {
-		h2ReadIdleTimeout = openAIHTTP2ReadIdleTimeout
+		h2ReadIdleTimeout = tlsFingerprintDefaultHTTP2ReadIdleTimeout
 		h2Transport.SetHTTP2ReadIdleTimeout(h2ReadIdleTimeout).
-			SetHTTP2PingTimeout(openAIHTTP2PingTimeout)
+			SetHTTP2PingTimeout(tlsFingerprintDefaultHTTP2PingTimeout)
 	}
 	pseudoHeaderOrder := applyHTTP2FingerprintForProfile(h2Transport, profile)
 	headerOrder := codexHTTP2HeaderOrderForProfile(profile)

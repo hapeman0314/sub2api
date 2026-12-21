@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,20 +112,25 @@ func TestOpenAIExcelOAuthClient_UsesChromeUTLSFingerprintOnHTTPS(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 
-	client, err := createOpenAIOAuthReqClient("", openai.ExcelClientID, srv.URL+"/oauth/token?unified=true")
+	importCheckClient, err := createOpenAIOAuthReqClient("", openai.ExcelClientID, srv.URL+"/oauth/token?unified=true")
 	require.NoError(t, err)
-	require.NotNil(t, client.GetTransport().TLSHandshakeContext, "Excel OAuth client must configure uTLS browser handshake instead of Go stdlib crypto/tls")
+	require.NotNil(t, importCheckClient.GetTransport().TLSHandshakeContext, "Excel OAuth client must configure uTLS browser handshake instead of Go stdlib crypto/tls")
 
-	// Configure trust for the local test cert on an isolated clone-equivalent client using the same helper path.
+	// Build an uncached private client using the exact production options so we
+	// never mutate RootCAs on a globally shared req.Client.
 	roots := x509.NewCertPool()
 	roots.AddCert(leafCert)
-	origRoots := client.GetTLSClientConfig().RootCAs
-	client.GetTLSClientConfig().RootCAs = roots
-	t.Cleanup(func() {
-		client.GetTLSClientConfig().RootCAs = origRoots
-	})
-
-	svc := &openaiOAuthService{tokenURL: srv.URL + "/oauth/token"}
+	svc := &openaiOAuthService{
+		tokenURL: srv.URL + "/oauth/token",
+		clientFactory: func(proxyURL, clientID, targetURL string) (*req.Client, error) {
+			c, err := newReqClient(openAIOAuthReqClientOptions(proxyURL, clientID, targetURL))
+			if err != nil {
+				return nil, err
+			}
+			c.GetTLSClientConfig().RootCAs = roots
+			return c, nil
+		},
+	}
 	resp, err := svc.RefreshTokenWithClientID(context.Background(), "rt_tls_old", "", openai.ExcelClientID)
 	require.NoError(t, err)
 	require.Equal(t, "at_tls", resp.AccessToken)

@@ -238,8 +238,14 @@ func TestOpenAIWSV2Passthrough_AppliesCodexFingerprintModeAcrossTurnsAndDialAcco
 
 	headerTurnMeta := gotHeaders.Get("x-codex-turn-metadata")
 	turn1BodyMeta := gjson.GetBytes(written[0], "client_metadata.x-codex-turn-metadata").String()
-	require.Equal(t, gjson.Get(headerTurnMeta, "turn_id").String(), gjson.Get(turn1BodyMeta, "turn_id").String())
-	require.Equal(t, gjson.Get(headerTurnMeta, "turn_started_at_unix_ms").Int(), gjson.Get(turn1BodyMeta, "turn_started_at_unix_ms").Int())
+	headerTurnID := gjson.Get(headerTurnMeta, "turn_id").String()
+	turn1TurnID := gjson.Get(turn1BodyMeta, "turn_id").String()
+	headerTurnStarted := gjson.Get(headerTurnMeta, "turn_started_at_unix_ms").Int()
+	turn1TurnStarted := gjson.Get(turn1BodyMeta, "turn_started_at_unix_ms").Int()
+	require.NotEmpty(t, headerTurnID)
+	require.Greater(t, headerTurnStarted, int64(0))
+	require.Equal(t, headerTurnID, turn1TurnID)
+	require.Equal(t, headerTurnStarted, turn1TurnStarted)
 	require.Equal(t, "seatbelt", gjson.Get(turn1BodyMeta, "sandbox").String())
 
 	// Turn 2 body converges to same install/session/thread with a fresh turn_id.
@@ -247,7 +253,9 @@ func TestOpenAIWSV2Passthrough_AppliesCodexFingerprintModeAcrossTurnsAndDialAcco
 	require.Equal(t, wantSession, gjson.GetBytes(written[1], "client_metadata.session_id").String())
 	require.Equal(t, wantThread, gjson.GetBytes(written[1], "client_metadata.thread_id").String())
 	turn2BodyMeta := gjson.GetBytes(written[1], "client_metadata.x-codex-turn-metadata").String()
-	require.NotEqual(t, gjson.Get(turn1BodyMeta, "turn_id").String(), gjson.Get(turn2BodyMeta, "turn_id").String())
+	turn2TurnID := gjson.Get(turn2BodyMeta, "turn_id").String()
+	require.NotEmpty(t, turn2TurnID)
+	require.NotEqual(t, turn1TurnID, turn2TurnID)
 }
 
 func TestOpenAIWSV2Passthrough_OffModeClearsStaleFingerprintAndPreservesPassthrough(t *testing.T) {
@@ -277,8 +285,18 @@ func TestOpenAIWSV2Passthrough_OffModeClearsStaleFingerprintAndPreservesPassthro
 	gotHeaders, _, written := runWSPassthroughFingerprintTest(t, account, staleIDs, [][]byte{frame1})
 	require.Len(t, written, 1)
 
+	// In off mode, stale fingerprint IDs from a prior account are cleared, no
+	// fingerprint convergence IDs are injected, and normal account-scoped
+	// passthrough values for prompt_cache_key / client_metadata.session_id /
+	// session-id remain intact.
+	expectedBodySession := scopeCodexAccountIdentityValue(account, 0, "session", "body-sess-off")
+	expectedHeaderSession := scopeCodexAccountIdentityValue(account, 0, "session", "client-ws-session-1")
 	require.Empty(t, gotHeaders.Get("x-codex-installation-id"), "off mode must clear stale staged fingerprint IDs")
+	require.Empty(t, gotHeaders.Get("x-codex-window-id"))
 	require.NotEqual(t, staleIDs.sessionID, gotHeaders.Get("session_id"))
+	require.Equal(t, expectedHeaderSession, gotHeaders.Get("session-id"))
+	require.Equal(t, expectedBodySession, gjson.GetBytes(written[0], "prompt_cache_key").String())
+	require.Equal(t, expectedBodySession, gjson.GetBytes(written[0], "client_metadata.session_id").String())
 	require.False(t, gjson.GetBytes(written[0], "client_metadata.x-codex-installation-id").Exists())
 }
 
@@ -344,17 +362,14 @@ func TestForwardAsAnthropic_HonorsAccountCodexClientProfileAndGeoRewrites(t *tes
 	require.Equal(t, wantVersion, upstream.lastReq.Header.Get("Version"))
 	require.NotContains(t, upstream.lastReq.Header.Get("User-Agent"), "claude-cli")
 
-	// Verify no stale client geo leaks on /v1/messages -> Codex OAuth, and verify the
-	// route geo rewriter aligns web_search user_location for the same account+route.
+	// Verify upstream.lastBody directly from ForwardAsAnthropic: AnthropicToResponses
+	// emits bare {"type":"web_search"} (no user_location or environment_context metadata),
+	// and our route geo/timezone hooks run cleanly without leaking client geo or breaking
+	// the outbound Responses payload.
 	require.Equal(t, "web_search", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "tools.0.user_location").Exists())
 	require.NotContains(t, string(upstream.lastBody), "Asia/Shanghai")
-	geoAligned := rewriteCodexWebSearchUserLocationForRoute(
-		account,
-		defaultOpenAIProxyRoute(account),
-		[]byte(`{"tools":[{"type":"web_search","user_location":{"type":"approximate","city":"Shanghai","region":"Shanghai","country":"CN","timezone":"Asia/Shanghai"}}]}`),
-	)
-	require.Equal(t, "America/Los_Angeles", gjson.GetBytes(geoAligned, "tools.0.user_location.timezone").String())
-	require.Equal(t, "US", gjson.GetBytes(geoAligned, "tools.0.user_location.country").String())
+	require.NotContains(t, string(upstream.lastBody), "Shanghai")
 }
 
 func TestBuildUpstreamRequest_CompatMessagesBridgeEnforcesIdentityWithoutLeakingCallerUA(t *testing.T) {
