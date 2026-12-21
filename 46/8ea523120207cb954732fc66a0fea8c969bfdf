@@ -1,0 +1,52 @@
+backend/internal/repository/openai_excel_oauth_test.go
+  h_fd85d35ad73d3a 16,24,40-41,50-51
+backend/internal/repository/openai_oauth_service.go
+  h_fd85d35ad73d3a 17-18,72-73,130-131
+backend/internal/repository/req_client_pool.go
+  h_fd85d35ad73d3a 25,28-29,54,64,108,116-136,156-159,168-173,178,186-191,197
+backend/internal/repository/req_client_pool_test.go
+  h_fd85d35ad73d3a 359-404
+backend/internal/service/dubias_probe_service.go
+  h_fd85d35ad73d3a 432,719-752,1499,1602-1607
+backend/internal/service/dubias_probe_service_test.go
+  h_fd85d35ad73d3a 1260-1325
+backend/internal/service/openai_codex_transform.go
+  h_fd85d35ad73d3a 157-162,1147,1166
+backend/internal/service/openai_codex_transform_test.go
+  h_fd85d35ad73d3a 1068,1171
+backend/internal/service/openai_compat_model_test.go
+  h_fd85d35ad73d3a 690-691,737-738,792-793,898-899,1066-1067,1456-1457,2347-2348
+backend/internal/service/openai_excel_bps.go
+  h_fd85d35ad73d3a 76-77,90,92
+backend/internal/service/openai_excel_bps_test.go
+  h_fd85d35ad73d3a 200-202
+backend/internal/service/openai_gateway_forward.go
+  h_fd85d35ad73d3a 343
+backend/internal/service/openai_messages_bridge.go
+  h_fd85d35ad73d3a 16,26
+backend/internal/service/openai_messages_todo_guard.go
+  h_fd85d35ad73d3a 4,12-14,17-31,41,82
+backend/internal/service/openai_siwc_history_test.go
+  h_fd85d35ad73d3a 46-47
+backend/internal/service/openai_siwc_transport.go
+  h_fd85d35ad73d3a 19-20,49
+backend/internal/service/openai_ws_client.go
+  h_fd85d35ad73d3a 134,208,265
+backend/internal/service/openai_ws_client_test.go
+  h_fd85d35ad73d3a 393-448
+frontend/src/components/admin/account/__tests__/AccountDubiasProbeModal.spec.ts
+  h_fd85d35ad73d3a 275,325
+frontend/src/utils/dubiasProbe.ts
+  h_fd85d35ad73d3a 35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "468ea523120207cb954732fc66a0fea8c969bfdf",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
