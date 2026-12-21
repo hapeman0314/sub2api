@@ -357,11 +357,20 @@ func TestAccountTestService_ClaudeOAuth_ReusesCachedFingerprintAndBilling(t *tes
 		Extra:       map[string]any{"account_uuid": "acc-uuid-705"},
 	}
 
-	upstream := &anthropicHTTPUpstreamRecorder{resp: adaptiveCNAnthropicTestResponse()}
+	upstream := &anthropicHTTPUpstreamRecorder{
+		resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"anthropic ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")),
+		},
+	}
 	svc := &AccountTestService{cfg: &config.Config{}, httpUpstream: upstream}
 	svc.SetIdentityService(NewIdentityService(&stubIdentityCache{fingerprint: cachedFP}))
 
-	c, rec := newTestContext()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/705/test", nil)
 	require.NoError(t, svc.applyClaudeAccountTestHeaders(nil, account, "oauth-test-token", "claude-sonnet-4-6"))
 	require.NoError(t, svc.testClaudeAccountConnection(c, account, "claude-sonnet-4-6"))
 	require.Contains(t, rec.Body.String(), `"success":true`)
