@@ -1,0 +1,24 @@
+backend/internal/repository/claude_usage_service.go
+  h_fd85d35ad73d3a 9,45-49
+backend/internal/service/account_test_service.go
+  h_fd85d35ad73d3a 505-507,509
+backend/internal/service/claude_hardening_test.go
+  h_fd85d35ad73d3a 289,365,513-515
+backend/internal/service/claude_reset_credits.go
+  h_fd85d35ad73d3a 98-104,108,114-115,117-120,143-164,166,168,170-172
+backend/internal/service/claude_reset_credits_test.go
+  h_fd85d35ad73d3a 33-35
+backend/internal/service/claude_reset_redeem_test.go
+  h_fd85d35ad73d3a 89-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ba79857ab6da559e7b419f4284b62a169ee80a05",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
