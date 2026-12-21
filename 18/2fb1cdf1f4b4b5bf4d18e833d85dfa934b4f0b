@@ -1,0 +1,38 @@
+backend/internal/repository/claude_oauth_service.go
+  h_fd85d35ad73d3a 22-23,55-59,140,290
+backend/internal/repository/claude_oauth_service_test.go
+  h_fd85d35ad73d3a 464-465
+backend/internal/repository/claude_usage_service.go
+  h_fd85d35ad73d3a 11,14,61-62,70-76
+backend/internal/repository/claude_usage_service_test.go
+  h_fd85d35ad73d3a 12,36,45,69-70
+backend/internal/service/account.go
+  h_fd85d35ad73d3a 2822,2828-2832,2835
+backend/internal/service/claude_reset_credits.go
+  h_fd85d35ad73d3a 9,15-16,90,94-120
+backend/internal/service/gateway_claude_oauth_body.go
+  h_fd85d35ad73d3a 919,921-923,945-958,961,963-979,982
+backend/internal/service/gateway_count_tokens.go
+  h_fd85d35ad73d3a 606-614,646-648,650
+backend/internal/service/gateway_prompt_test.go
+  h_fd85d35ad73d3a 420-422
+backend/internal/service/gateway_upstream_request.go
+  h_fd85d35ad73d3a 237-239,241
+backend/internal/service/identity_service.go
+  h_fd85d35ad73d3a 7,10,69-70,72-75,126-138,154-171,289,306-309,311,320,323
+backend/internal/service/identity_service_user_agent_validation_test.go
+  h_fd85d35ad73d3a 62-63
+backend/internal/service/tls_fingerprint_profile_service_test.go
+  h_fd85d35ad73d3a 110,112-119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "182fb1cdf1f4b4b5bf4d18e833d85dfa934b4f0b",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
