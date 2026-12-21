@@ -111,9 +111,9 @@ func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeToken
 		if err != nil {
 			return nil, err
 		}
-		now := time.Now()
 		var evicted *http.Client
 		clientMu.Lock()
+		now := time.Now()
 		entry, ok := clients[trimmedProxy]
 		if ok {
 			entry.lastUsed = now
@@ -143,13 +143,15 @@ func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeToken
 			if len(clients) >= maxClaudeResetClients {
 				var oldestKey string
 				var oldestTime time.Time
+				hasOldest := false
 				for k, v := range clients {
-					if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+					if !hasOldest || v.lastUsed.Before(oldestTime) {
 						oldestKey = k
 						oldestTime = v.lastUsed
+						hasOldest = true
 					}
 				}
-				if oldestKey != "" {
+				if hasOldest {
 					evicted = clients[oldestKey].client
 					delete(clients, oldestKey)
 				}
