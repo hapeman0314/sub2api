@@ -1,0 +1,22 @@
+backend/internal/repository/http_upstream_test.go
+  h_fd85d35ad73d3a 105,107-109,111-122
+backend/internal/service/openai_agent_identity.go
+  h_fd85d35ad73d3a 184,188,203
+backend/internal/service/openai_codex_pat_service.go
+  h_fd85d35ad73d3a 8,14,17-60,92,96
+frontend/src/components/account/CreateAccountModal.vue
+  h_fd85d35ad73d3a 5542,6410,8154,8160-8161,8281,8287-8288
+frontend/src/components/account/EditAccountModal.vue
+  h_fd85d35ad73d3a 6192,6195-6199,7043,7052
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6ea67bee66a9125306cb05bd41de7d00ba84e204",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
