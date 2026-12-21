@@ -390,3 +390,59 @@ func TestCoderOpenAIWSClientDialer_ProxiedWSSUsesRustlsUTLSThroughHTTPConnectPro
 	require.Equal(t, []string{"http/1.1"}, hello.SupportedProtos, "proxied WS handshake must advertise http/1.1 ALPN only")
 	require.Equal(t, tlsfingerprint.CodexWSRustlsProfile().CipherSuites, hello.CipherSuites, "proxied WS handshake must use rustls cipher suites instead of stdlib crypto/tls")
 }
+
+func TestCoderOpenAIWSClientDialer_WSSHandshakeOmitsDeflateAndAcceptEncoding(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		headers http.Header
+	)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		headers = r.Header.Clone()
+		mu.Unlock()
+		wsConn, err := coderws.Accept(w, r, &coderws.AcceptOptions{
+			CompressionMode: coderws.CompressionContextTakeover,
+		})
+		if err != nil {
+			return
+		}
+		defer func() { _ = wsConn.CloseNow() }()
+		msgType, payload, err := wsConn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = wsConn.Write(r.Context(), msgType, payload)
+	}))
+	defer srv.Close()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(srv.Certificate())
+
+	profile := tlsfingerprint.CodexWSRustlsProfile()
+	profile.RootCAs = certPool
+
+	dialer := &coderOpenAIWSClientDialer{
+		proxyClients: make(map[string]*openAIWSProxyClientEntry),
+		tlsProfile:   profile,
+	}
+
+	wssURL := "wss://" + strings.TrimPrefix(srv.URL, "https://")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, _, _, err := dialer.Dial(ctx, wssURL, http.Header{"User-Agent": {"codex_cli_rs/0.146.0"}}, "")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	require.NoError(t, conn.WriteJSON(ctx, map[string]string{"type": "ping"}))
+	got, err := conn.ReadMessage(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"ping"}`, string(got))
+
+	mu.Lock()
+	captured := headers
+	mu.Unlock()
+	require.Empty(t, captured.Get("Sec-WebSocket-Extensions"), "Codex WS handshake must not advertise permessage-deflate")
+	require.Empty(t, captured.Get("Accept-Encoding"), "WS GET Upgrade must not carry Go auto-injected Accept-Encoding: gzip")
+}

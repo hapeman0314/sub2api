@@ -73,6 +73,8 @@ func newExcelBPSRequest(ctx context.Context, body []byte, token, accountID strin
 	return newExcelBPSRequestTo(ctx, basispoints.ResponsesURL, "text/event-stream", body, token, accountID)
 }
 
+const excelBPSDefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
+
 func newExcelBPSRequestTo(ctx context.Context, targetURL, accept string, body []byte, token, accountID string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -85,8 +87,9 @@ func newExcelBPSRequestTo(ctx context.Context, targetURL, accept string, body []
 		"X-Basispoints-Auth-Mode": {"chatgpt"},
 		"Content-Type":            {"application/json"},
 		"Accept":                  {accept},
+		"Accept-Language":         {"en-US,en;q=0.9"},
 		"Origin":                  {"https://bps.openai.com"},
-		"User-Agent":              {"Mozilla/5.0"},
+		"User-Agent":              {excelBPSDefaultUserAgent},
 		"X-Openai-Internal-Basispoints-Client-Product":       {"basispoints-excel-plugin"},
 		"X-Openai-Internal-Basispoints-Client-Agent-Profile": {"excel"},
 	}

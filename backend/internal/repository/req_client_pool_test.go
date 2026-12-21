@@ -356,3 +356,49 @@ func TestCreateCodexBackendReqClient_DirectIgnoresEnvProxy(t *testing.T) {
 	require.NotNil(t, client.GetTransport().DialTLSContext)
 	require.Nil(t, client.GetTransport().Proxy, "direct Codex client must clear http.ProxyFromEnvironment so env proxies never bypass uTLS")
 }
+
+func TestGetSharedReqClient_DisablesCookieJarAndIsolatesAccounts(t *testing.T) {
+	sharedReqClients = sync.Map{}
+	t.Cleanup(func() { sharedReqClients = sync.Map{} })
+
+	var receivedCookies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedCookies = append(receivedCookies, r.Header.Get("Cookie"))
+		http.SetCookie(w, &http.Cookie{Name: "__cf_bm", Value: "leaked_token"})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name        string
+		impersonate bool
+	}{
+		{name: "standard", impersonate: false},
+		{name: "firefox_impersonate", impersonate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receivedCookies = nil
+			client, err := getSharedReqClient(reqClientOptions{
+				Timeout:     5 * time.Second,
+				Impersonate: tc.impersonate,
+			})
+			require.NoError(t, err)
+			require.Nil(t, client.GetClient().Jar, "shared req client must disable CookieJar to prevent cross-account cookie leakage")
+
+			_, err = client.R().Get(srv.URL)
+			require.NoError(t, err)
+			_, err = client.R().Get(srv.URL)
+			require.NoError(t, err)
+			require.Equal(t, []string{"", ""}, receivedCookies, "cookies set by upstream must not be echoed on subsequent requests")
+		})
+	}
+
+	acct1A, err := CreateCodexBackendReqClientForAccount(101, "")
+	require.NoError(t, err)
+	acct1B, err := CreateCodexBackendReqClientForAccount(101, "")
+	require.NoError(t, err)
+	acct2, err := CreateCodexBackendReqClientForAccount(202, "")
+	require.NoError(t, err)
+	require.Same(t, acct1A, acct1B)
+	require.NotSame(t, acct1A, acct2, "distinct accounts must use isolated req clients")
+}

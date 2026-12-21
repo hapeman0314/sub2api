@@ -14,6 +14,8 @@ import (
 	"github.com/imroc/req/v3"
 )
 
+const openaiExcelOAuthUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
+
 // NewOpenAIOAuthClient creates a new OpenAI OAuth client
 func NewOpenAIOAuthClient() service.OpenAIOAuthClient {
 	return &openaiOAuthService{tokenURL: openai.TokenURL}
@@ -67,6 +69,8 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 	if clientID != openai.ExcelClientID {
 		authUA, authOriginator := service.CodexCanonicalAuthIdentity()
 		request.SetHeader("User-Agent", authUA).SetHeader("originator", authOriginator)
+	} else {
+		request.SetHeader("User-Agent", openaiExcelOAuthUserAgent).SetHeader("Accept-Language", "en-US,en;q=0.9")
 	}
 	resp, err := request.Post(s.tokenURLForClient(clientID))
 
@@ -123,6 +127,8 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 	if clientID != openai.ExcelClientID {
 		authUA, authOriginator := service.CodexCanonicalAuthIdentity()
 		request.SetHeader("User-Agent", authUA).SetHeader("originator", authOriginator)
+	} else {
+		request.SetHeader("User-Agent", openaiExcelOAuthUserAgent).SetHeader("Accept-Language", "en-US,en;q=0.9")
 	}
 	resp, err := request.Post(s.tokenURLForClient(clientID))
 
