@@ -1,0 +1,14 @@
+backend/internal/service/claude_reset_credits.go
+  h_fd85d35ad73d3a 116,146,148,151,154
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1eaaf09ed71b8e5a7671608e436e3e304fdd0ec4",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
