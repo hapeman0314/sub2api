@@ -1,0 +1,16 @@
+backend/internal/repository/req_client_pool_test.go
+  h_fd85d35ad73d3a 405,407,409
+backend/internal/service/claude_hardening_test.go
+  h_fd85d35ad73d3a 360-366,370-373
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6d9f53699db1cb34a1854a10f78d9f62c98b0374",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
