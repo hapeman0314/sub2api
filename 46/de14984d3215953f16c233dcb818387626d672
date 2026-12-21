@@ -1,0 +1,68 @@
+backend/internal/handler/admin/account_handler.go
+  h_fd85d35ad73d3a 1479
+backend/internal/handler/admin/openai_oauth_handler.go
+  h_fd85d35ad73d3a 34,36,320,390-391
+backend/internal/pkg/apicompat/anthropic_to_responses.go
+  h_fd85d35ad73d3a 505
+backend/internal/pkg/apicompat/chatcompletions_to_responses.go
+  h_fd85d35ad73d3a 4,98-105,543-546,656-698
+backend/internal/pkg/apicompat/types.go
+  h_fd85d35ad73d3a 129,475-477,903-905
+backend/internal/repository/claude_oauth_service.go
+  h_fd85d35ad73d3a 26,304,331-343,353,392-404
+backend/internal/repository/claude_oauth_service_test.go
+  h_fd85d35ad73d3a 4-7,555-632
+backend/internal/repository/http_upstream.go
+  h_fd85d35ad73d3a 8,1929,1957-2006
+backend/internal/repository/http_upstream_tls_h2_test.go
+  h_fd85d35ad73d3a 6-7,531-621
+backend/internal/repository/openai_excel_oauth_test.go
+  h_fd85d35ad73d3a 10,152-183
+backend/internal/repository/openai_oauth_service.go
+  h_fd85d35ad73d3a 178-180,184
+backend/internal/service/claude_hardening_test.go
+  h_fd85d35ad73d3a 545-715
+backend/internal/service/crs_sync_service.go
+  h_fd85d35ad73d3a 691-692,1423-1427,1465-1473
+backend/internal/service/gateway_anthropic_apikey_passthrough_test.go
+  h_fd85d35ad73d3a 939-941,947-950,952-953
+backend/internal/service/gateway_claude_oauth_body.go
+  h_fd85d35ad73d3a 900-929,932-936,938-939,946-950,953-956,958-961,963,965,973-977,981-1012,1014-1015,1020,1028,1033,1036-1045,1052-1055,1058
+backend/internal/service/gateway_forward.go
+  h_fd85d35ad73d3a 261-265,276
+backend/internal/service/gateway_prompt_test.go
+  h_fd85d35ad73d3a 493-496
+backend/internal/service/gateway_upstream_request.go
+  h_fd85d35ad73d3a 720
+backend/internal/service/openai_codex_wire_timezone.go
+  h_fd85d35ad73d3a 4,7,267-391,415-417,426-427,440,446-456,458
+backend/internal/service/openai_gateway_count_tokens.go
+  h_fd85d35ad73d3a 166,317,319-320
+backend/internal/service/openai_gateway_count_tokens_test.go
+  h_fd85d35ad73d3a 203-263
+backend/internal/service/openai_oauth_service.go
+  h_fd85d35ad73d3a 7,10,49-78,364-375,383-386,437-530,561,563,566,574-575,581,583-584,594,607-608,610,612,616-675
+backend/internal/service/openai_oauth_service_refresh_test.go
+  h_fd85d35ad73d3a 8,30,39,262,265-451
+backend/internal/service/openai_p1_hardening_test.go
+  h_fd85d35ad73d3a 16,21,368-369,371-374,461-586
+backend/internal/service/openai_plugin_transport.go
+  h_fd85d35ad73d3a 4,186-187,241,247-290
+backend/internal/service/openai_ws_forwarder_ingress.go
+  h_fd85d35ad73d3a 219,299-302,304-309,1321-1324
+backend/internal/service/openai_ws_pool.go
+  h_fd85d35ad73d3a 96,2136-2138,2403
+backend/internal/service/openai_ws_pool_test.go
+  h_fd85d35ad73d3a 2882-2985
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "46de14984d3215953f16c233dcb818387626d672",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
