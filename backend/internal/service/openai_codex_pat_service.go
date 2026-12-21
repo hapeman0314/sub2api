@@ -5,12 +5,58 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 )
+
+func newCodexAuthUTLSHTTPClient(proxyURL string, timeout, responseHeaderTimeout time.Duration) (*http.Client, func(), error) {
+	var parsedProxy *url.URL
+	if trimmed := strings.TrimSpace(proxyURL); trimmed != "" {
+		var err error
+		parsedProxy, err = url.Parse(trimmed)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		if parsedProxy.Scheme == "" || parsedProxy.Host == "" {
+			return nil, func() {}, infraerrors.New(http.StatusBadRequest, "INVALID_PROXY_URL", "invalid proxy url")
+		}
+	}
+	dialTLS, err := tlsfingerprint.NewDialTLSContext(tlsfingerprint.CodexRustlsProfile(), parsedProxy)
+	if err != nil {
+		// Unsupported proxy scheme: fall back to standard httpclient without bypassing the proxy.
+		client, fallbackErr := httpclient.GetClient(httpclient.Options{
+			ProxyURL:              proxyURL,
+			Timeout:               timeout,
+			ResponseHeaderTimeout: responseHeaderTimeout,
+		})
+		return client, func() {}, fallbackErr
+	}
+	tr := &http.Transport{
+		DialTLSContext:        dialTLS,
+		ForceAttemptHTTP2:     false,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		DisableKeepAlives:     true,
+	}
+	if parsedProxy != nil {
+		proxyCopy := *parsedProxy
+		tr.Proxy = func(r *http.Request) (*url.URL, error) {
+			if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+				return nil, nil
+			}
+			return &proxyCopy, nil
+		}
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}, tr.CloseIdleConnections, nil
+}
 
 const openAICodexPATWhoamiURLDefault = "https://auth.openai.com/api/accounts/v1/user-auth-credential/whoami"
 
@@ -43,14 +89,11 @@ func (s *OpenAIOAuthService) ValidateCodexPersonalAccessToken(ctx context.Contex
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_PAT_INVALID_PREFIX", "Codex personal access token must start with at-")
 	}
 
-	client, err := httpclient.GetClient(httpclient.Options{
-		ProxyURL:              proxyURL,
-		Timeout:               20 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
-	})
+	client, closeIdle, err := newCodexAuthUTLSHTTPClient(proxyURL, 20*time.Second, 15*time.Second)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_CODEX_PAT_PROXY_INVALID", "invalid proxy configuration: %v", err)
 	}
+	defer closeIdle()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, openAICodexPATWhoamiURL, nil)
 	if err != nil {

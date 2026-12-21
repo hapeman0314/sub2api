@@ -6189,9 +6189,14 @@ function loadQuotaControlSettings(account: Account) {
   // UMQ mode（独立于 RPM 加载，防止编辑无 RPM 账号时丢失已有配置）
   userMsgQueueMode.value = account.user_msg_queue_mode ?? ''
 
-  // Load TLS fingerprint setting
+  // Load TLS fingerprint setting (Anthropic OAuth/SetupToken defaults to enabled unless explicitly false)
   if (account.enable_tls_fingerprint === true) {
     tlsFingerprintEnabled.value = true
+  } else if (account.enable_tls_fingerprint === false) {
+    tlsFingerprintEnabled.value = false
+  } else if (account.platform === 'anthropic' && (account.type === 'oauth' || account.type === 'setup-token')) {
+    const rawExtra = account.extra as Record<string, unknown> | undefined
+    tlsFingerprintEnabled.value = rawExtra?.enable_tls_fingerprint !== false
   }
   tlsFingerprintProfileId.value = account.tls_fingerprint_profile_id ?? null
 
@@ -7035,7 +7040,7 @@ const handleSubmit = async () => {
       }
       delete newExtra.user_msg_queue_enabled  // 清理旧字段
 
-      // TLS fingerprint setting
+      // TLS fingerprint setting (Anthropic OAuth/SetupToken defaults to enabled; persist explicit false when disabled)
       if (tlsFingerprintEnabled.value) {
         newExtra.enable_tls_fingerprint = true
         if (tlsFingerprintProfileId.value) {
@@ -7044,7 +7049,7 @@ const handleSubmit = async () => {
           delete newExtra.tls_fingerprint_profile_id
         }
       } else {
-        delete newExtra.enable_tls_fingerprint
+        newExtra.enable_tls_fingerprint = false
         delete newExtra.tls_fingerprint_profile_id
       }
 

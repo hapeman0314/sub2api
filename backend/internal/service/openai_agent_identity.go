@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/nacl/box"
 )
@@ -182,14 +181,11 @@ func registerAgentIdentityTask(ctx context.Context, account *Account) (string, e
 		return "", err
 	}
 	proxyURL := AccountProxyURLFailClosed(account)
-	client, err := httpclient.GetClient(httpclient.Options{
-		ProxyURL:              proxyURL,
-		Timeout:               agentIdentityTaskRegistrationTimeout,
-		ResponseHeaderTimeout: 15 * time.Second,
-	})
+	client, closeIdle, err := newCodexAuthUTLSHTTPClient(proxyURL, agentIdentityTaskRegistrationTimeout, 15*time.Second)
 	if err != nil {
 		return "", errors.New("invalid proxy configuration for agent task registration")
 	}
+	defer closeIdle()
 	body, err := json.Marshal(map[string]string{
 		"timestamp": timestamp,
 		"signature": signature,
@@ -204,6 +200,7 @@ func registerAgentIdentityTask(ctx context.Context, account *Account) (string, e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	ApplyCodexCanonicalAuthIdentity(req.Header)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", errors.New("agent task registration request failed")
