@@ -1,0 +1,66 @@
+backend/internal/repository/http2_fingerprint.go
+  h_fd85d35ad73d3a 11-14,30-52,83-89
+backend/internal/repository/http_upstream.go
+  h_fd85d35ad73d3a 82-84,86-88,1612-1613,1649-1654,1837-1845,1847,1864-1865
+backend/internal/repository/http_upstream_http2_keepalive_test.go
+  h_fd85d35ad73d3a 47
+backend/internal/repository/http_upstream_http2_ping_test.go
+  h_fd85d35ad73d3a 32-36,55-57,66
+backend/internal/repository/http_upstream_tls_h2_test.go
+  h_fd85d35ad73d3a 382,385-386,431-432,446,458,460-469,484-496,501-528
+backend/internal/repository/openai_excel_oauth_test.go
+  h_fd85d35ad73d3a 5-6,9,13,23-24,33-34,50-51,62-63,75-150
+backend/internal/repository/openai_oauth_service.go
+  h_fd85d35ad73d3a 25-33,60,118,171-176,178-184,186,189,192-200
+backend/internal/repository/req_client_pool.go
+  h_fd85d35ad73d3a 20-26,55-69,81-87,98-100,135,177-179
+backend/internal/service/account_test_service_openai_compact_test.go
+  h_fd85d35ad73d3a 309,313,315,318
+backend/internal/service/openai_agent_identity_compat_test.go
+  h_fd85d35ad73d3a 488-490
+backend/internal/service/openai_codex_fingerprint.go
+  h_fd85d35ad73d3a 376-381,393-412
+backend/internal/service/openai_codex_fingerprint_test.go
+  h_fd85d35ad73d3a 238-241,245-266,302-305,334-337
+backend/internal/service/openai_codex_models_service.go
+  h_fd85d35ad73d3a 1929-1948
+backend/internal/service/openai_codex_models_service_test.go
+  h_fd85d35ad73d3a 1982,1987-1988,2021-2029
+backend/internal/service/openai_compat_chat_identity.go
+  h_fd85d35ad73d3a 563-564,566-568
+backend/internal/service/openai_compat_chat_identity_test.go
+  h_fd85d35ad73d3a 207-209,211-213,246-250,257,261,264,337,342-345
+backend/internal/service/openai_gateway_forward.go
+  h_fd85d35ad73d3a 1846-1849
+backend/internal/service/openai_gateway_messages.go
+  h_fd85d35ad73d3a 245-248,426-432
+backend/internal/service/openai_gateway_service_test.go
+  h_fd85d35ad73d3a 3277-3278
+backend/internal/service/openai_oauth_passthrough_test.go
+  h_fd85d35ad73d3a 266-267,2180,2242
+backend/internal/service/openai_p1_hardening_test.go
+  h_fd85d35ad73d3a 1-456
+backend/internal/service/openai_ws_client.go
+  h_fd85d35ad73d3a 5-6,12,79-126,129-130,135-141,191,193-203,209,242,272-338,342,354-371,373-376,380-396,398-422,433-434,442,444,450,455-456,459,463,477,480
+backend/internal/service/openai_ws_client_test.go
+  h_fd85d35ad73d3a 455-543
+backend/internal/service/openai_ws_forwarder_ingress.go
+  h_fd85d35ad73d3a 1166
+backend/internal/service/openai_ws_forwarder_success_test.go
+  h_fd85d35ad73d3a 1166
+backend/internal/service/openai_ws_forwarder_v2.go
+  h_fd85d35ad73d3a 223
+backend/internal/service/openai_ws_v2_passthrough_adapter.go
+  h_fd85d35ad73d3a 731-732,734,822-830,865-878,1021,1255-1265
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "35148f7951329787b7c3c885c7ab70cfc8b62e61",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
