@@ -220,6 +220,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			reqForceNewConn = true
 		}
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
+		acquireCtx = withOpenAIWSDialAccountID(acquireCtx, account.ID)
 		lease, err = s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
 			Account:  effectiveAccount,
 			APIKeyID: getAPIKeyIDFromContext(c),

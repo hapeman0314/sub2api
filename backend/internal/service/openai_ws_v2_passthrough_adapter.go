@@ -728,8 +728,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	retryAvailable bool,
 ) error {
 	// The same request context survives scheduler failover attempts. Clear any
-	// reverse mapping installed by the prior account before processing frames.
+	// reverse mapping and staged fingerprint IDs installed by a prior account
+	// before processing frames.
 	setCodexToolNameReverse(c, nil)
+	stageCodexFingerprintIDs(c, nil)
 	if s == nil {
 		return errors.New("service is nil")
 	}
@@ -817,6 +819,15 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	} else {
 		firstClientMessage = next
 	}
+	var clientHeaders http.Header
+	if c != nil && c.Request != nil {
+		clientHeaders = c.Request.Header
+	}
+	var firstTurnFPIDs *codexFingerprintIDs
+	if account.UsesOpenAICodexProtocol() && !account.IsOpenAISIWC() {
+		firstTurnFPIDs = resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+		stageCodexFingerprintIDs(c, firstTurnFPIDs)
+	}
 	var siwcHistory siwcWSHistory
 	preGeoFirstClientMessage := firstClientMessage
 	prepareFirstClientMessage := func(activeRoute openAIProxyRoute) ([]byte, error) {
@@ -850,6 +861,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 		}
 		if accountScoped {
 			msg = accountScopedFirst
+		}
+		if firstTurnFPIDs != nil {
+			// Clone per invocation so proxy-failover re-preparation starts cleanly
+			// while preserving the exact turnID/timestamps staged for handshake headers.
+			fpCopy := *firstTurnFPIDs
+			fpCopy.originalBodySessionID = ""
+			fpCopy.originalBodySessionIDCaptured = false
+			fpMsg, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(msg, &fpCopy)
+			if fpErr != nil {
+				return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket fingerprint metadata", fpErr)
+			}
+			if fpChanged {
+				msg = fpMsg
+			}
 		}
 		msg = s.guardOpenAICodexWSFrameTurnState(c, account, msg)
 		return msg, nil
@@ -993,6 +1018,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 		}
 		dialStarted := time.Now()
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+		dialCtx = withOpenAIWSDialAccountID(dialCtx, account.ID)
 		if account.IsOpenAISIWC() {
 			dialCtx = WithHTTPUpstreamRedirectsDisabled(dialCtx)
 		}
@@ -1225,6 +1251,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 				}
 				if accountScoped {
 					payload = accountScopedPayload
+				}
+				if isResponseCreate && firstTurnFPIDs != nil {
+					if turnFPIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders); turnFPIDs != nil {
+						fpPayload, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(payload, turnFPIDs)
+						if fpErr != nil {
+							return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket fingerprint metadata", fpErr)
+						}
+						if fpChanged {
+							payload = fpPayload
+						}
+					}
 				}
 				payload = s.guardOpenAICodexWSFrameTurnState(c, account, payload)
 			}

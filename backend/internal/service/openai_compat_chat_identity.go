@@ -560,10 +560,12 @@ func applyCompatChatCodexOutboundHeaders(headers http.Header, identity *compatCh
 	if headers == nil || identity == nil {
 		return
 	}
-	headers.Set("session-id", identity.SessionID)
+	// Real codex-rs sends session_id (underscore) alongside x-client-request-id /
+	// x-codex-window-id; avoid injecting redundant duplicate session headers.
 	headers.Set("session_id", identity.SessionID)
-	headers.Set("conversation_id", identity.SessionID)
-	headers.Set("thread-id", identity.ThreadID)
+	headers.Del("conversation_id")
+	headers.Del("session-id")
+	headers.Del("thread-id")
 	headers.Set("x-client-request-id", identity.ThreadID)
 	headers.Set("x-codex-window-id", identity.WindowID)
 	if identity.InstallationID != "" {

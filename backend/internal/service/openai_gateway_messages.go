@@ -242,6 +242,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesReq.Input = nil
 
 	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
+		route := getOpenAIProxyRoute(c, account)
+		s.maybeRefreshCodexWireTimezoneForRoute(ctx, account, route)
+		responsesBody = rewriteCodexEnvironmentTimezoneForRoute(account, route, responsesBody)
+		responsesBody = rewriteCodexWebSearchUserLocationForRoute(account, route, responsesBody)
 		var reqBody map[string]any
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -419,11 +423,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			}
 		}
 		if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
-			// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
-			// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
-			// originator/OpenAI-Beta 返回 404（issue #3901）。
-			ensureCodexIdentityHeaders(req.Header)
-			enforceCodexIdentityHeaders(req.Header)
+			// Ensure originator is populated and enforce per-account codex_client_profile
+			// / canonical identity so /v1/messages -> Codex OAuth honors account presets
+			// and never leaks raw caller User-Agent headers.
+			if strings.TrimSpace(req.Header.Get("originator")) == "" {
+				req.Header.Set("originator", resolveOpenAIUpstreamOriginator(c, false))
+			}
+			s.enforceCodexClientIdentity(c, req.Header, account)
 			logger.L().Debug("openai messages: upstream identity restored",
 				zap.Int64("account_id", account.ID),
 				zap.String("upstream_model", upstreamModel),

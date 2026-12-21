@@ -1163,6 +1163,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				req.ForceNewConn = true
 			}
 			acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
+			acquireCtx = withOpenAIWSDialAccountID(acquireCtx, account.ID)
 			lease, acquireErr = pool.Acquire(acquireCtx, req)
 			acquireCancel()
 			if acquireErr == nil {

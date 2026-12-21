@@ -79,9 +79,13 @@ const (
 	defaultOpenAIHTTP2FallbackErrorThreshold = 2
 	defaultOpenAIHTTP2FallbackWindow         = 60 * time.Second
 	defaultOpenAIHTTP2FallbackTTL            = 10 * time.Minute
-	// OpenAI 保留原有的探测与应答期限，避免中转站的延迟 PING 应答被长流策略提前判死。
-	openAIHTTP2ReadIdleTimeout = 15 * time.Second
+	// OpenAI 使用较宽松的空闲 PING 探测阈值，避免固定 15s 节奏形成 Go http2 行为指纹，
+	// 同时仍能在代理/NAT 静默断连进入分钟级 TCP 重传超时前剔除死连接。
+	openAIHTTP2ReadIdleTimeout = 60 * time.Second
 	openAIHTTP2PingTimeout     = 15 * time.Second
+	// 非 Codex 的 TLS 指纹 H2 预设（如 Node.js/Claude）维持原有 15s 空闲 PING 探测。
+	tlsFingerprintDefaultHTTP2ReadIdleTimeout = 15 * time.Second
+	tlsFingerprintDefaultHTTP2PingTimeout     = 15 * time.Second
 	// 长流 HTTP/2 连接健康探测：池化连接被代理/NAT
 	// 静默掐断会成为“死连接”（两端都以为存活），请求落上去会挂到 TCP 重传超时
 	// （分钟级）。Go 的 http2.Transport 默认 ReadIdleTimeout=0（不发健康 PING），
@@ -1605,6 +1609,8 @@ type tlsFingerprintH2RoundTripper struct {
 	h2                    *req.Transport
 	h1                    *http.Transport
 	pseudoHeaderOrder     []string
+	headerOrder           []string
+	h2ReadIdleTimeout     time.Duration
 	responseHeaderTimeout time.Duration
 	h1FallbackHosts       sync.Map // key: lowercase host -> time.Time expiry
 }
@@ -1639,6 +1645,12 @@ func (t *tlsFingerprintH2RoundTripper) RoundTrip(req *http.Request) (*http.Respo
 			h2Req.Header = make(http.Header)
 		}
 		h2Req.Header[http2PseudoHeaderOrderKey] = t.pseudoHeaderOrder
+	}
+	if len(t.headerOrder) > 0 {
+		if h2Req.Header == nil {
+			h2Req.Header = make(http.Header)
+		}
+		h2Req.Header[http2HeaderOrderKey] = t.headerOrder
 	}
 	var holder *deferredCloseReadCloser
 	if req.Body != nil && req.Body != http.NoBody {
@@ -1822,9 +1834,17 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 	// Clear default http.ProxyFromEnvironment so env proxies never bypass uTLS DialTLSContext.
 	h2Transport.Proxy = nil
 	h2Transport.IdleConnTimeout = settings.idleConnTimeout
-	h2Transport.SetHTTP2ReadIdleTimeout(openAIHTTP2ReadIdleTimeout).
-		SetHTTP2PingTimeout(openAIHTTP2PingTimeout)
+	// Real codex-rs (reqwest/hyper) does not emit periodic idle HTTP/2 PING frames
+	// (http2_keep_alive_interval defaults to None). Disable ReadIdleTimeout for Codex
+	// uTLS profiles and rely on IdleConnTimeout so we never emit a fixed Go PING cadence.
+	var h2ReadIdleTimeout time.Duration
+	if !isCodexRustlsTLSProfile(profile) {
+		h2ReadIdleTimeout = tlsFingerprintDefaultHTTP2ReadIdleTimeout
+		h2Transport.SetHTTP2ReadIdleTimeout(h2ReadIdleTimeout).
+			SetHTTP2PingTimeout(tlsFingerprintDefaultHTTP2PingTimeout)
+	}
 	pseudoHeaderOrder := applyHTTP2FingerprintForProfile(h2Transport, profile)
+	headerOrder := codexHTTP2HeaderOrderForProfile(profile)
 	h2Transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, dialErr := h2DialTLS(ctx, network, addr)
 		if dialErr != nil {
@@ -1841,6 +1861,8 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 		h2:                    h2Transport,
 		h1:                    h1Transport,
 		pseudoHeaderOrder:     pseudoHeaderOrder,
+		headerOrder:           headerOrder,
+		h2ReadIdleTimeout:     h2ReadIdleTimeout,
 		responseHeaderTimeout: settings.responseHeaderTimeout,
 	}, nil
 }
