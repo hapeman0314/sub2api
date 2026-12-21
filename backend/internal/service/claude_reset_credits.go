@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 )
 
 var claudeResetGrantIDPattern = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
@@ -85,14 +87,37 @@ type ClaudeResetCreditService struct {
 func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService) *ClaudeResetCreditService {
 	s := &ClaudeResetCreditService{accounts: accounts, tokens: tokens, proxies: proxies, settings: settings, now: time.Now}
 	s.do = func(req *http.Request, proxy string) (*http.Response, error) {
-		client, err := httpclient.GetClient(httpclient.Options{ProxyURL: proxy, Timeout: 25 * time.Second, ValidateResolvedIP: true})
+		_, parsedProxy, err := proxyurl.Parse(proxy)
 		if err != nil {
 			return nil, err
 		}
-		// Never forward OAuth credentials across redirects, even to another public host.
-		isolated := *client
-		isolated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		return isolated.Do(req)
+		dialTLS, err := tlsfingerprint.NewDialTLSContext(tlsfingerprint.NodeJSDefaultProfile(), parsedProxy)
+		if err != nil {
+			return nil, err
+		}
+		tr := &http.Transport{
+			DialTLSContext:        dialTLS,
+			ForceAttemptHTTP2:     false,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+			DisableKeepAlives:     true,
+		}
+		if parsedProxy != nil {
+			proxyCopy := *parsedProxy
+			tr.Proxy = func(r *http.Request) (*url.URL, error) {
+				if r != nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "https") {
+					return nil, nil
+				}
+				return &proxyCopy, nil
+			}
+		}
+		client := &http.Client{
+			Transport: tr,
+			Timeout:   25 * time.Second,
+			// Never forward OAuth credentials across redirects, even to another public host.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		return client.Do(req)
 	}
 	return s
 }

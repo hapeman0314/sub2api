@@ -240,16 +240,17 @@ func (s *TokenRefreshService) refreshLoop() {
 		checkInterval = 5 * time.Minute
 	}
 
-	ticker := time.NewTicker(checkInterval)
-	defer ticker.Stop()
-
 	// 启动时立即执行一次检查
 	s.processRefreshContext(ctx)
 
+	timer := time.NewTimer(jitteredInterval(checkInterval, 0.15))
+	defer timer.Stop()
+
 	for {
 		select {
-		case <-ticker.C:
+		case <-timer.C:
 			s.processRefreshContext(ctx)
+			timer.Reset(jitteredInterval(checkInterval, 0.15))
 		case <-ctx.Done():
 			return
 		case <-s.stopCh:

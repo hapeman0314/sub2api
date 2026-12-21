@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -29,8 +30,25 @@ func (c *openAIReferralClient) request(ctx context.Context, call service.OpenAIR
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_CLIENT_ERROR", "failed to build referral client")
 	}
+	// PrivacyClientFactory impersonates a Firefox browser (TLS + H2 + Firefox UA/sec-fetch).
+	// Strip Codex CLI identity headers (user-agent/originator) so we never mix a codex_cli_rs
+	// User-Agent onto a Firefox TLS/H2 connection.
+	headers := make(map[string]string, len(call.Headers)+2)
+	for k, v := range call.Headers {
+		lower := strings.ToLower(strings.TrimSpace(k))
+		if lower == "user-agent" || lower == "originator" {
+			continue
+		}
+		headers[k] = v
+	}
+	if _, ok := headers["Origin"]; !ok {
+		headers["Origin"] = "https://chatgpt.com"
+	}
+	if _, ok := headers["Referer"]; !ok {
+		headers["Referer"] = "https://chatgpt.com/"
+	}
 	// Sending has no documented idempotency key. Override any factory retries.
-	return client.R().SetContext(ctx).SetHeaders(call.Headers).SetRetryCount(0), nil
+	return client.R().SetContext(ctx).SetHeaders(headers).SetRetryCount(0), nil
 }
 
 func (c *openAIReferralClient) QueryEligibility(ctx context.Context, call service.OpenAIReferralCall) (*service.OpenAIReferralEligibility, error) {

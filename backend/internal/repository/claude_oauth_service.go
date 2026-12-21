@@ -19,6 +19,8 @@ import (
 	"github.com/imroc/req/v3"
 )
 
+const claudeAIWebUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
 func NewClaudeOAuthClient() service.ClaudeOAuthClient {
 	return &claudeOAuthService{
 		baseURL:       "https://claude.ai",
@@ -50,6 +52,11 @@ func (s *claudeOAuthService) GetOrganizationUUID(ctx context.Context, sessionKey
 
 	resp, err := client.R().
 		SetContext(ctx).
+		SetHeader("Accept", "application/json").
+		SetHeader("Accept-Language", "en-US,en;q=0.9").
+		SetHeader("Origin", "https://claude.ai").
+		SetHeader("Referer", "https://claude.ai/").
+		SetHeader("User-Agent", claudeAIWebUserAgent).
 		SetCookies(&http.Cookie{
 			Name:  "sessionKey",
 			Value: sessionKey,
@@ -130,6 +137,7 @@ func (s *claudeOAuthService) GetAuthorizationCode(ctx context.Context, sessionKe
 		SetHeader("Cache-Control", "no-cache").
 		SetHeader("Origin", "https://claude.ai").
 		SetHeader("Referer", "https://claude.ai/new").
+		SetHeader("User-Agent", claudeAIWebUserAgent).
 		SetHeader("Content-Type", "application/json").
 		SetBody(reqBody).
 		SetSuccessResult(&result).
@@ -279,7 +287,7 @@ func createReqClient(proxyURL string) (*req.Client, error) {
 		scheme = strings.ToLower(parsedProxy.Scheme)
 	}
 	switch scheme {
-	case "", "http", "socks5", "socks5h":
+	case "", "http", "https", "socks5", "socks5h":
 		dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(tlsfingerprint.NodeJSDefaultProfile(), parsedProxy)
 		if dialErr != nil {
 			return nil, dialErr

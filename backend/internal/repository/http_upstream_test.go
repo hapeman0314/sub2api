@@ -102,13 +102,24 @@ func TestTLSFingerprintHTTPSProxyFallsBackWithoutBypassingProxy(t *testing.T) {
 	rt, err := buildUpstreamTransportWithTLSFingerprint(poolSettings{}, proxyURL, &tlsfingerprint.Profile{Name: "test"})
 	require.NoError(t, err)
 	transport, ok := rt.(*http.Transport)
-	require.True(t, ok, "expected *http.Transport fallback for https proxy")
+	require.True(t, ok, "expected *http.Transport for HTTP/1 profile with https proxy")
 	require.NotNil(t, transport.Proxy)
-	require.Nil(t, transport.DialTLSContext)
-	req := &http.Request{URL: &url.URL{Scheme: "https", Host: "upstream.example"}}
-	resolved, err := transport.Proxy(req)
+	require.NotNil(t, transport.DialTLSContext, "https proxy should use HTTPSProxyDialer uTLS")
+	httpsReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "upstream.example"}}
+	resolvedHTTPS, err := transport.Proxy(httpsReq)
 	require.NoError(t, err)
-	require.Equal(t, "https://user:pass@proxy.example:8443", resolved.String())
+	require.Nil(t, resolvedHTTPS, "https requests should bypass transport.Proxy so DialTLSContext handles HTTPS CONNECT + uTLS")
+	httpReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "upstream.example"}}
+	resolvedHTTP, err := transport.Proxy(httpReq)
+	require.NoError(t, err)
+	require.NotNil(t, resolvedHTTP)
+	require.Equal(t, "https://user:pass@proxy.example:8443", resolvedHTTP.String())
+
+	// Unsupported proxy schemes fail closed rather than silently bypassing the proxy.
+	unsupportedProxyURL, err := url.Parse("socks4://proxy.example:1080")
+	require.NoError(t, err)
+	_, err = buildUpstreamTransportWithTLSFingerprint(poolSettings{}, unsupportedProxyURL, &tlsfingerprint.Profile{Name: "test"})
+	require.Error(t, err)
 }
 
 func startTestSOCKS5Proxy(t *testing.T) (string, *atomic.Int64) {

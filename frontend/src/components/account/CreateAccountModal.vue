@@ -5539,7 +5539,7 @@ const umqModeOptions = computed(() => [
   { value: 'throttle', label: t('admin.accounts.quotaControl.rpmLimit.umqModeThrottle') },
   { value: 'serialize', label: t('admin.accounts.quotaControl.rpmLimit.umqModeSerialize') },
 ])
-const tlsFingerprintEnabled = ref(false)
+const tlsFingerprintEnabled = ref(true)
 const tlsFingerprintProfileId = ref<number | null>(null)
 const tlsFingerprintProfiles = ref<{ id: number; name: string }[]>([])
 const sessionIdMaskingEnabled = ref(false)
@@ -6407,7 +6407,7 @@ const resetForm = () => {
   rpmStrategy.value = 'tiered'
   rpmStickyBuffer.value = null
   userMsgQueueMode.value = ''
-  tlsFingerprintEnabled.value = false
+  tlsFingerprintEnabled.value = true
   tlsFingerprintProfileId.value = null
   sessionIdMaskingEnabled.value = false
   cacheTTLOverrideEnabled.value = false
@@ -8151,12 +8151,14 @@ const handleAnthropicExchange = async (authCode: string) => {
       extra.user_msg_queue_mode = userMsgQueueMode.value
     }
 
-    // Add TLS fingerprint settings
+    // Add TLS fingerprint settings (Anthropic OAuth/SetupToken defaults to enabled; persist explicit false when disabled)
     if (tlsFingerprintEnabled.value) {
       extra.enable_tls_fingerprint = true
       if (tlsFingerprintProfileId.value) {
         extra.tls_fingerprint_profile_id = tlsFingerprintProfileId.value
       }
+    } else {
+      extra.enable_tls_fingerprint = false
     }
 
     // Add session ID masking settings
@@ -8276,12 +8278,14 @@ const handleCookieAuth = async (sessionKey: string) => {
           extra.user_msg_queue_mode = userMsgQueueMode.value
         }
 
-        // Add TLS fingerprint settings
+        // Add TLS fingerprint settings (Anthropic OAuth/SetupToken defaults to enabled; persist explicit false when disabled)
         if (tlsFingerprintEnabled.value) {
           extra.enable_tls_fingerprint = true
           if (tlsFingerprintProfileId.value) {
             extra.tls_fingerprint_profile_id = tlsFingerprintProfileId.value
           }
+        } else {
+          extra.enable_tls_fingerprint = false
         }
 
         // Add session ID masking settings

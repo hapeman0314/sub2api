@@ -256,13 +256,13 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 			return response, err
 		}
 	}
-	if useTLSFallback {
+	if useTLSFallback || (account != nil && account.UsesOpenAICodexProtocol()) {
 		return s.httpUpstream.DoWithTLS(
 			request,
 			proxyURL,
 			account.ID,
 			account.Concurrency,
-			s.tlsFPProfileService.ResolveTLSProfile(account),
+			s.tlsFPProfileService.ResolveOpenAITLSProfile(account),
 		)
 	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)

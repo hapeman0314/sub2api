@@ -209,14 +209,15 @@ func (s *OpenAIQuotaAutoResetService) runScanner() {
 	case <-timer.C:
 		s.scanEnabledAccounts(s.ctx)
 	}
-	ticker := time.NewTicker(openAIAutoResetScanInterval)
-	defer ticker.Stop()
+	scanTimer := time.NewTimer(jitteredInterval(openAIAutoResetScanInterval, 0.15))
+	defer scanTimer.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-scanTimer.C:
 			s.scanEnabledAccounts(s.ctx)
+			scanTimer.Reset(jitteredInterval(openAIAutoResetScanInterval, 0.15))
 		}
 	}
 }
@@ -868,11 +869,6 @@ func notifyOpenAIAutoReset(accountID int64) {
 	if service != nil {
 		service.Notify(accountID)
 	}
-}
-
-// NotifyOpenAIAutoResetCredit 供额度查询入口发送轻量信号；不执行同步上游请求。
-func NotifyOpenAIAutoResetCredit(accountID int64) {
-	notifyOpenAIAutoReset(accountID)
 }
 
 // openAIAutoResetSchedulerNotifiedAt 记录调度热路径最近一次为某账号发出通知的时间。

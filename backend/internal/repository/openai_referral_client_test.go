@@ -138,3 +138,32 @@ func TestOpenAIReferralClientFactoryErrorIsSanitized(t *testing.T) {
 	require.Equal(t, "OPENAI_REFERRAL_CLIENT_ERROR", infraerrors.Reason(err))
 	require.NotContains(t, err.Error(), "secret")
 }
+
+func TestOpenAIReferralClientStripsCodexUAFromBrowserClient(t *testing.T) {
+	var seenUA, seenOriginator, seenOrigin string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA = r.Header.Get("User-Agent")
+		seenOriginator = r.Header.Get("originator")
+		seenOrigin = r.Header.Get("Origin")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"should_show":false,"remaining_send_capacity":0,"remaining_reward_capacity":0}`))
+	}))
+	defer srv.Close()
+
+	adapter := NewOpenAIReferralClient(func(string) (*req.Client, error) {
+		return req.C().ImpersonateFirefox().SetCookieJar(nil), nil
+	})
+	client := adapter.(*openAIReferralClient)
+	client.baseURL = srv.URL + "/backend-api/referrals/invite"
+
+	call := referralTestCall()
+	call.Headers["user-agent"] = "codex_cli_rs/0.146.0 (Mac OS 15.3.0; arm64)"
+	call.Headers["originator"] = "codex_cli_rs"
+
+	_, err := client.QueryEligibility(context.Background(), call)
+	require.NoError(t, err)
+	require.Contains(t, seenUA, "Firefox/", "browser-impersonated referral client must keep Firefox UA")
+	require.NotContains(t, seenUA, "codex_cli_rs", "must not leak Codex UA onto Firefox TLS/H2 connection")
+	require.Empty(t, seenOriginator)
+	require.Equal(t, "https://chatgpt.com", seenOrigin)
+}

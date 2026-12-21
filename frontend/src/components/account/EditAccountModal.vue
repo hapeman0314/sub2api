@@ -5673,7 +5673,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     // Load model mappings and detect mode
     loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined)
     if (
-      newAccount.platform === 'ollama_cloud' &&
+      (newAccount.platform === 'ollama_cloud' || newAccount.platform === 'typesafe') &&
       allowedModels.value.length === 0 &&
       modelMappings.value.length === 0 &&
       Array.isArray((newAccount.extra as Record<string, unknown> | undefined)?.allowed_models)
@@ -6189,9 +6189,14 @@ function loadQuotaControlSettings(account: Account) {
   // UMQ mode（独立于 RPM 加载，防止编辑无 RPM 账号时丢失已有配置）
   userMsgQueueMode.value = account.user_msg_queue_mode ?? ''
 
-  // Load TLS fingerprint setting
+  // Load TLS fingerprint setting (Anthropic OAuth/SetupToken defaults to enabled unless explicitly false)
   if (account.enable_tls_fingerprint === true) {
     tlsFingerprintEnabled.value = true
+  } else if (account.enable_tls_fingerprint === false) {
+    tlsFingerprintEnabled.value = false
+  } else if (account.platform === 'anthropic' && (account.type === 'oauth' || account.type === 'setup-token')) {
+    const rawExtra = account.extra as Record<string, unknown> | undefined
+    tlsFingerprintEnabled.value = rawExtra?.enable_tls_fingerprint !== false
   }
   tlsFingerprintProfileId.value = account.tls_fingerprint_profile_id ?? null
 
@@ -7035,7 +7040,7 @@ const handleSubmit = async () => {
       }
       delete newExtra.user_msg_queue_enabled  // 清理旧字段
 
-      // TLS fingerprint setting
+      // TLS fingerprint setting (Anthropic OAuth/SetupToken defaults to enabled; persist explicit false when disabled)
       if (tlsFingerprintEnabled.value) {
         newExtra.enable_tls_fingerprint = true
         if (tlsFingerprintProfileId.value) {
@@ -7044,7 +7049,7 @@ const handleSubmit = async () => {
           delete newExtra.tls_fingerprint_profile_id
         }
       } else {
-        delete newExtra.enable_tls_fingerprint
+        newExtra.enable_tls_fingerprint = false
         delete newExtra.tls_fingerprint_profile_id
       }
 
@@ -7359,7 +7364,10 @@ const handleSubmit = async () => {
         delete newExtra.upstream_billing_probe_enabled
         delete newExtra.upstream_billing_rate_sync_enabled
         delete newExtra.upstream_billing_group_sync_enabled
-        if (props.account.platform === 'ollama_cloud' && !isOpenAIModelRestrictionDisabled.value) {
+        if (
+          (props.account.platform === 'ollama_cloud' || props.account.platform === 'typesafe') &&
+          !isOpenAIModelRestrictionDisabled.value
+        ) {
           // 编辑弹窗统一通过 credentials.model_mapping 维护模型限制；清理历史 extra.allowed_models，
           // 防止清空模型保存后被旧 extra.allowed_models 静默复活或绕过空清单拒绝。
           delete newExtra.allowed_models

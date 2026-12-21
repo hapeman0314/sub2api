@@ -417,6 +417,9 @@ func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 			require.Contains(t, billingBlock["text"], "x-anthropic-billing-header:")
 			require.Contains(t, billingBlock["text"], "cc_version=")
 			require.Contains(t, billingBlock["text"], "cc_entrypoint=cli")
+			// billing block 中的 cc_version.{fp} 必须与最终 wire messages[0] 匹配
+			expectedFP := computeClaudeCodeFingerprint(result, claude.EffectiveCLIVersion())
+			require.Contains(t, billingBlock["text"], "cc_version="+claude.EffectiveCLIVersion()+"."+expectedFP+";")
 			// 新版 CLI 已取消 cch=... 签名字段，注入的 billing block 不应再带 cch。
 			require.NotContains(t, billingBlock["text"], "cch=")
 

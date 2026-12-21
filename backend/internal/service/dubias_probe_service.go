@@ -1579,7 +1579,6 @@ func (s *DubiasProbeService) applyProbeHeaders(ctx context.Context, req *http.Re
 		*req = *req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 		req.Host = "chatgpt.com"
 		req.Header.Set("Authorization", "Bearer "+target.authToken)
-		req.Header.Set("OpenAI-Beta", "responses=experimental")
 		var identity codexOutboundIdentity
 		if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
 			identity = resolveCodexOutboundIdentity("")

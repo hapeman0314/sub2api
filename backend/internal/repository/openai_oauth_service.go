@@ -40,17 +40,18 @@ func (s *openaiOAuthService) tokenURLForClient(clientID string) string {
 }
 
 func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*openai.TokenResponse, error) {
-	client, err := createOpenAIReqClient(proxyURL)
-	if err != nil {
-		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
-	}
-
 	if redirectURI == "" {
 		redirectURI = openai.DefaultRedirectURI
 	}
 	clientID = strings.TrimSpace(clientID)
 	if clientID == "" {
 		clientID = openai.ClientID
+	}
+
+	targetURL := s.tokenURLForClient(clientID)
+	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL)
+	if err != nil {
+		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
 
 	formData := url.Values{}
@@ -72,7 +73,7 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 	} else {
 		request.SetHeader("User-Agent", openaiExcelOAuthUserAgent).SetHeader("Accept-Language", "en-US,en;q=0.9")
 	}
-	resp, err := request.Post(s.tokenURLForClient(clientID))
+	resp, err := request.Post(targetURL)
 
 	if err != nil {
 		if shouldReturnOpenAINoProxyHint(ctx, proxyURL, err) {
@@ -105,7 +106,8 @@ func (s *openaiOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 }
 
 func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL, clientID string) (*openai.TokenResponse, error) {
-	client, err := createOpenAIReqClient(proxyURL)
+	targetURL := s.tokenURLForClient(clientID)
+	client, err := createOpenAIOAuthReqClient(proxyURL, clientID, targetURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
 	}
@@ -130,7 +132,7 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 	} else {
 		request.SetHeader("User-Agent", openaiExcelOAuthUserAgent).SetHeader("Accept-Language", "en-US,en;q=0.9")
 	}
-	resp, err := request.Post(s.tokenURLForClient(clientID))
+	resp, err := request.Post(targetURL)
 
 	if err != nil {
 		if shouldReturnOpenAINoProxyHint(ctx, proxyURL, err) {
@@ -150,6 +152,18 @@ func createOpenAIReqClient(proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL: proxyURL,
 		Timeout:  120 * time.Second,
+	})
+}
+
+func createOpenAIOAuthReqClient(proxyURL, clientID, targetURL string) (*req.Client, error) {
+	if clientID == openai.ExcelClientID {
+		return createOpenAIReqClient(proxyURL)
+	}
+	return getSharedReqClient(reqClientOptions{
+		ProxyURL:   proxyURL,
+		Timeout:    120 * time.Second,
+		ForceHTTP2: strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "https://"),
+		CodexTLS:   true,
 	})
 }
 

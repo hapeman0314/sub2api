@@ -209,7 +209,7 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	}
 	scheme := strings.ToLower(strings.TrimSpace(parsedProxyURL.Scheme))
 	switch scheme {
-	case "http", "socks5", "socks5h":
+	case "http", "https", "socks5", "socks5h":
 		dialTLS, dialErr := tlsfingerprint.NewDialTLSContext(d.codexWSProfile(), parsedProxyURL)
 		if dialErr != nil {
 			return nil, dialErr

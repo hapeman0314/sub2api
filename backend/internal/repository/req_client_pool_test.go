@@ -210,10 +210,10 @@ func TestCreateCodexBackendReqClient_ProxySchemes(t *testing.T) {
 			wantHTTPProxyURL:  "socks5h://proxy.local:1080",
 		},
 		{
-			name:              "https proxy keeps standard proxy fallback",
+			name:              "https proxy uses HTTPSProxyDialer DialTLSContext for https",
 			proxyURL:          "https://proxy.local:8443",
-			wantDialTLS:       false,
-			wantHTTPSProxyURL: "https://proxy.local:8443",
+			wantDialTLS:       true,
+			wantHTTPSProxyURL: "",
 			wantHTTPProxyURL:  "https://proxy.local:8443",
 		},
 	} {

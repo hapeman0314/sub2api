@@ -12,9 +12,11 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"time"
 )
 
 type codexAccountIdentityRepoStub struct {
@@ -294,5 +296,45 @@ func TestCodexForkKeepsParentPromptCacheKeyUpstream(t *testing.T) {
 			require.NotEqual(t, parentKey, gjson.GetBytes(customBody, "prompt_cache_key").String(),
 				"a caller-chosen key keeps its own namespace")
 		})
+	}
+}
+
+func TestStage3Hardening_SessionUUIDv4WindowGenWhitelistAndJitter(t *testing.T) {
+	account := &Account{
+		ID:          701,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "acct-uuid-test"},
+	}
+
+	// 1. isolateOpenAIUpstreamSessionID emits RFC 4122 UUIDv4 shape instead of 16-char hex.
+	sess := isolateOpenAIUpstreamSessionID(42, account, "client-session-abc")
+	parsed, err := uuid.Parse(sess)
+	require.NoError(t, err, "session ID must be valid UUIDv4, got %q", sess)
+	require.Equal(t, uuid.Version(4), parsed.Version())
+	require.Equal(t, sess, isolateOpenAIUpstreamSessionID(42, account, "client-session-abc"))
+
+	// 2. x-codex-window-id preserves :<generation> suffix when scoped.
+	win0 := scopeCodexAccountIdentityValue(account, 42, "window", "11111111-2222-4333-8444-555555555555:0")
+	require.True(t, strings.HasSuffix(win0, ":0"), "expected :0 suffix preserved, got %q", win0)
+	base0 := strings.TrimSuffix(win0, ":0")
+	_, err = uuid.Parse(base0)
+	require.NoError(t, err)
+	win2 := scopeCodexAccountIdentityValue(account, 42, "window", "11111111-2222-4333-8444-555555555555:2")
+	require.Equal(t, base0+":2", win2, "same window base with new generation must keep same scoped UUID prefix")
+
+	// 3. HTTP whitelists preserve session-id, thread-id, and x-client-request-id.
+	for _, hdr := range []string{"session-id", "thread-id", "x-client-request-id"} {
+		require.True(t, openaiAllowedHeaders[hdr], "openaiAllowedHeaders missing %s", hdr)
+		require.True(t, openaiPassthroughAllowedHeaders[hdr], "openaiPassthroughAllowedHeaders missing %s", hdr)
+	}
+
+	// 4. jitteredInterval keeps short test intervals exact and jitters long intervals within bounds.
+	require.Equal(t, 200*time.Millisecond, jitteredInterval(200*time.Millisecond, 0.15))
+	base := 5 * time.Minute
+	for i := 0; i < 30; i++ {
+		got := jitteredInterval(base, 0.15)
+		require.GreaterOrEqual(t, got, time.Duration(float64(base)*0.85))
+		require.LessOrEqual(t, got, time.Duration(float64(base)*1.15))
 	}
 }

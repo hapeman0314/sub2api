@@ -105,11 +105,18 @@ func TestTLSFingerprintProfileService_ResolveOpenAITLSProfile(t *testing.T) {
 			ID:       9,
 			Platform: PlatformAnthropic,
 			Type:     AccountTypeOAuth,
-			Extra:    map[string]any{"enable_tls_fingerprint": true},
 		}
 		profile := svc.ResolveOpenAITLSProfile(anthropic)
-		require.NotNil(t, profile)
+		require.NotNil(t, profile, "anthropic oauth must enable TLS fingerprint by default")
 		require.Equal(t, tlsfingerprint.NodeJSDefaultProfile().Name, profile.Name)
+
+		anthropicOptOut := &Account{
+			ID:       90,
+			Platform: PlatformAnthropic,
+			Type:     AccountTypeOAuth,
+			Extra:    map[string]any{"enable_tls_fingerprint": false},
+		}
+		require.Nil(t, svc.ResolveOpenAITLSProfile(anthropicOptOut), "anthropic oauth explicit opt-out must disable TLS fingerprint")
 	})
 
 	t.Run("nil_receiver_safe_for_codex_default_and_opt_out", func(t *testing.T) {
@@ -130,5 +137,35 @@ func TestTLSFingerprintProfileService_ResolveOpenAITLSProfile(t *testing.T) {
 
 		apiKey := &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 		require.Nil(t, nilSvc.ResolveOpenAITLSProfile(apiKey))
+	})
+
+	t.Run("random_profile_id_pins_deterministically_per_account", func(t *testing.T) {
+		multiSvc := &TLSFingerprintProfileService{
+			localCache: map[int64]*model.TLSFingerprintProfile{
+				11: {ID: 11, Name: "Profile-A"},
+				22: {ID: 22, Name: "Profile-B"},
+				33: {ID: 33, Name: "Profile-C"},
+				44: {ID: 44, Name: "Profile-D"},
+			},
+		}
+		acc := &Account{
+			ID:       505,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Extra: map[string]any{
+				"tls_fingerprint_profile_id": int64(-1),
+			},
+		}
+		first, firstID, source := multiSvc.ResolveOpenAITLSProfileWithSource(acc)
+		require.NotNil(t, first)
+		require.NotNil(t, firstID)
+		require.Equal(t, "custom_profile", source)
+		for i := 0; i < 20; i++ {
+			got, gotID, gotSrc := multiSvc.ResolveOpenAITLSProfileWithSource(acc)
+			require.Equal(t, "custom_profile", gotSrc)
+			require.NotNil(t, gotID)
+			require.Equal(t, *firstID, *gotID, "account must stay pinned to the same TLS profile across requests")
+			require.Equal(t, first.Name, got.Name)
+		}
 	})
 }

@@ -1,0 +1,67 @@
+package repository
+
+import (
+	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/imroc/req/v3"
+	reqhttp2 "github.com/imroc/req/v3/http2"
+)
+
+const http2PseudoHeaderOrderKey = req.PseudoHeaderOderKey
+
+// Akamai HTTP/2 fingerprint presets aligned with upstream TLS profiles.
+// Replacing Go's default x/net/http2 settings (SETTINGS 2:0;4:4194304;5:16384;6:10485760,
+// stream-0 WINDOW_UPDATE 1073741824, pseudo-header order a,m,p,s) prevents instant
+// TLS-vs-H2 stack mismatch detection by Cloudflare and API gateways.
+var (
+	// codexHTTP2Settings mirrors Rust reqwest / hyper + h2 default client settings.
+	codexHTTP2Settings = []reqhttp2.Setting{
+		{ID: reqhttp2.SettingEnablePush, Val: 0},
+		{ID: reqhttp2.SettingInitialWindowSize, Val: 2097152}, // 2 MiB stream window
+		{ID: reqhttp2.SettingMaxFrameSize, Val: 16384},
+	}
+	// codexHTTP2ConnectionFlow sets initial stream-0 WINDOW_UPDATE increment to reach 5 MiB (5242880 - 65535).
+	codexHTTP2ConnectionFlow    uint32 = 5177345
+	codexHTTP2PseudoHeaderOrder        = []string{":method", ":scheme", ":authority", ":path"}
+
+	// nodeJSHTTP2Settings mirrors Node.js (undici/nghttp2) client settings.
+	nodeJSHTTP2Settings = []reqhttp2.Setting{
+		{ID: reqhttp2.SettingHeaderTableSize, Val: 65536},
+		{ID: reqhttp2.SettingEnablePush, Val: 0},
+		{ID: reqhttp2.SettingMaxConcurrentStreams, Val: 100},
+		{ID: reqhttp2.SettingInitialWindowSize, Val: 6291456},
+		{ID: reqhttp2.SettingMaxFrameSize, Val: 16384},
+	}
+	nodeJSHTTP2ConnectionFlow    uint32 = 15663105
+	nodeJSHTTP2PseudoHeaderOrder        = []string{":method", ":path", ":scheme", ":authority"}
+)
+
+func isCodexRustlsTLSProfile(profile *tlsfingerprint.Profile) bool {
+	if profile == nil {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(profile.Name))
+	return strings.Contains(lower, "codex") || strings.Contains(lower, "rustls")
+}
+
+func applyCodexHTTP2Fingerprint(t *req.Transport) []string {
+	if t == nil {
+		return nil
+	}
+	t.SetHTTP2SettingsFrame(codexHTTP2Settings...).
+		SetHTTP2ConnectionFlow(codexHTTP2ConnectionFlow)
+	return append([]string(nil), codexHTTP2PseudoHeaderOrder...)
+}
+
+func applyHTTP2FingerprintForProfile(t *req.Transport, profile *tlsfingerprint.Profile) []string {
+	if t == nil {
+		return nil
+	}
+	if isCodexRustlsTLSProfile(profile) {
+		return applyCodexHTTP2Fingerprint(t)
+	}
+	t.SetHTTP2SettingsFrame(nodeJSHTTP2Settings...).
+		SetHTTP2ConnectionFlow(nodeJSHTTP2ConnectionFlow)
+	return append([]string(nil), nodeJSHTTP2PseudoHeaderOrder...)
+}

@@ -1081,23 +1081,27 @@ func (a *Account) isModelMappingSupported(requestedModel string) bool {
 		if a.Platform == PlatformDeepseek {
 			return isDeepseekServableModel(requestedModel)
 		}
-		// ollama_cloud 运行时白名单：空映射时 extra.allowed_models 清单就是
-		// 唯一可出站白名单；既无映射也无清单则 deny-all（不支持任何模型）。
-		// 与保存期门禁 validateOllamaCloudAccountModelPricingGate 的「mapping
-		// 或清单至少其一」语义对齐。空映射下请求的公开模型名即出站名
-		// （ResolveMappedModel 原样透传），清单项又是按出站名断言过定价的，
-		// 因此对公开名做精确匹配即可；保存期门禁已确保清单不含通配符
+		// System One 平台（TypeSafe / Ollama Cloud）运行时白名单：空映射时
+		// extra.allowed_models 清单就是唯一可出站白名单；空映射下请求的公开
+		// 模型名即出站名（ResolveMappedModel 原样透传），清单项按出站名断言过
+		// 定价，因此对公开名做精确匹配即可；保存期门禁已确保清单不含通配符
 		// （通配符串无法解析到定价，保存即被拒）。
-		if a.IsOllamaCloud() {
-			allowed := ollamaCloudOutboundModelNames(a)
-			if len(allowed) == 0 {
+		// 清单缺失时的行为：Ollama Cloud deny-all（与保存期门禁的「mapping 或
+		// 清单至少其一」语义对齐）；TypeSafe 保持向后兼容的 fail-closed 默认，
+		// 只放行 jev-latest。
+		if a.IsSystemOneCapable() {
+			allowed := a.GetConfiguredAllowedModels()
+			if len(allowed) > 0 {
+				trimmed := strings.TrimSpace(requestedModel)
+				for _, model := range allowed {
+					if model == trimmed {
+						return true
+					}
+				}
 				return false
 			}
-			trimmed := strings.TrimSpace(requestedModel)
-			for _, model := range allowed {
-				if model == trimmed {
-					return true
-				}
+			if a.IsTypeSafe() {
+				return requestedModel == typesafe.JevLatestModel
 			}
 			return false
 		}
@@ -2819,21 +2823,20 @@ func (a *Account) IsAnthropicOAuthOrSetupToken() bool {
 
 // IsTLSFingerprintEnabled 检查是否启用 TLS 指纹伪装
 // 仅适用于 Anthropic OAuth/SetupToken 类型账号
-// 启用后将模拟 Claude Code (Node.js) 客户端的 TLS 握手特征
+// 默认开启（模拟 Claude Code / Node.js TLS 握手特征），仅当 extra.enable_tls_fingerprint 显式为 false 时关闭
 func (a *Account) IsTLSFingerprintEnabled() bool {
 	// 仅支持 Anthropic OAuth/SetupToken 账号
 	if !a.IsAnthropicOAuthOrSetupToken() {
 		return false
 	}
-	if a.Extra == nil {
-		return false
-	}
-	if v, ok := a.Extra["enable_tls_fingerprint"]; ok {
-		if enabled, ok := v.(bool); ok {
-			return enabled
+	if a.Extra != nil {
+		if v, ok := a.Extra["enable_tls_fingerprint"]; ok {
+			if enabled, ok := v.(bool); ok {
+				return enabled
+			}
 		}
 	}
-	return false
+	return true
 }
 
 // GetTLSFingerprintProfileID 获取账号绑定的 TLS 指纹模板 ID

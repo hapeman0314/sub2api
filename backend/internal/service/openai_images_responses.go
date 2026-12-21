@@ -1898,7 +1898,6 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	if !direct {
 		upstreamReq.Header.Set("Content-Type", "application/json")
 		upstreamReq.Header.Set("Accept", "text/event-stream")
-		upstreamReq.Header.Set("OpenAI-Beta", "responses=experimental")
 	}
 
 	proxyURL := AccountProxyURLFailClosed(account)
