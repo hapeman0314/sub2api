@@ -1,0 +1,21 @@
+backend/internal/server/routes/prompt_audit_route_coverage_test.go
+  s_0442af5c0a95e7::t_1538a455dbdfc3 23,62-66
+backend/internal/service/openai_cpr_video.go
+  s_0442af5c0a95e7::t_a3440035357cde 97
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5d6ba95f60b8b086fd30438180bb3957af265cb7",
+  "prompts": {},
+  "sessions": {
+    "s_0442af5c0a95e7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a1ea-53fe-72d3-9ac1-3b581123377c",
+        "model": "231414/gpt-6.3-astra"
+      },
+      "human_author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
