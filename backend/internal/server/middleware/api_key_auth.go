@@ -338,6 +338,9 @@ func isOpenAICompatibleAPIKeyRequest(c *gin.Context) bool {
 		"/openai/v1/responses",
 		"/responses",
 		"/backend-api/codex/responses",
+		"/v1/openai/backend-api",
+		"/backend-api/files",
+		"/backend-api/ps/mcp",
 		"/v1/files",
 		"/files",
 	} {

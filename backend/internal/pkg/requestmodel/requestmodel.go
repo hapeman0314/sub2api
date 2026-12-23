@@ -35,15 +35,35 @@ var liveRequestRoutes = map[string]bool{
 	"/backend-api/codex/realtime/calls": true,
 }
 
+// cprNativeVideoFilesRoutes 是模型位于 codex_model（而非顶层 model）的入口，
+// 与 CPR 原生视频文件创建 handler 的解析保持一致。
+var cprNativeVideoFilesRoutes = map[string]bool{
+	"/v1/openai/backend-api/files": true,
+	"/backend-api/files":           true,
+}
+
 // IsLiveRequestRoute 报告该路由模板的 handler 是否只读取 session.model。
 func IsLiveRequestRoute(routePath string) bool {
 	return liveRequestRoutes[strings.TrimSpace(routePath)]
 }
 
+// IsCPRNativeVideoFilesRoute 报告该路由模板是否为 CPR 原生视频文件创建入口（模型字段为 codex_model）。
+func IsCPRNativeVideoFilesRoute(routePath string) bool {
+	return cprNativeVideoFilesRoutes[strings.TrimSpace(routePath)]
+}
+
 // FromBodyCandidates 按入口返回所有可被下游解析器绑定的模型值：
-// Live 入口取 session 候选（为空回落顶层候选），其余入口取顶层候选
-// （为空回落 session 候选）。候选包含重复键、大小写变体的全部出现。
+// Live 入口取 session 候选（为空回落顶层候选），CPR 原生视频文件创建入口取 codex_model 候选，
+// 其余入口取顶层候选（为空回落 session 候选）。候选包含重复键、大小写变体的全部出现。
 func FromBodyCandidates(routePath, contentType string, body []byte) []string {
+	if IsCPRNativeVideoFilesRoute(routePath) {
+		if doc := TrimUTF8BOM(body); LooksLikeJSON(doc) {
+			root := gjson.Parse(unsafe.String(unsafe.SliceData(doc), len(doc)))
+			return jsonFieldCandidates(root, "codex_model")
+		}
+		return nil
+	}
+
 	var topLevel, session []string
 	if doc := TrimUTF8BOM(body); LooksLikeJSON(doc) {
 		// 按内容识别 JSON，不看 Content-Type：JSON handler 不校验请求头，且宽容
@@ -104,8 +124,11 @@ func JSONModelPath(body []byte) (string, string) {
 }
 
 // JSONModelPathForRoute 按入口返回合成路由改写应写入的模型路径：Live 入口
-// session.model 优先，其余入口顶层 model 优先。
+// session.model 优先，CPR 原生视频文件创建入口取 codex_model，其余入口顶层 model 优先。
 func JSONModelPathForRoute(routePath string, body []byte) (string, string) {
+	if IsCPRNativeVideoFilesRoute(routePath) {
+		return jsonModelWithPaths(body, []string{"codex_model"})
+	}
 	if IsLiveRequestRoute(routePath) {
 		return jsonModelWithPaths(body, []string{"session.model", "model"})
 	}
@@ -128,9 +151,13 @@ func jsonModelWithPaths(body []byte, paths []string) (string, string) {
 // jsonModelCandidates 返回顶层所有键名大小写不敏感等于 "model" 的字符串值，
 // 按出现顺序保留重复（覆盖 gjson 首 matches 与 encoding/json 末值绑定两类解析器）。
 func jsonModelCandidates(root gjson.Result) []string {
+	return jsonFieldCandidates(root, "model")
+}
+
+func jsonFieldCandidates(root gjson.Result, targetKey string) []string {
 	var out []string
 	root.ForEach(func(key, value gjson.Result) bool {
-		if value.Type == gjson.String && strings.EqualFold(key.String(), "model") {
+		if value.Type == gjson.String && strings.EqualFold(key.String(), targetKey) {
 			if trimmed := strings.TrimSpace(value.String()); trimmed != "" {
 				out = append(out, strings.Clone(trimmed))
 			}

@@ -35,6 +35,16 @@ func cprRelayTargetURL(base string, c *gin.Context) (string, error) {
 		inbound = *original
 	}
 	path := inbound.Path
+	if nativeVideoPath, ok, err := normalizeCPRNativeVideoTargetPath(path); err != nil {
+		return "", err
+	} else if ok {
+		target, err := url.Parse(buildOpenAIEndpointURL(base, nativeVideoPath))
+		if err != nil {
+			return "", fmt.Errorf("invalid cpr gateway URL")
+		}
+		target.RawQuery = inbound.RawQuery
+		return target.String(), nil
+	}
 	for _, prefix := range []string{"/backend-api/codex", "/openai/v1", "/v1"} {
 		if strings.HasPrefix(path, prefix+"/") {
 			path = strings.TrimPrefix(path, prefix)

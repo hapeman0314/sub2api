@@ -15,25 +15,28 @@ import (
 // ──────────────────────────────────────────────────────────
 
 const (
-	EndpointMessages             = "/v1/messages"
-	EndpointSystemOne            = "/v1/systemone"
-	EndpointChatCompletions      = "/v1/chat/completions"
-	EndpointEmbeddings           = "/v1/embeddings"
-	EndpointAlphaSearch          = "/v1/alpha/search"
-	EndpointResponses            = "/v1/responses"
-	EndpointResponsesCompact     = "/v1/responses/compact"
-	EndpointResponsesInputTokens = "/v1/responses/input_tokens"
-	EndpointImagesGenerations    = "/v1/images/generations"
-	EndpointImagesEdits          = "/v1/images/edits"
-	EndpointImageTasks           = "/v1/images/tasks"
-	EndpointVideosGenerations    = "/v1/videos/generations"
-	EndpointVideosEdits          = "/v1/videos/edits"
-	EndpointVideosExtensions     = "/v1/videos/extensions"
-	EndpointVideos               = "/v1/videos"
-	EndpointFiles                = "/v1/files"
-	EndpointSeedanceTasks        = "/api/v3/contents/generations/tasks"
-	EndpointGeminiModels         = "/v1beta/models"
-	EndpointGeminiCachedContents = "/v1beta/cachedContents"
+	EndpointMessages                 = "/v1/messages"
+	EndpointSystemOne                = "/v1/systemone"
+	EndpointChatCompletions          = "/v1/chat/completions"
+	EndpointEmbeddings               = "/v1/embeddings"
+	EndpointAlphaSearch              = "/v1/alpha/search"
+	EndpointResponses                = "/v1/responses"
+	EndpointResponsesCompact         = "/v1/responses/compact"
+	EndpointResponsesInputTokens     = "/v1/responses/input_tokens"
+	EndpointImagesGenerations        = "/v1/images/generations"
+	EndpointImagesEdits              = "/v1/images/edits"
+	EndpointImageTasks               = "/v1/images/tasks"
+	EndpointVideosGenerations        = "/v1/videos/generations"
+	EndpointVideosEdits              = "/v1/videos/edits"
+	EndpointVideosExtensions         = "/v1/videos/extensions"
+	EndpointVideos                   = "/v1/videos"
+	EndpointFiles                    = "/v1/files"
+	EndpointCodexNativeVideoFiles    = "/v1/openai/backend-api/files"
+	EndpointCodexNativeVideoUploaded = "/v1/openai/backend-api/files/:file_id/uploaded"
+	EndpointCodexNativeVideoMCP      = "/v1/openai/backend-api/ps/mcp"
+	EndpointSeedanceTasks            = "/api/v3/contents/generations/tasks"
+	EndpointGeminiModels             = "/v1beta/models"
+	EndpointGeminiCachedContents     = "/v1beta/cachedContents"
 )
 
 const EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
@@ -114,6 +117,12 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointVideosExtensions
 	case strings.Contains(path, EndpointVideos) || strings.Contains(path, "/videos/"):
 		return EndpointVideos
+	case isCodexNativeVideoFilesEndpointPath(path):
+		return EndpointCodexNativeVideoFiles
+	case isCodexNativeVideoUploadedEndpointPath(path):
+		return EndpointCodexNativeVideoUploaded
+	case isCodexNativeVideoMCPEndpointPath(path):
+		return EndpointCodexNativeVideoMCP
 	case isFilesEndpointPath(path):
 		return EndpointFiles
 	case strings.Contains(path, EndpointResponsesCompact) || isResponsesCompactAliasPath(path):
@@ -191,6 +200,27 @@ func isBareOrSubpathOf(path, root string) bool {
 	return path == root || strings.HasPrefix(path, root+"/")
 }
 
+func isCodexNativeVideoFilesEndpointPath(path string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
+	return trimmed == EndpointCodexNativeVideoFiles || trimmed == "/backend-api/files"
+}
+
+func isCodexNativeVideoUploadedEndpointPath(path string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
+	for _, prefix := range []string{"/v1/openai/backend-api/files/", "/backend-api/files/"} {
+		if strings.HasPrefix(trimmed, prefix) && strings.HasSuffix(trimmed, "/uploaded") {
+			fileID := strings.TrimSuffix(strings.TrimPrefix(trimmed, prefix), "/uploaded")
+			return fileID != "" && !strings.Contains(fileID, "/")
+		}
+	}
+	return false
+}
+
+func isCodexNativeVideoMCPEndpointPath(path string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
+	return trimmed == EndpointCodexNativeVideoMCP || trimmed == "/backend-api/ps/mcp"
+}
+
 func isFilesEndpointPath(path string) bool {
 	trimmed := strings.TrimRight(strings.TrimSpace(path), "/")
 	if trimmed == "" {
@@ -220,7 +250,7 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 
 	switch platform {
 	case service.PlatformOpenAI, service.PlatformGrok:
-		if inbound == EndpointEmbeddings || inbound == EndpointAlphaSearch || inbound == EndpointResponsesInputTokens || inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointVideosGenerations || inbound == EndpointVideosEdits || inbound == EndpointVideosExtensions || inbound == EndpointVideos || inbound == EndpointFiles {
+		if inbound == EndpointEmbeddings || inbound == EndpointAlphaSearch || inbound == EndpointResponsesInputTokens || inbound == EndpointImagesGenerations || inbound == EndpointImagesEdits || inbound == EndpointVideosGenerations || inbound == EndpointVideosEdits || inbound == EndpointVideosExtensions || inbound == EndpointVideos || inbound == EndpointFiles || inbound == EndpointCodexNativeVideoFiles || inbound == EndpointCodexNativeVideoUploaded || inbound == EndpointCodexNativeVideoMCP {
 			return inbound
 		}
 		// OpenAI forwards everything to the Responses API.

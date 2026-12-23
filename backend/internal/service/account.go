@@ -108,6 +108,9 @@ const (
 	// 排除 PAT / Agent Identity / 透传 / 影子账号）或显式开启 codex_video_read_bridge 且支持
 	// Responses API 的 OpenAI API Key 账号，用于服务端 video_read 桥接/中继。
 	OpenAIEndpointCapabilityCodexVideoRead OpenAIEndpointCapability = "codex_video_read"
+	// OpenAIEndpointCapabilityCodexNativeVideo 要求 CPR 中继账号（上游 CPR 提供
+	// /v1/openai/backend-api/files、/files/{id}/uploaded 与 /ps/mcp 原生视频能力）。
+	OpenAIEndpointCapabilityCodexNativeVideo OpenAIEndpointCapability = "codex_native_video"
 )
 
 const openAIEndpointCapabilitiesCredentialKey = "openai_capabilities"
@@ -2275,6 +2278,11 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		if a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey && a.Type != AccountTypeCPR {
 			return false
 		}
+	case OpenAIEndpointCapabilityCodexNativeVideo:
+		// Codex 原生视频直传与受限 MCP 目前仅通过 CPR 网关暴露。
+		if !a.IsCPR() || a.GetCPRGatewayBaseURL() == "" {
+			return false
+		}
 	case OpenAIEndpointCapabilityEmbeddings:
 		if a.Type != AccountTypeAPIKey {
 			return false
@@ -2287,7 +2295,7 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	if !found {
 		return true
 	}
-	if capability == OpenAIEndpointCapabilityAlphaSearch && configured[string(OpenAIEndpointCapabilityChatCompletions)] {
+	if (capability == OpenAIEndpointCapabilityAlphaSearch || capability == OpenAIEndpointCapabilityCodexNativeVideo) && configured[string(OpenAIEndpointCapabilityChatCompletions)] {
 		return true
 	}
 	return configured[string(capability)]

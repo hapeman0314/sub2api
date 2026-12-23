@@ -37,10 +37,16 @@ func RegisterGatewayRoutes(
 	// 分组链上的中间件（白名单、字段歧义检查、合成路由）会在 handler 之前读完
 	// 请求体，路由级的上限来不及生效；纯文本入口的上限必须在分组层按路由选择。
 	textBodyRoutes := map[string]bool{
-		"/v1/systemone":                   true,
-		"/v1/alpha/search":                true,
-		"/v1/embeddings":                  true,
-		"/backend-api/codex/alpha/search": true,
+		"/v1/systemone":                                  true,
+		"/v1/alpha/search":                               true,
+		"/v1/embeddings":                                 true,
+		"/v1/openai/backend-api/files":                   true,
+		"/v1/openai/backend-api/files/:file_id/uploaded": true,
+		"/v1/openai/backend-api/ps/mcp":                  true,
+		"/backend-api/codex/alpha/search":                true,
+		"/backend-api/files":                             true,
+		"/backend-api/files/:file_id/uploaded":           true,
+		"/backend-api/ps/mcp":                            true,
 	}
 	groupBodyLimit := func(c *gin.Context) {
 		if textBodyRoutes[c.FullPath()] {
@@ -257,6 +263,9 @@ func RegisterGatewayRoutes(
 			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Responses, h.Gateway.Responses)
 		}))
 		gateway.POST("/alpha/search", h.OpenAIGateway.AlphaSearch)
+		gateway.POST("/openai/backend-api/files", h.OpenAIGateway.CPRNativeVideoFiles)
+		gateway.POST("/openai/backend-api/files/:file_id/uploaded", h.OpenAIGateway.CPRNativeVideoUploaded)
+		gateway.POST("/openai/backend-api/ps/mcp", h.OpenAIGateway.CPRNativeVideoMCP)
 		gateway.GET("/responses", func(c *gin.Context) {
 			h.OpenAIGateway.ResponsesWebSocket(c)
 		})
@@ -424,6 +433,14 @@ func RegisterGatewayRoutes(
 			h.OpenAIGateway.ResponsesWebSocket(c)
 		})
 		codexDirect.GET("/models", codexModelsHandler)
+	}
+	codexBackendAPI := r.Group("/backend-api")
+	codexBackendAPI.Use(groupBodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic)
+	codexBackendAPI.Use(groupAntiDistillation)
+	{
+		codexBackendAPI.POST("/files", h.OpenAIGateway.CPRNativeVideoFiles)
+		codexBackendAPI.POST("/files/:file_id/uploaded", h.OpenAIGateway.CPRNativeVideoUploaded)
+		codexBackendAPI.POST("/ps/mcp", h.OpenAIGateway.CPRNativeVideoMCP)
 	}
 	// OpenAI Chat Completions API（不带v1前缀的别名）— auto-route based on group platform
 	rootRoute(http.MethodPost, "/chat/completions", bodyLimit, func(c *gin.Context) {

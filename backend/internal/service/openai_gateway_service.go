@@ -552,6 +552,8 @@ type OpenAIGatewayService struct {
 	// 剥离跨账号回带（openai_codex_turn_state.go）。
 	openaiCodexTurnStateOrigins sync.Map
 	openaiCodexTurnStateWrites  atomic.Uint64
+	// cprVideoFileBindings: 无外部 GatewayCache 时兜底保存 (apiKey, file_id) → CPR 账号绑定（有界 LRU + TTL 清理）。
+	cprVideoFileBindings sessionMemoryCache
 }
 
 // NewOpenAIGatewayService creates a new OpenAIGatewayService
@@ -808,6 +810,7 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	s.siwcSockets.close()
 	s.openaiCompatSessionResponses.Close()
 	s.openaiCompatAnthropicDigestSessions.Close()
+	s.cprVideoFileBindings.Close()
 	if s.openaiWSPool != nil {
 		s.openaiWSPool.Close()
 	}
