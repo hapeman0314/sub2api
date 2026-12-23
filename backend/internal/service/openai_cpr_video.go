@@ -94,7 +94,7 @@ func normalizeCPRNativeVideoTargetPath(rawPath string) (string, bool, error) {
 	case strings.HasPrefix(rawPath, "/backend-api/"):
 		candidate := strings.TrimPrefix(rawPath, "/backend-api")
 		if candidate != "/files" && candidate != "/ps/mcp" &&
-			!(strings.HasPrefix(candidate, "/files/") && strings.HasSuffix(candidate, "/uploaded")) {
+			(!strings.HasPrefix(candidate, "/files/") || !strings.HasSuffix(candidate, "/uploaded")) {
 			return "", false, nil
 		}
 		rest = candidate

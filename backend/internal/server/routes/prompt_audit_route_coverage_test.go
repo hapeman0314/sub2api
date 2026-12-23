@@ -20,7 +20,7 @@ import (
 func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
 	routeSource, err := os.ReadFile("gateway.go")
 	require.NoError(t, err)
-	pattern := regexp.MustCompile(`(?:gateway|gemini|r|codexDirect|antigravityV1|antigravityV1Beta)\.POST\("([^"]+)"`)
+	pattern := regexp.MustCompile(`(?:gateway|gemini|r|codexDirect|codexBackendAPI|antigravityV1|antigravityV1Beta)\.POST\("([^"]+)"`)
 	matches := pattern.FindAllStringSubmatch(string(routeSource), -1)
 	actual := map[string]struct{}{}
 	for _, match := range matches {
@@ -59,6 +59,11 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
 		"/stt":                       "speech transcription is not a text-generation prompt",
 		"/custom-voices":             "voice profile management has no model prompt",
 		"/files":                     "temporary MP4 staging upload only; prompt inspection occurs on the referencing model request",
+		"/files/:file_id/uploaded":   "video upload completion control-plane callback with no user prompt",
+		"/ps/mcp":                    "video MCP metadata/frame tool control plane; prompt inspection occurs on the referencing model request",
+		"/openai/backend-api/files":  "video upload creation control plane with no user prompt",
+		"/openai/backend-api/files/:file_id/uploaded": "video upload completion control-plane callback with no user prompt",
+		"/openai/backend-api/ps/mcp":                  "video MCP metadata/frame tool control plane; prompt inspection occurs on the referencing model request",
 	}
 
 	unclassified := make([]string, 0)
