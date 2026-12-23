@@ -1,0 +1,34 @@
+backend/internal/handler/endpoint.go
+  h_fd85d35ad73d3a 18-39,120-125,203-223,253
+backend/internal/handler/openai_cpr_video.go
+  h_fd85d35ad73d3a 1-286
+backend/internal/pkg/requestmodel/requestmodel.go
+  h_fd85d35ad73d3a 38-44,50-54,56-57,59-66,127,129-131,154-157,160
+backend/internal/server/middleware/api_key_auth.go
+  h_fd85d35ad73d3a 341-343
+backend/internal/server/routes/cpr_native_video_test.go
+  h_fd85d35ad73d3a 1-383
+backend/internal/server/routes/gateway.go
+  h_fd85d35ad73d3a 40-49,266-268,437-444
+backend/internal/service/account.go
+  h_fd85d35ad73d3a 111-113,2281-2285,2298
+backend/internal/service/openai_cpr_relay.go
+  h_fd85d35ad73d3a 38-47
+backend/internal/service/openai_cpr_video.go
+  h_fd85d35ad73d3a 1-515
+backend/internal/service/openai_cpr_video_test.go
+  h_fd85d35ad73d3a 1-611
+backend/internal/service/openai_gateway_service.go
+  h_fd85d35ad73d3a 555-556,813
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "22670dd1ccd2e10d83533eede2fe3e3e658c6d73",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
