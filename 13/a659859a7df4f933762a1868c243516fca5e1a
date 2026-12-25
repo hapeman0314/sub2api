@@ -1,0 +1,24 @@
+backend/internal/pkg/tlsfingerprint/codex_profile_test.go
+  h_fd85d35ad73d3a 14,16,18,451-1003
+backend/internal/pkg/tlsfingerprint/dialer.go
+  h_fd85d35ad73d3a 17,50-51,57-58,72-73,371-372,380-381,390-391,399-400,451,539,575,591,597,603-614,616-619,621-623,726-728,759,783-786,788-789
+backend/internal/service/openai_raw_relay_ws.go
+  h_fd85d35ad73d3a 133-140
+backend/internal/service/openai_raw_relay_ws_test.go
+  h_fd85d35ad73d3a 7-8,19,607-801
+backend/internal/service/openai_ws_client.go
+  h_fd85d35ad73d3a 6-7,12,21,35-36,86,98-112,123-124,156-163,214,220-226,228,237-246,452-614
+backend/internal/service/openai_ws_client_test.go
+  h_fd85d35ad73d3a 544-759
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "13a659859a7df4f933762a1868c243516fca5e1a",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
