@@ -1,0 +1,16 @@
+backend/internal/pkg/tlsfingerprint/codex_profile_test.go
+  h_fd85d35ad73d3a 658,759-772
+backend/internal/service/openai_ws_client_test.go
+  h_fd85d35ad73d3a 708-709,716-717,730-731
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9129caf141faffc628e38d9708485526d93e1a69",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
