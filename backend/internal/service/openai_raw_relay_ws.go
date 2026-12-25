@@ -130,6 +130,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketRawRelay(
 	}
 	proxyURL := AccountProxyURLFailClosed(account)
 	dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+	if account != nil && account.ID > 0 {
+		dialCtx = withOpenAIWSDialAccountID(dialCtx, account.ID)
+	}
+	if account != nil && account.IsCPR() {
+		// CPR 中继账号由 codex-proxy-rs 负责对 OpenAI 的 TLS 指纹伪装，
+		// sub2api 到 CPR 网关自身走标准 crypto/tls。
+		dialCtx = withOpenAIWSDialStandardTLS(dialCtx)
+	}
 	upstream, status, handshakeHeaders, err := s.getOpenAIWSPassthroughDialer().Dial(dialCtx, wsURL, headers, proxyURL)
 	cancelDial()
 	if err != nil {

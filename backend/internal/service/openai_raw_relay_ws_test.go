@@ -4,6 +4,8 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -600,4 +603,199 @@ func TestOpenAIRawRelayWSErrorTurnTimingAndRequestID(t *testing.T) {
 	require.NotEqual(t, first.requestID, second.requestID, "同一连接的失败轮不能共用记账键")
 	require.NoError(t, h.client.Close(coderws.StatusNormalClosure, ""))
 	require.NoError(t, rawRelayRecv(t, h.serverErr))
+}
+
+type capturingOpenAIWSDialer struct {
+	mu          sync.Mutex
+	accountID   int64
+	standardTLS bool
+	wsURL       string
+	proxyURL    string
+	calls       int
+	returnErr   error
+}
+
+func (d *capturingOpenAIWSDialer) Dial(ctx context.Context, wsURL string, _ http.Header, proxyURL string) (openAIWSClientConn, int, http.Header, error) {
+	d.mu.Lock()
+	d.calls++
+	d.accountID = openAIWSDialAccountIDFromContext(ctx)
+	d.standardTLS = openAIWSDialUsesStandardTLS(ctx)
+	d.wsURL = wsURL
+	d.proxyURL = proxyURL
+	err := d.returnErr
+	d.mu.Unlock()
+	return nil, 0, nil, err
+}
+
+func TestOpenAIRawRelayWS_CPRInjectsAccountIDAndStandardTLS(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	runCase := func(t *testing.T, isCPR bool, configure func(*Account)) (calls int, accountID int64, standardTLS bool, wsURL string, proxyURL string) {
+		t.Helper()
+		dialer := &capturingOpenAIWSDialer{returnErr: errors.New("stop after capture")}
+		cfg := cprTestConfig()
+		cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+		cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+		svc := &OpenAIGatewayService{
+			cfg:                       cfg,
+			openaiWSPassthroughDialer: dialer,
+		}
+		account := newCPRTestAccount()
+		account.ID = 77
+		account.Credentials["base_url"] = "https://cpr.example.com"
+		if !isCPR {
+			rawRelayUseAPIKey(account)
+		}
+		if configure != nil {
+			configure(account)
+		}
+		log := &rawRelayWSHookLog{}
+		ingress, serverErr := startPassthroughLifecycleServerWithHooks(t, context.Background(), svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+			return log.hooks(c)
+		})
+		t.Cleanup(ingress.Close)
+
+		dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		client, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(ingress.URL, "http")+"/v1/responses", nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.CloseNow() })
+		require.NoError(t, client.Write(dialCtx, coderws.MessageText, []byte(rawRelayWSFirstFrame)))
+		_ = rawRelayRecv(t, serverErr)
+
+		dialer.mu.Lock()
+		defer dialer.mu.Unlock()
+		return dialer.calls, dialer.accountID, dialer.standardTLS, dialer.wsURL, dialer.proxyURL
+	}
+
+	t.Run("cpr_uses_standard_tls", func(t *testing.T) {
+		calls, acctID, stdTLS, wsURL, proxyURL := runCase(t, true, nil)
+		require.Equal(t, 1, calls)
+		require.Equal(t, int64(77), acctID)
+		require.True(t, stdTLS, "CPR raw relay WS must opt into standard crypto/tls")
+		require.Equal(t, "wss://cpr.example.com/v1/responses", wsURL)
+		require.Empty(t, proxyURL)
+	})
+
+	t.Run("cpr_preserves_fail_closed_proxy_sentinel", func(t *testing.T) {
+		proxyID := int64(99)
+		calls, acctID, stdTLS, _, proxyURL := runCase(t, true, func(a *Account) {
+			a.ProxyID = &proxyID
+			a.Proxy = nil // proxy configured but unloaded -> fail-closed sentinel
+		})
+		require.Equal(t, 1, calls)
+		require.Equal(t, int64(77), acctID)
+		require.True(t, stdTLS)
+		require.Equal(t, FailClosedProxyURL, proxyURL)
+	})
+
+	t.Run("non_cpr_raw_relay_keeps_default_tls", func(t *testing.T) {
+		calls, acctID, stdTLS, wsURL, _ := runCase(t, false, nil)
+		require.Equal(t, 1, calls)
+		require.Equal(t, int64(77), acctID)
+		require.False(t, stdTLS, "non-CPR raw relay should not force standard TLS")
+		require.Equal(t, "wss://cpr.example.com/v1/responses", wsURL)
+	})
+}
+
+func TestOpenAIRawRelayWS_CPREndToEndWSSUsesStandardTLS(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var (
+		mu       sync.Mutex
+		captured *tls.ClientHelloInfo
+	)
+	frames := make(chan []byte, 4)
+
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leafCert := certSrv.Certificate()
+	certSrv.Close()
+
+	serverTLS := &tls.Config{
+		Certificates:           certs,
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: false,
+		NextProtos:             []string{"h2", "http/1.1"},
+	}
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, payload, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		frames <- payload
+		_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_e2e_wss","usage":{"input_tokens":2,"output_tokens":3}}}`))
+		_, _, _ = conn.Read(r.Context())
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.TLS = &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			copied := *chi
+			copied.CipherSuites = append([]uint16(nil), chi.CipherSuites...)
+			copied.SupportedProtos = append([]string(nil), chi.SupportedProtos...)
+			captured = &copied
+			mu.Unlock()
+			return serverTLS, nil
+		},
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(leafCert)
+
+	cfg := cprTestConfig()
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+	svc := &OpenAIGatewayService{
+		cfg: cfg,
+		openaiWSPassthroughDialer: &coderOpenAIWSClientDialer{
+			proxyClients:       make(map[string]*openAIWSProxyClientEntry),
+			directTLSClients:   make(map[string]*openAIWSProxyClientEntry),
+			standardTLSRootCAs: certPool,
+		},
+	}
+	account := newCPRTestAccount()
+	account.ID = 88
+	account.Credentials["base_url"] = upstream.URL
+
+	log := &rawRelayWSHookLog{}
+	ingress, serverErr := startPassthroughLifecycleServerWithHooks(t, context.Background(), svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+		return log.hooks(c)
+	})
+	t.Cleanup(ingress.Close)
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(ingress.URL, "http")+"/v1/responses", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.CloseNow() })
+
+	require.NoError(t, client.Write(dialCtx, coderws.MessageText, []byte(rawRelayWSFirstFrame)))
+	gotUpstreamFrame := rawRelayRecv(t, frames)
+	require.Equal(t, rawRelayWSFirstFrame, string(gotUpstreamFrame))
+
+	gotClientFrame, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+	require.NoError(t, err)
+	require.Contains(t, string(gotClientFrame), `"resp_e2e_wss"`)
+
+	require.NoError(t, client.Close(coderws.StatusNormalClosure, ""))
+	require.NoError(t, rawRelayRecv(t, serverErr))
+
+	mu.Lock()
+	hello := captured
+	mu.Unlock()
+	require.NotNil(t, hello)
+	require.NotContains(t, hello.SupportedProtos, "h2")
+	require.NotEqual(t, tlsfingerprint.CodexWSRustlsProfile().CipherSuites, hello.CipherSuites, "CPR raw relay WSS must use standard crypto/tls end-to-end")
 }

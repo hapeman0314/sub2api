@@ -541,3 +541,219 @@ func TestCoderOpenAIWSClientDialer_IsolatesTLSSessionCachePerAccount(t *testing.
 	require.NoError(t, err)
 	require.NotSame(t, proxyFirst, proxyAfterExpiry, "expired proxied TLS client must be evicted and recreated on cache hit")
 }
+
+func TestCoderOpenAIWSClientDialer_StandardTLSBypassesUTLSAndPreservesProxyAndCacheIsolation(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		captured     *tls.ClientHelloInfo
+		connectCalls atomic.Int32
+	)
+
+	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certs := certSrv.TLS.Certificates
+	leafCert := certSrv.Certificate()
+	certSrv.Close()
+
+	serverTLS := &tls.Config{
+		Certificates: certs,
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsConn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = wsConn.CloseNow() }()
+
+		msgType, payload, err := wsConn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = wsConn.Write(r.Context(), msgType, payload)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		Certificates: certs,
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			copied := *chi
+			copied.CipherSuites = append([]uint16(nil), chi.CipherSuites...)
+			copied.SupportedProtos = append([]string(nil), chi.SupportedProtos...)
+			captured = &copied
+			mu.Unlock()
+			return serverTLS, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = proxyListener.Close() }()
+
+	go func() {
+		for {
+			clientConn, acceptErr := proxyListener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				req, readErr := http.ReadRequest(br)
+				if readErr != nil || req.Method != http.MethodConnect {
+					return
+				}
+				connectCalls.Add(1)
+				upstreamConn, dialErr := net.DialTimeout("tcp", req.Host, 3*time.Second)
+				if dialErr != nil {
+					_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = upstreamConn.Close() }()
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(upstreamConn, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(c, upstreamConn); done <- struct{}{} }()
+				<-done
+			}(clientConn)
+		}
+	}()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(leafCert)
+
+	profile := tlsfingerprint.CodexWSRustlsProfile()
+	profile.RootCAs = certPool
+
+	dialer := &coderOpenAIWSClientDialer{
+		proxyClients:       make(map[string]*openAIWSProxyClientEntry),
+		directTLSClients:   make(map[string]*openAIWSProxyClientEntry),
+		tlsProfile:         profile,
+		standardTLSRootCAs: certPool,
+	}
+
+	wssURL := "wss://" + strings.TrimPrefix(srv.URL, "https://")
+	proxyURL := "http://" + proxyListener.Addr().String()
+	baseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stdCtx := withOpenAIWSDialStandardTLS(withOpenAIWSDialAccountID(baseCtx, 303))
+
+	// 1. Direct WSS with standard TLS must not use rustls uTLS fingerprint.
+	connDirect, status, _, err := dialer.Dial(stdCtx, wssURL, nil, "")
+	require.NoError(t, err)
+	require.Zero(t, status)
+	require.NoError(t, connDirect.WriteJSON(stdCtx, map[string]string{"mode": "std-direct"}))
+	got, err := connDirect.ReadMessage(stdCtx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"mode":"std-direct"}`, string(got))
+	_ = connDirect.Close()
+
+	mu.Lock()
+	directHello := captured
+	captured = nil
+	mu.Unlock()
+	require.NotNil(t, directHello)
+	require.NotContains(t, directHello.SupportedProtos, "h2", "standard TLS WS dial must not advertise h2 ALPN")
+	require.NotEqual(t, tlsfingerprint.CodexWSRustlsProfile().CipherSuites, directHello.CipherSuites, "standard TLS direct dial must not use uTLS rustls cipher suites")
+
+	// 2. Proxied WSS with standard TLS must still tunnel through proxy and avoid uTLS.
+	connProxied, status, _, err := dialer.Dial(stdCtx, wssURL, nil, proxyURL)
+	require.NoError(t, err)
+	require.Zero(t, status)
+	require.NoError(t, connProxied.WriteJSON(stdCtx, map[string]string{"mode": "std-proxy"}))
+	got, err = connProxied.ReadMessage(stdCtx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"mode":"std-proxy"}`, string(got))
+	_ = connProxied.Close()
+
+	require.Equal(t, int32(1), connectCalls.Load(), "standard TLS proxied wss:// must still tunnel through proxy")
+	mu.Lock()
+	proxyHello := captured
+	mu.Unlock()
+	require.NotNil(t, proxyHello)
+	require.NotContains(t, proxyHello.SupportedProtos, "h2", "standard TLS proxied WS dial must not advertise h2 ALPN")
+	require.NotEqual(t, tlsfingerprint.CodexWSRustlsProfile().CipherSuites, proxyHello.CipherSuites, "standard TLS proxied dial must not use uTLS rustls cipher suites")
+
+	// 3. Cache reuse & isolation: same scope reuses standard client; distinct scopes & uTLS stay isolated.
+	uTLSDirect, err := dialer.directTLSHTTPClientForScope("acct:303")
+	require.NoError(t, err)
+	stdDirect1, err := dialer.standardDirectTLSHTTPClientForScope("acct:303")
+	require.NoError(t, err)
+	stdDirect2, err := dialer.standardDirectTLSHTTPClientForScope("acct:303")
+	require.NoError(t, err)
+	stdDirectOther, err := dialer.standardDirectTLSHTTPClientForScope("acct:399")
+	require.NoError(t, err)
+	require.Same(t, stdDirect1, stdDirect2)
+	require.NotSame(t, stdDirect1, stdDirectOther)
+	require.NotSame(t, uTLSDirect, stdDirect1)
+
+	uTLSProxy, err := dialer.proxyHTTPClientForScope(proxyURL, "acct:303")
+	require.NoError(t, err)
+	stdProxy1, err := dialer.standardProxyHTTPClientForScope(proxyURL, "acct:303")
+	require.NoError(t, err)
+	stdProxy2, err := dialer.standardProxyHTTPClientForScope(proxyURL, "acct:303")
+	require.NoError(t, err)
+	stdProxyOther, err := dialer.standardProxyHTTPClientForScope(proxyURL, "acct:399")
+	require.NoError(t, err)
+	require.Same(t, stdProxy1, stdProxy2)
+	require.NotSame(t, stdProxy1, stdProxyOther)
+	require.NotSame(t, uTLSProxy, stdProxy1)
+
+	// 4. Transport config check for http/https/socks5h standard proxy clients and direct Proxy: nil.
+	trDirect := stdDirect1.Transport.(*http.Transport)
+	require.Nil(t, trDirect.Proxy, "standard direct transport must disable environment proxies")
+	require.NotNil(t, trDirect.DialContext, "standard direct transport must configure bounded DialContext")
+
+	for _, rawProxy := range []string{"http://127.0.0.1:38081", "https://127.0.0.1:38443"} {
+		stdHTTPProxyClient, proxyErr := dialer.standardProxyHTTPClientForScope(rawProxy, "acct:304")
+		require.NoError(t, proxyErr, rawProxy)
+		trHTTP := stdHTTPProxyClient.Transport.(*http.Transport)
+		require.Nil(t, trHTTP.DialTLSContext)
+		require.False(t, trHTTP.ForceAttemptHTTP2)
+		require.NotNil(t, trHTTP.DialContext)
+		require.NotNil(t, trHTTP.Proxy)
+		resolved, resolveErr := trHTTP.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "cpr.example.com"}})
+		require.NoError(t, resolveErr)
+		require.NotNil(t, resolved)
+		require.Equal(t, rawProxy, resolved.String())
+	}
+
+	stdSocksProxyClient, err := dialer.standardProxyHTTPClientForScope("socks5h://127.0.0.1:38082", "acct:304")
+	require.NoError(t, err)
+	trSocks := stdSocksProxyClient.Transport.(*http.Transport)
+	require.Nil(t, trSocks.DialTLSContext)
+	require.False(t, trSocks.ForceAttemptHTTP2)
+	require.NotNil(t, trSocks.DialContext)
+
+	// 5. Plain ws:// with standard TLS (CPR direct) must ignore HTTP_PROXY env var.
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsConn, acceptErr := coderws.Accept(w, r, nil)
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = wsConn.CloseNow() }()
+		msgType, payload, readErr := wsConn.Read(r.Context())
+		if readErr != nil {
+			return
+		}
+		_ = wsConn.Write(r.Context(), msgType, payload)
+	}))
+	defer plainSrv.Close()
+
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	plainWSURL := "ws://" + strings.TrimPrefix(plainSrv.URL, "http://")
+	plainConn, status, _, err := dialer.Dial(stdCtx, plainWSURL, nil, "")
+	require.NoError(t, err, "standard TLS direct ws:// must ignore HTTP_PROXY environment variable")
+	require.Zero(t, status)
+	require.NoError(t, plainConn.WriteJSON(stdCtx, map[string]string{"mode": "std-plain-ws"}))
+	got, err = plainConn.ReadMessage(stdCtx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"mode":"std-plain-ws"}`, string(got))
+	_ = plainConn.Close()
+}

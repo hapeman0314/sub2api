@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -46,17 +47,15 @@ type Profile struct {
 
 // Dialer creates TLS connections with custom fingerprints.
 type Dialer struct {
-	profile      *Profile
-	baseDialer   func(ctx context.Context, network, addr string) (net.Conn, error)
-	sessionCache utls.ClientSessionCache
+	profile    *Profile
+	baseDialer func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // HTTPProxyDialer creates TLS connections through HTTP proxies with custom fingerprints.
 // It handles the CONNECT tunnel establishment before performing TLS handshake.
 type HTTPProxyDialer struct {
-	profile      *Profile
-	proxyURL     *url.URL
-	sessionCache utls.ClientSessionCache
+	profile  *Profile
+	proxyURL *url.URL
 }
 
 // HTTPSProxyDialer creates TLS connections through HTTPS proxies with custom fingerprints.
@@ -64,16 +63,14 @@ type HTTPProxyDialer struct {
 type HTTPSProxyDialer struct {
 	profile        *Profile
 	proxyURL       *url.URL
-	sessionCache   utls.ClientSessionCache
 	ProxyTLSConfig *tls.Config // Optional outer TLS config for proxy connection (used in tests/custom CAs)
 }
 
 // SOCKS5ProxyDialer creates TLS connections through SOCKS5 proxies with custom fingerprints.
 // It uses golang.org/x/net/proxy to establish the SOCKS5 tunnel.
 type SOCKS5ProxyDialer struct {
-	profile      *Profile
-	proxyURL     *url.URL
-	sessionCache utls.ClientSessionCache
+	profile  *Profile
+	proxyURL *url.URL
 }
 
 // Default TLS fingerprint values captured from Claude Code (Node.js 24.x)
@@ -371,9 +368,8 @@ func NewDialer(profile *Profile, baseDialer func(ctx context.Context, network, a
 		}).DialContext
 	}
 	return &Dialer{
-		profile:      profile,
-		baseDialer:   baseDialer,
-		sessionCache: utls.NewLRUClientSessionCache(64),
+		profile:    profile,
+		baseDialer: baseDialer,
 	}
 }
 
@@ -381,9 +377,8 @@ func NewDialer(profile *Profile, baseDialer func(ctx context.Context, network, a
 // It establishes a CONNECT tunnel before performing TLS handshake with custom fingerprint.
 func NewHTTPProxyDialer(profile *Profile, proxyURL *url.URL) *HTTPProxyDialer {
 	return &HTTPProxyDialer{
-		profile:      profile,
-		proxyURL:     proxyURL,
-		sessionCache: utls.NewLRUClientSessionCache(64),
+		profile:  profile,
+		proxyURL: proxyURL,
 	}
 }
 
@@ -392,9 +387,8 @@ func NewHTTPProxyDialer(profile *Profile, proxyURL *url.URL) *HTTPProxyDialer {
 // performs an inner uTLS handshake with the target using the configured fingerprint.
 func NewHTTPSProxyDialer(profile *Profile, proxyURL *url.URL) *HTTPSProxyDialer {
 	return &HTTPSProxyDialer{
-		profile:      profile,
-		proxyURL:     proxyURL,
-		sessionCache: utls.NewLRUClientSessionCache(64),
+		profile:  profile,
+		proxyURL: proxyURL,
 	}
 }
 
@@ -402,9 +396,8 @@ func NewHTTPSProxyDialer(profile *Profile, proxyURL *url.URL) *HTTPSProxyDialer 
 // It establishes a SOCKS5 tunnel before performing TLS handshake with custom fingerprint.
 func NewSOCKS5ProxyDialer(profile *Profile, proxyURL *url.URL) *SOCKS5ProxyDialer {
 	return &SOCKS5ProxyDialer{
-		profile:      profile,
-		proxyURL:     proxyURL,
-		sessionCache: utls.NewLRUClientSessionCache(64),
+		profile:  profile,
+		proxyURL: proxyURL,
 	}
 }
 
@@ -455,7 +448,7 @@ func (d *SOCKS5ProxyDialer) DialTLSContext(ctx context.Context, network, addr st
 	slog.Debug("tls_fingerprint_socks5_tunnel_established")
 
 	// Step 3: Perform TLS handshake on the tunnel with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr, d.sessionCache)
+	return performTLSHandshake(ctx, conn, d.profile, addr)
 }
 
 // establishHTTPConnectTunnel writes an HTTP CONNECT request over conn (plain TCP or TLS-to-proxy)
@@ -543,7 +536,7 @@ func (d *HTTPSProxyDialer) DialTLSContext(ctx context.Context, network, addr str
 		return nil, err
 	}
 
-	return performTLSHandshake(ctx, outerTLSConn, d.profile, addr, d.sessionCache)
+	return performTLSHandshake(ctx, outerTLSConn, d.profile, addr)
 }
 
 // DialTLSContext establishes a TLS connection through HTTP proxy with the configured fingerprint.
@@ -579,7 +572,7 @@ func (d *HTTPProxyDialer) DialTLSContext(ctx context.Context, network, addr stri
 	}
 
 	// Step 4: Perform TLS handshake on the tunnel with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr, d.sessionCache)
+	return performTLSHandshake(ctx, conn, d.profile, addr)
 }
 
 // DialTLSContext establishes a TLS connection with the configured fingerprint.
@@ -595,22 +588,39 @@ func (d *Dialer) DialTLSContext(ctx context.Context, network, addr string) (net.
 	slog.Debug("tls_fingerprint_tcp_connected", "addr", addr)
 
 	// Perform TLS handshake with utls fingerprint
-	return performTLSHandshake(ctx, conn, d.profile, addr, d.sessionCache)
+	return performTLSHandshake(ctx, conn, d.profile, addr)
 }
 
 // performTLSHandshake performs the uTLS handshake on an established connection.
 // It builds a ClientHello spec from the profile, applies it, and completes the handshake.
 // On failure, conn is closed and an error is returned.
-func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, addr string, sessionCache utls.ClientSessionCache) (net.Conn, error) {
+func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, addr string) (retConn net.Conn, retErr error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
 	}
 
+	defer func() {
+		if r := recover(); r != nil {
+			_ = conn.Close()
+			slog.Error("tls_fingerprint_handshake_panic_recovered",
+				"host", host,
+				"panic", fmt.Sprint(r),
+				"stack", string(debug.Stack()))
+			retConn = nil
+			retErr = fmt.Errorf("TLS handshake panicked: %v", r)
+		}
+	}()
+
 	spec := buildClientHelloSpecFromProfile(profile)
+	// Disable TLS session resumption explicitly: custom ClientHelloSpec templates
+	// do not include a trailing UtlsPreSharedKeyExtension (and uTLS v1.8.2 does not
+	// support PSK reprocessing on HelloRetryRequest), so enabling a ClientSessionCache
+	// would panic in initPskExt on subsequent handshakes.
 	tlsCfg := &utls.Config{
-		ServerName:         host,
-		ClientSessionCache: sessionCache,
+		ServerName:                         host,
+		SessionTicketsDisabled:             true,
+		PreferSkipResumptionOnNilExtension: true,
 	}
 	if profile != nil && profile.RootCAs != nil {
 		tlsCfg.RootCAs = profile.RootCAs
@@ -713,7 +723,9 @@ func buildClientHelloSpecFromProfile(profile *Profile) *utls.ClientHelloSpec {
 
 	supportedVersions := []uint16{utls.VersionTLS13, utls.VersionTLS12}
 	if profile != nil && len(profile.SupportedVersions) > 0 {
-		supportedVersions = profile.SupportedVersions
+		// Copy to avoid mutating the shared Profile slice when uTLS replaces
+		// GREASE placeholders in place during ApplyPreset.
+		supportedVersions = append([]uint16(nil), profile.SupportedVersions...)
 	}
 
 	keyShareGroups := defaultKeyShareGroups
@@ -744,6 +756,7 @@ func buildClientHelloSpecFromProfile(profile *Profile) *utls.ClientHelloSpec {
 	// Parametric extensions (curves, sigalgs, etc.) are populated with resolved profile values.
 	// Unknown IDs use GenericExtension (sends type ID with empty data).
 	extensions := make([]utls.TLSExtension, 0, len(extOrder)+2)
+	seenSessionTicket := false
 	for _, id := range extOrder {
 		if isGREASEValue(id) {
 			extensions = append(extensions, &utls.UtlsGREASEExtension{})
@@ -767,7 +780,13 @@ func buildClientHelloSpecFromProfile(profile *Profile) *utls.ClientHelloSpec {
 		case 23: // extended_master_secret
 			extensions = append(extensions, &utls.ExtendedMasterSecretExtension{})
 		case 35: // session_ticket
+			if seenSessionTicket {
+				continue
+			}
+			seenSessionTicket = true
 			extensions = append(extensions, &utls.SessionTicketExtension{})
+		case 41: // pre_shared_key (session resumption is disabled; never emit empty GenericExtension)
+			continue
 		case 43: // supported_versions
 			extensions = append(extensions, &utls.SupportedVersionsExtension{Versions: supportedVersions})
 		case 45: // psk_key_exchange_modes

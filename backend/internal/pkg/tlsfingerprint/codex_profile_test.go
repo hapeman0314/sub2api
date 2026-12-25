@@ -11,8 +11,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
@@ -443,5 +446,558 @@ func TestHTTPSProxyDialer_OuterTLSConnectAndInnerUTLS(t *testing.T) {
 	}
 	if len(innerHello.SupportedCurves) == 0 || innerHello.SupportedCurves[0] != tls.CurveID(utls.X25519MLKEM768) {
 		t.Fatalf("expected inner TLS ClientHello to advertise X25519MLKEM768 first, got %v", innerHello.SupportedCurves)
+	}
+}
+
+func TestDialTLSContext_TLS13RepeatedHandshakesWithSessionTicketsNoPanic(t *testing.T) {
+	var (
+		ticketsIssued      atomic.Int32
+		serverResumedCount atomic.Int32
+	)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && r.TLS.DidResume {
+			serverResumedCount.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	var srvTLS *tls.Config
+	srvTLS = &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: false,
+		NextProtos:             []string{"http/1.1"},
+		WrapSession: func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
+			ticketsIssued.Add(1)
+			return srvTLS.EncryptTicket(cs, ss)
+		},
+	}
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(srv.Certificate())
+
+	// Local HTTP CONNECT proxy for testing HTTPProxyDialer repeated handshakes.
+	httpProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http proxy: %v", err)
+	}
+	defer func() { _ = httpProxyLn.Close() }()
+	go serveConnectProxy(httpProxyLn)
+
+	// Local HTTPS CONNECT proxy for testing HTTPSProxyDialer repeated handshakes.
+	proxyCertSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	proxyCerts := proxyCertSrv.TLS.Certificates
+	proxyLeaf := proxyCertSrv.Certificate()
+	proxyCertSrv.Close()
+	proxyRoots := x509.NewCertPool()
+	proxyRoots.AddCert(proxyLeaf)
+
+	httpsProxyLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: proxyCerts})
+	if err != nil {
+		t.Fatalf("listen https proxy: %v", err)
+	}
+	defer func() { _ = httpsProxyLn.Close() }()
+	go serveConnectProxy(httpsProxyLn)
+
+	// Local SOCKS5 proxy for testing SOCKS5ProxyDialer repeated handshakes.
+	socks5ProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen socks5 proxy: %v", err)
+	}
+	defer func() { _ = socks5ProxyLn.Close() }()
+	go serveMinimalSOCKS5Proxy(socks5ProxyLn)
+
+	httpProxyURL, _ := url.Parse("http://" + httpProxyLn.Addr().String())
+	httpsProxyURL, _ := url.Parse("https://" + httpsProxyLn.Addr().String())
+	socks5ProxyURL, _ := url.Parse("socks5://" + socks5ProxyLn.Addr().String())
+	socks5hProxyURL, _ := url.Parse("socks5h://" + socks5ProxyLn.Addr().String())
+
+	cases := []struct {
+		name    string
+		dialTLS func(ctx context.Context, network, addr string) (net.Conn, error)
+	}{
+		{
+			name: "direct_codex_rustls",
+			dialTLS: func() func(context.Context, string, string) (net.Conn, error) {
+				p := CodexRustlsProfile()
+				p.RootCAs = certPool
+				d, dialErr := NewDialTLSContext(p, nil)
+				if dialErr != nil {
+					t.Fatalf("NewDialTLSContext: %v", dialErr)
+				}
+				return d
+			}(),
+		},
+		{
+			name: "direct_codex_ws_rustls",
+			dialTLS: func() func(context.Context, string, string) (net.Conn, error) {
+				p := CodexWSRustlsProfile()
+				p.RootCAs = certPool
+				d, dialErr := NewDialTLSContext(p, nil)
+				if dialErr != nil {
+					t.Fatalf("NewDialTLSContext: %v", dialErr)
+				}
+				return d
+			}(),
+		},
+		{
+			name: "direct_nodejs_default",
+			dialTLS: func() func(context.Context, string, string) (net.Conn, error) {
+				p := NodeJSDefaultProfile()
+				p.RootCAs = certPool
+				d, dialErr := NewDialTLSContext(p, nil)
+				if dialErr != nil {
+					t.Fatalf("NewDialTLSContext: %v", dialErr)
+				}
+				return d
+			}(),
+		},
+		{
+			name: "http_proxy_codex_ws_rustls",
+			dialTLS: func() func(context.Context, string, string) (net.Conn, error) {
+				p := CodexWSRustlsProfile()
+				p.RootCAs = certPool
+				d, dialErr := NewDialTLSContext(p, httpProxyURL)
+				if dialErr != nil {
+					t.Fatalf("NewDialTLSContext: %v", dialErr)
+				}
+				return d
+			}(),
+		},
+		{
+			name: "https_proxy_codex_ws_rustls",
+			dialTLS: func() func(context.Context, string, string) (net.Conn, error) {
+				p := CodexWSRustlsProfile()
+				p.RootCAs = certPool
+				d := NewHTTPSProxyDialer(p, httpsProxyURL)
+				d.ProxyTLSConfig = &tls.Config{RootCAs: proxyRoots, ServerName: "127.0.0.1"}
+				return d.DialTLSContext
+			}(),
+		},
+		{
+			name: "socks5_proxy_codex_ws_rustls",
+			dialTLS: func() func(context.Context, string, string) (net.Conn, error) {
+				p := CodexWSRustlsProfile()
+				p.RootCAs = certPool
+				d, dialErr := NewDialTLSContext(p, socks5ProxyURL)
+				if dialErr != nil {
+					t.Fatalf("NewDialTLSContext: %v", dialErr)
+				}
+				return d
+			}(),
+		},
+		{
+			name: "socks5h_proxy_codex_ws_rustls",
+			dialTLS: func() func(context.Context, string, string) (net.Conn, error) {
+				p := CodexWSRustlsProfile()
+				p.RootCAs = certPool
+				d, dialErr := NewDialTLSContext(p, socks5hProxyURL)
+				if dialErr != nil {
+					t.Fatalf("NewDialTLSContext: %v", dialErr)
+				}
+				return d
+			}(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeTickets := ticketsIssued.Load()
+			client := &http.Client{
+				Transport: &http.Transport{
+					DialTLSContext:    tc.dialTLS,
+					ForceAttemptHTTP2: false,
+					DisableKeepAlives: true,
+				},
+			}
+			for i := 0; i < 3; i++ {
+				resp, reqErr := client.Get(srv.URL)
+				if reqErr != nil {
+					t.Fatalf("handshake #%d failed: %v", i+1, reqErr)
+				}
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr != nil {
+					t.Fatalf("handshake #%d read body failed: %v", i+1, readErr)
+				}
+				if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+					t.Fatalf("handshake #%d unexpected response: status=%d body=%q", i+1, resp.StatusCode, string(body))
+				}
+				if resp.TLS == nil {
+					t.Fatalf("handshake #%d missing TLS connection state", i+1)
+				}
+				if resp.TLS.Version != tls.VersionTLS13 {
+					t.Fatalf("handshake #%d expected TLS 1.3, got 0x%x", i+1, resp.TLS.Version)
+				}
+				if resp.TLS.DidResume {
+					t.Fatalf("handshake #%d unexpectedly resumed TLS session", i+1)
+				}
+			}
+			if ticketsIssued.Load() <= beforeTickets {
+				t.Fatalf("expected server to actually issue TLS 1.3 session tickets during repeated handshakes")
+			}
+		})
+	}
+	if serverResumedCount.Load() != 0 {
+		t.Fatalf("server observed %d resumed handshakes, want 0", serverResumedCount.Load())
+	}
+}
+
+func TestDialTLSContext_TLS12AndHRRRepeatedHandshakes(t *testing.T) {
+	t.Run("tls12_repeated_with_tickets", func(t *testing.T) {
+		var ticketsIssued atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "tls12")
+		}))
+		var srvTLS *tls.Config
+		srvTLS = &tls.Config{
+			MinVersion:             tls.VersionTLS12,
+			MaxVersion:             tls.VersionTLS12,
+			SessionTicketsDisabled: false,
+			NextProtos:             []string{"http/1.1"},
+			WrapSession: func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
+				ticketsIssued.Add(1)
+				return srvTLS.EncryptTicket(cs, ss)
+			},
+		}
+		srv.TLS = srvTLS
+		srv.StartTLS()
+		defer srv.Close()
+
+		certPool := x509.NewCertPool()
+		certPool.AddCert(srv.Certificate())
+		p := CodexWSRustlsProfile()
+		p.RootCAs = certPool
+		dialTLS, err := NewDialTLSContext(p, nil)
+		if err != nil {
+			t.Fatalf("NewDialTLSContext: %v", err)
+		}
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialTLSContext:    dialTLS,
+				ForceAttemptHTTP2: false,
+				DisableKeepAlives: true,
+			},
+		}
+		for i := 0; i < 3; i++ {
+			resp, reqErr := client.Get(srv.URL)
+			if reqErr != nil {
+				t.Fatalf("TLS 1.2 handshake #%d failed: %v", i+1, reqErr)
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != "tls12" {
+				t.Fatalf("TLS 1.2 handshake #%d unexpected response: err=%v status=%d body=%q", i+1, readErr, resp.StatusCode, string(body))
+			}
+			if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS12 || resp.TLS.DidResume {
+				t.Fatalf("TLS 1.2 handshake #%d unexpected TLS state: %+v", i+1, resp.TLS)
+			}
+		}
+		if ticketsIssued.Load() == 0 {
+			t.Fatalf("expected TLS 1.2 server to issue session tickets")
+		}
+	})
+
+	t.Run("tls13_hello_retry_request_x25519_repeated", func(t *testing.T) {
+		// Server only accepts X25519 while CodexRustlsProfile sends only
+		// X25519MLKEM768 as its initial key share, forcing a TLS 1.3 HRR.
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "hrr")
+		}))
+		srv.TLS = &tls.Config{
+			MinVersion:             tls.VersionTLS13,
+			MaxVersion:             tls.VersionTLS13,
+			CurvePreferences:       []tls.CurveID{tls.X25519},
+			SessionTicketsDisabled: false,
+			NextProtos:             []string{"http/1.1"},
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		certPool := x509.NewCertPool()
+		certPool.AddCert(srv.Certificate())
+		p := CodexWSRustlsProfile()
+		p.RootCAs = certPool
+		dialTLS, err := NewDialTLSContext(p, nil)
+		if err != nil {
+			t.Fatalf("NewDialTLSContext: %v", err)
+		}
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialTLSContext:    dialTLS,
+				ForceAttemptHTTP2: false,
+				DisableKeepAlives: true,
+			},
+		}
+		for i := 0; i < 3; i++ {
+			resp, reqErr := client.Get(srv.URL)
+			if reqErr != nil {
+				t.Fatalf("HRR handshake #%d failed: %v", i+1, reqErr)
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != "hrr" {
+				t.Fatalf("HRR handshake #%d unexpected response: err=%v status=%d body=%q", i+1, readErr, resp.StatusCode, string(body))
+			}
+			if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.DidResume {
+				t.Fatalf("HRR handshake #%d unexpected TLS state: %+v", i+1, resp.TLS)
+			}
+		}
+	})
+}
+
+type panickingWriteConn struct {
+	closed atomic.Bool
+}
+
+func (c *panickingWriteConn) Read([]byte) (int, error)       { return 0, io.EOF }
+func (c *panickingWriteConn) Write([]byte) (int, error)      { panic("simulated utls panic") }
+func (c *panickingWriteConn) Close() error                   { c.closed.Store(true); return nil }
+func (c *panickingWriteConn) LocalAddr() net.Addr            { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+func (c *panickingWriteConn) RemoteAddr() net.Addr           { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443} }
+func (c *panickingWriteConn) SetDeadline(time.Time) error    { return nil }
+func (c *panickingWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *panickingWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestPerformTLSHandshake_RecoversPanicAndClosesConn(t *testing.T) {
+	raw := &panickingWriteConn{}
+	conn, err := performTLSHandshake(context.Background(), raw, CodexWSRustlsProfile(), "example.com:443")
+	if conn != nil {
+		t.Fatalf("expected nil conn on recovered panic, got %T", conn)
+	}
+	if err == nil || !strings.Contains(err.Error(), "TLS handshake panicked") {
+		t.Fatalf("expected recovered panic error, got %v", err)
+	}
+	if !raw.closed.Load() {
+		t.Fatalf("expected underlying net.Conn to be closed on recovered panic")
+	}
+}
+
+func TestBuildClientHelloSpec_SanitizesSessionExtensions(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: false,
+		NextProtos:             []string{"http/1.1"},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(srv.Certificate())
+
+	origExts := []uint16{43, 0, 10, 11, 13, 23, 16, 45, 35, 41, 35, 51, 41}
+	origVersions := []uint16{utls.GREASE_PLACEHOLDER, utls.VersionTLS13, utls.VersionTLS12}
+	customProfile := &Profile{
+		Name:              "Custom With Duplicate 35 and 41 and GREASE Version",
+		EnableGREASE:      true,
+		SupportedVersions: append([]uint16(nil), origVersions...),
+		Extensions:        append([]uint16(nil), origExts...),
+		RootCAs:           certPool,
+	}
+
+	spec := buildClientHelloSpecFromProfile(customProfile)
+	// Expected extensions after dropping both 41s and the duplicate 35: 10 extensions.
+	if len(spec.Extensions) != 10 {
+		t.Fatalf("expected 10 sanitized extensions, got %d", len(spec.Extensions))
+	}
+	ticketCount := 0
+	ticketIdx := -1
+	for i, ext := range spec.Extensions {
+		if _, ok := ext.(*utls.SessionTicketExtension); ok {
+			ticketCount++
+			ticketIdx = i
+		}
+		if _, ok := ext.(utls.PreSharedKeyExtension); ok {
+			t.Fatalf("PSK extension must not be present in sanitized ClientHelloSpec")
+		}
+		if gen, ok := ext.(*utls.GenericExtension); ok && gen.Id == 41 {
+			t.Fatalf("extension 41 must not be emitted as GenericExtension")
+		}
+	}
+	if ticketCount != 1 || ticketIdx != 8 {
+		t.Fatalf("expected single extension 35 kept at first position (index 8), got count=%d idx=%d", ticketCount, ticketIdx)
+	}
+	if !reflect.DeepEqual(customProfile.Extensions, origExts) {
+		t.Fatalf("buildClientHelloSpecFromProfile mutated original Extensions slice")
+	}
+
+	// Profile without 35 must not auto-insert 35.
+	noTicketProfile := &Profile{
+		Name:       "No Ticket",
+		Extensions: []uint16{43, 0, 10, 13, 16, 51},
+	}
+	noTicketSpec := buildClientHelloSpecFromProfile(noTicketProfile)
+	for _, ext := range noTicketSpec.Extensions {
+		if _, ok := ext.(*utls.SessionTicketExtension); ok {
+			t.Fatalf("profile without extension 35 must not auto-insert SessionTicketExtension")
+		}
+	}
+
+	// Shared custom profile with GREASE in SupportedVersions must be safe under concurrent handshakes
+	// and never mutate customProfile.SupportedVersions.
+	dialTLS, err := NewDialTLSContext(customProfile, nil)
+	if err != nil {
+		t.Fatalf("NewDialTLSContext: %v", err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 12)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := &http.Client{
+				Transport: &http.Transport{
+					DialTLSContext:    dialTLS,
+					ForceAttemptHTTP2: false,
+					DisableKeepAlives: true,
+				},
+			}
+			for i := 0; i < 3; i++ {
+				resp, reqErr := client.Get(srv.URL)
+				if reqErr != nil {
+					errCh <- reqErr
+					return
+				}
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != "ok" {
+					errCh <- io.ErrUnexpectedEOF
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for reqErr := range errCh {
+		t.Fatalf("concurrent custom profile handshake failed: %v", reqErr)
+	}
+	if !reflect.DeepEqual(customProfile.SupportedVersions, origVersions) {
+		t.Fatalf("shared customProfile.SupportedVersions was mutated: got %#x, want %#x", customProfile.SupportedVersions, origVersions)
+	}
+}
+
+func serveMinimalSOCKS5Proxy(ln net.Listener) {
+	for {
+		c, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		go func(clientConn net.Conn) {
+			defer func() { _ = clientConn.Close() }()
+			hdr := make([]byte, 2)
+			if _, err := io.ReadFull(clientConn, hdr); err != nil || hdr[0] != 0x05 {
+				return
+			}
+			methods := make([]byte, int(hdr[1]))
+			if _, err := io.ReadFull(clientConn, methods); err != nil {
+				return
+			}
+			if _, err := clientConn.Write([]byte{0x05, 0x00}); err != nil {
+				return
+			}
+			reqHdr := make([]byte, 4)
+			if _, err := io.ReadFull(clientConn, reqHdr); err != nil || reqHdr[0] != 0x05 || reqHdr[1] != 0x01 {
+				return
+			}
+			var host string
+			switch reqHdr[3] {
+			case 0x01: // IPv4
+				addr := make([]byte, 4)
+				if _, err := io.ReadFull(clientConn, addr); err != nil {
+					return
+				}
+				host = net.IP(addr).String()
+			case 0x03: // Domain
+				lenBuf := make([]byte, 1)
+				if _, err := io.ReadFull(clientConn, lenBuf); err != nil {
+					return
+				}
+				domain := make([]byte, int(lenBuf[0]))
+				if _, err := io.ReadFull(clientConn, domain); err != nil {
+					return
+				}
+				host = string(domain)
+			case 0x04: // IPv6
+				addr := make([]byte, 16)
+				if _, err := io.ReadFull(clientConn, addr); err != nil {
+					return
+				}
+				host = net.IP(addr).String()
+			default:
+				return
+			}
+			portBuf := make([]byte, 2)
+			if _, err := io.ReadFull(clientConn, portBuf); err != nil {
+				return
+			}
+			port := int(portBuf[0])<<8 | int(portBuf[1])
+			upConn, dialErr := net.Dial("tcp", net.JoinHostPort(host, strings.TrimSpace(time.Duration(0).String()[:0])+itoaPort(port)))
+			if dialErr != nil {
+				_, _ = clientConn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				return
+			}
+			defer func() { _ = upConn.Close() }()
+			if _, err := clientConn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+				return
+			}
+			done := make(chan struct{}, 2)
+			go func() { _, _ = io.Copy(upConn, clientConn); done <- struct{}{} }()
+			go func() { _, _ = io.Copy(clientConn, upConn); done <- struct{}{} }()
+			<-done
+		}(c)
+	}
+}
+
+func itoaPort(port int) string {
+	if port == 0 {
+		return "0"
+	}
+	var buf [6]byte
+	i := len(buf)
+	for port > 0 {
+		i--
+		buf[i] = byte('0' + port%10)
+		port /= 10
+	}
+	return string(buf[i:])
+}
+
+func serveConnectProxy(ln net.Listener) {
+	for {
+		c, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		go func(clientConn net.Conn) {
+			defer func() { _ = clientConn.Close() }()
+			br := bufio.NewReader(clientConn)
+			req, readErr := http.ReadRequest(br)
+			if readErr != nil || req.Method != http.MethodConnect {
+				return
+			}
+			upConn, dialErr := net.Dial("tcp", req.Host)
+			if dialErr != nil {
+				_, _ = io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+				return
+			}
+			defer func() { _ = upConn.Close() }()
+			_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			done := make(chan struct{}, 2)
+			go func() { _, _ = io.Copy(upConn, br); done <- struct{}{} }()
+			go func() { _, _ = io.Copy(clientConn, upConn); done <- struct{}{} }()
+			<-done
+		}(c)
 	}
 }
