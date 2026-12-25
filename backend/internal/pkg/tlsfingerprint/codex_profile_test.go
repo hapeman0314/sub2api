@@ -655,7 +655,7 @@ func TestDialTLSContext_TLS12AndHRRRepeatedHandshakes(t *testing.T) {
 			_, _ = io.WriteString(w, "tls12")
 		}))
 		var srvTLS *tls.Config
-		srvTLS = &tls.Config{
+		srvTLS = &tls.Config{ //nolint:gosec // intentionally pins TLS 1.2 to verify TLS 1.2 session ticket regression
 			MinVersion:             tls.VersionTLS12,
 			MaxVersion:             tls.VersionTLS12,
 			SessionTicketsDisabled: false,
@@ -756,14 +756,20 @@ type panickingWriteConn struct {
 	closed atomic.Bool
 }
 
-func (c *panickingWriteConn) Read([]byte) (int, error)       { return 0, io.EOF }
-func (c *panickingWriteConn) Write([]byte) (int, error)      { panic("simulated utls panic") }
-func (c *panickingWriteConn) Close() error                   { c.closed.Store(true); return nil }
-func (c *panickingWriteConn) LocalAddr() net.Addr            { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
-func (c *panickingWriteConn) RemoteAddr() net.Addr           { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443} }
-func (c *panickingWriteConn) SetDeadline(time.Time) error    { return nil }
-func (c *panickingWriteConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *panickingWriteConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *panickingWriteConn) Read([]byte) (int, error)  { return 0, io.EOF }
+func (c *panickingWriteConn) Write([]byte) (int, error) { panic("simulated utls panic") }
+func (c *panickingWriteConn) Close() error              { c.closed.Store(true); return nil }
+func (c *panickingWriteConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+}
+func (c *panickingWriteConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
+}
+func (c *panickingWriteConn) SetDeadline(time.Time) error     { return nil }
+func (c *panickingWriteConn) SetReadDeadline(time.Time) error { return nil }
+func (c *panickingWriteConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
 
 func TestPerformTLSHandshake_RecoversPanicAndClosesConn(t *testing.T) {
 	raw := &panickingWriteConn{}

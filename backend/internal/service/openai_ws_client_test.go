@@ -705,14 +705,16 @@ func TestCoderOpenAIWSClientDialer_StandardTLSBypassesUTLSAndPreservesProxyAndCa
 	require.NotSame(t, uTLSProxy, stdProxy1)
 
 	// 4. Transport config check for http/https/socks5h standard proxy clients and direct Proxy: nil.
-	trDirect := stdDirect1.Transport.(*http.Transport)
+	trDirect, ok := stdDirect1.Transport.(*http.Transport)
+	require.True(t, ok)
 	require.Nil(t, trDirect.Proxy, "standard direct transport must disable environment proxies")
 	require.NotNil(t, trDirect.DialContext, "standard direct transport must configure bounded DialContext")
 
 	for _, rawProxy := range []string{"http://127.0.0.1:38081", "https://127.0.0.1:38443"} {
 		stdHTTPProxyClient, proxyErr := dialer.standardProxyHTTPClientForScope(rawProxy, "acct:304")
 		require.NoError(t, proxyErr, rawProxy)
-		trHTTP := stdHTTPProxyClient.Transport.(*http.Transport)
+		trHTTP, okHTTP := stdHTTPProxyClient.Transport.(*http.Transport)
+		require.True(t, okHTTP)
 		require.Nil(t, trHTTP.DialTLSContext)
 		require.False(t, trHTTP.ForceAttemptHTTP2)
 		require.NotNil(t, trHTTP.DialContext)
@@ -725,7 +727,8 @@ func TestCoderOpenAIWSClientDialer_StandardTLSBypassesUTLSAndPreservesProxyAndCa
 
 	stdSocksProxyClient, err := dialer.standardProxyHTTPClientForScope("socks5h://127.0.0.1:38082", "acct:304")
 	require.NoError(t, err)
-	trSocks := stdSocksProxyClient.Transport.(*http.Transport)
+	trSocks, okSocks := stdSocksProxyClient.Transport.(*http.Transport)
+	require.True(t, okSocks)
 	require.Nil(t, trSocks.DialTLSContext)
 	require.False(t, trSocks.ForceAttemptHTTP2)
 	require.NotNil(t, trSocks.DialContext)
