@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -425,7 +426,7 @@ func (s *OpenAIGatewayService) patchOpenAIRawRelayWSFrame(
 				return nil, err
 			}
 		}
-		meta.captureRequestedReasoningEffort(frame, requestModel)
+		meta.captureRequestedReasoningEffort(frame, requestModel, requestModel)
 		meta.updateFromResponseCreate(frame, requestModel, requestModel)
 		SetOpsUpstreamModel(c, requestModel)
 		return frame, nil
@@ -434,7 +435,6 @@ func (s *OpenAIGatewayService) patchOpenAIRawRelayWSFrame(
 	if err != nil {
 		return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
 	}
-	meta.captureRequestedReasoningEffort(frame, requestModel)
 	if hooks.MapRequestModel != nil {
 		mapped, err := hooks.MapRequestModel(turn, requestModel)
 		if err != nil {
@@ -448,6 +448,14 @@ func (s *OpenAIGatewayService) patchOpenAIRawRelayWSFrame(
 	if model == "" {
 		model = requestModel
 	}
+	if hooks != nil && strings.TrimSpace(hooks.MaxReasoningEffort) != "" && openai.GPT63ModelID(model) != "" {
+		if capped, changed, policyErr := applyReasoningEffortPolicy(patched, model, hooks.MaxReasoningEffort, nil, hooks.MaxReasoningEffortOverLimit, nil, true); policyErr != nil {
+			return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
+		} else if changed {
+			patched = capped
+		}
+	}
+	meta.captureRequestedReasoningEffort(frame, model, requestModel)
 	patched, blocked, err := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, model, patched)
 	if err != nil {
 		return nil, err

@@ -141,19 +141,24 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 		return false, "", ""
 	}
 	if statusCode == http.StatusOK {
-		// On 200 OK streams, only consider SSE error envelopes.
+		// On 200 OK streams, only consider SSE error envelopes (including Responses response.failed).
 		eventType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "type").String()))
-		if eventType != "error" && !gjson.GetBytes(payload, "error").Exists() {
+		if eventType != "error" && eventType != "response.failed" &&
+			!gjson.GetBytes(payload, "error").Exists() &&
+			!gjson.GetBytes(payload, "response.error").IsObject() {
 			return false, "", ""
 		}
 	}
 
-	rawParam := strings.TrimSpace(gjson.GetBytes(payload, "error.param").String())
+	rawParam := strings.TrimSpace(firstNonEmpty(
+		gjson.GetBytes(payload, "error.param").String(),
+		gjson.GetBytes(payload, "response.error.param").String(),
+	))
 	if rawParam != "" {
 		return false, "", ""
 	}
 
-	msg := strings.TrimSpace(extractUpstreamErrorMessage(payload))
+	msg := extractClaudeSafeguardErrorMessage(payload)
 	lowerMsg := strings.ToLower(msg)
 	if isNonContentPolicyUpstreamError(lowerMsg) {
 		return false, "", ""
@@ -163,12 +168,21 @@ func DetectClaudeSafeguardError(statusCode int, payload []byte) (hit bool, categ
 		return true, ContentModerationActionClaudeSafeguard + ":content_filter", msg
 	}
 
-	lowerCode := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(payload)))
-	lowerType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
+	lowerCode := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		extractUpstreamErrorCode(payload),
+		gjson.GetBytes(payload, "response.error.code").String(),
+	)))
+	lowerType := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		gjson.GetBytes(payload, "error.type").String(),
+		gjson.GetBytes(payload, "response.error.type").String(),
+	)))
 	detailCat := strings.ToLower(strings.TrimSpace(firstNonEmpty(
 		gjson.GetBytes(payload, "error.details.category").String(),
 		gjson.GetBytes(payload, "error.category").String(),
 		gjson.GetBytes(payload, "stop_details.category").String(),
+		gjson.GetBytes(payload, "response.error.details.category").String(),
+		gjson.GetBytes(payload, "response.error.category").String(),
+		gjson.GetBytes(payload, "response.stop_details.category").String(),
 	)))
 
 	if cat := classifyClaudeSafeguardCodeOrCategory(detailCat); cat != "" {
@@ -353,6 +367,7 @@ func sanitizeClaudeSafeguardBodyForMark(payload []byte) string {
 		"stop_details.fallback_credit_token",
 		"delta.stop_details.fallback_credit_token",
 		"message.stop_details.fallback_credit_token",
+		"response.stop_details.fallback_credit_token",
 	} {
 		if gjson.GetBytes(cleaned, path).Exists() && gjson.GetBytes(cleaned, path).Type != gjson.Null {
 			if next, err := sjson.SetBytes(cleaned, path, "[REDACTED]"); err == nil {
@@ -390,6 +405,13 @@ func isClaudeFamilyTarget(account *Account, models ...string) bool {
 	return isClaudeModelName(models...)
 }
 
+func extractClaudeSafeguardErrorMessage(payload []byte) string {
+	return strings.TrimSpace(firstNonEmpty(
+		extractUpstreamErrorMessage(payload),
+		gjson.GetBytes(payload, "response.error.message").String(),
+	))
+}
+
 func isUnambiguousClaudeSafeguardPayload(statusCode int, payload []byte) bool {
 	if len(payload) == 0 {
 		return false
@@ -397,7 +419,7 @@ func isUnambiguousClaudeSafeguardPayload(statusCode int, payload []byte) bool {
 	if isBedrockContentFilterError(statusCode, payload) {
 		return true
 	}
-	lowerMsg := strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(payload)))
+	lowerMsg := strings.ToLower(extractClaudeSafeguardErrorMessage(payload))
 	if lowerMsg == "" {
 		return false
 	}

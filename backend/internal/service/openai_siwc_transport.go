@@ -324,33 +324,47 @@ func (s *OpenAIGatewayService) writeSIWCError(ctx context.Context, c *gin.Contex
 	if status == http.StatusTooManyRequests {
 		s.recordSIWCLimit(ctx, account, headers)
 	}
-	if id := headers.Get("x-request-id"); id != "" && !siwcPrivateMarker.MatchString(id) {
-		c.Header("x-request-id", id)
-	}
-	if retry := headers.Get("retry-after"); retry != "" && !siwcPrivateMarker.MatchString(retry) {
-		c.Header("retry-after", retry)
-	}
 	message := sanitizeUpstreamErrorMessage(extractOpenAISSEErrorMessage(payload))
 	if message == "" {
 		message = http.StatusText(status)
 	}
 	setOpsUpstreamError(c, status, message, "")
 	MarkResponseCommitted(c)
-	c.Header("Content-Type", "application/json")
 	errBody := gjson.GetBytes(payload, "response.error")
 	if !errBody.IsObject() {
 		errBody = gjson.GetBytes(payload, "error")
 	}
-	public := gin.H{"message": OpenAIClientText(sanitizeOpenAIPassthroughClientErrorText(account, message)), "type": "upstream_error"}
+	clientMessage := OpenAIClientText(sanitizeOpenAIPassthroughClientErrorText(account, message))
+	publicType := "upstream_error"
 	if errBody.IsObject() {
 		if typ := openAIPassthroughClientErrorField(account, errBody.Get("type")); typ != "" && !siwcPrivateMarker.MatchString(typ) {
-			public["type"] = typ
+			publicType = typ
 		}
 	} else {
 		errBody = parseRawJSONView(payload)
 	}
+	publicCode := ""
 	if code := openAIPassthroughClientErrorField(account, errBody.Get("code")); code != "" {
-		public["code"] = siwcPublicCode(code)
+		publicCode = siwcPublicCode(code)
+	}
+	if isOpenAISSEStreamCommitted(c) {
+		sseCode := publicCode
+		if sseCode == "" {
+			sseCode = publicType
+		}
+		writeOpenAICompactSSEFailureWithCode(c, status, sseCode, clientMessage)
+		return fmt.Errorf("Responses request failed (HTTP %d)", status) //nolint:staticcheck // ST1005: client-facing OpenAI API error message
+	}
+	if id := headers.Get("x-request-id"); id != "" && !siwcPrivateMarker.MatchString(id) {
+		c.Header("x-request-id", id)
+	}
+	if retry := headers.Get("retry-after"); retry != "" && !siwcPrivateMarker.MatchString(retry) {
+		c.Header("retry-after", retry)
+	}
+	c.Header("Content-Type", "application/json")
+	public := gin.H{"message": clientMessage, "type": publicType}
+	if publicCode != "" {
+		public["code"] = publicCode
 	}
 	if param := openAIPassthroughClientErrorField(account, errBody.Get("param")); param != "" && !siwcPrivateMarker.MatchString(param) {
 		public["param"] = param

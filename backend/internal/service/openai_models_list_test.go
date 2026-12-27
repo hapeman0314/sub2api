@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -254,11 +255,16 @@ func TestFetchOpenAIModelsListEmptyAndMalformedResponses(t *testing.T) {
 }
 
 func TestPinnedOpenAIModelsListMixedAccountsShareColdCacheAcrossGroups(t *testing.T) {
-	_, oauthCalls := newCodexModelsOAuthCacheServer(t, `{"models":[{"slug":"shared-model"},{"slug":"oauth-special"}]}`)
+	oauthServer, oauthCalls := newCodexModelsOAuthCacheServer(t, `{"models":[{"slug":"shared-model"},{"slug":"oauth-special"}]}`)
+	oauthURL, err := url.Parse(oauthServer.URL)
+	require.NoError(t, err)
 	var apiCalls atomic.Int32
 	s := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-		if req != nil && req.URL != nil && req.URL.Hostname() != "models.example" {
-			return http.DefaultClient.Do(req)
+		if req != nil && req.URL != nil && req.URL.Host == oauthURL.Host {
+			return oauthServer.Client().Do(req)
+		}
+		if req == nil || req.URL == nil || req.URL.Hostname() != "models.example" {
+			return nil, fmt.Errorf("unexpected upstream request URL: %v", req.URL)
 		}
 		apiCalls.Add(1)
 		return ordinaryModelsUpstreamResponse(`{"data":[{"id":"shared-model","owned_by":"api-provider"},{"id":"api-special"}]}`), nil
@@ -406,11 +412,16 @@ func TestFetchOpenAIModelsListOAuthPreservesContextWindowMetadata(t *testing.T) 
 }
 
 func TestPinnedOpenAIModelsListOAuthSupplementsImageModelsWhenAllowed(t *testing.T) {
-	_, _ = newCodexModelsOAuthCacheServer(t, `{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","context_window":1050000},{"slug":"gpt-reserve"}]}`)
+	oauthServer, _ := newCodexModelsOAuthCacheServer(t, `{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","context_window":1050000},{"slug":"gpt-reserve"}]}`)
+	oauthURL, err := url.Parse(oauthServer.URL)
+	require.NoError(t, err)
 	var apiCalls atomic.Int32
 	s := newCodexModelsAPIKeyTestService(&codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-		if req != nil && req.URL != nil && req.URL.Hostname() != "models.example" {
-			return http.DefaultClient.Do(req)
+		if req != nil && req.URL != nil && req.URL.Host == oauthURL.Host {
+			return oauthServer.Client().Do(req)
+		}
+		if req == nil || req.URL == nil || req.URL.Hostname() != "models.example" {
+			return nil, fmt.Errorf("unexpected upstream request URL: %v", req.URL)
 		}
 		apiCalls.Add(1)
 		return ordinaryModelsUpstreamResponse(`{"data":[{"id":"gpt-6.3-astra","owned_by":"api-provider"},{"id":"gpt-image-2","owned_by":"api-provider"}]}`), nil

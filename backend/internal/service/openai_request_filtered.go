@@ -37,7 +37,7 @@ func (s *OpenAIGatewayService) OpenAIRequestFilteredHost(a *Account) string {
 // membership on the full account before sending, never assume it from the host.
 func (s *OpenAIGatewayService) requestFilteredCandidateHost(a *Account) string {
 	if s.cfg == nil || s.cfg.UsesSharedSimpleModePool() || a == nil || !a.IsOpenAIApiKey() ||
-		a.IsShadow() || a.IsOpenAIPassthroughEnabled() || !a.ShouldHandleErrorCode(http.StatusBadRequest) ||
+		a.IsShadow() || a.IsOpenAIPassthroughEnabled() || a.UsesOpenAIRawRelay() || !a.ShouldHandleErrorCode(http.StatusBadRequest) ||
 		resolveUpstreamProtocol(a, APIProtocolResponses, "", nil) != APIProtocolResponses {
 		return ""
 	}

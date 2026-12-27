@@ -1164,6 +1164,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 			UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
 			Stream:                        true,
+			ClientDisconnect:              clientDisconnected,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
 		}
@@ -1480,6 +1481,11 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(err)
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+		var clientCancelErr error
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			clientDisconnected = true
+			clientCancelErr = c.Request.Context().Err()
+		}
 		if !clientDisconnected {
 			var reqCtx context.Context
 			if c != nil && c.Request != nil {
@@ -1487,13 +1493,17 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 			primaryAccount := getOpenAIProxyPrimaryAccount(c, account)
 			proxyRoute := getOpenAIProxyRoute(c, account)
-			if !clientOutputStarted {
+			if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
 				if retrySig := s.tryOpenAIProxyPreOutputStreamFailoverFromContext(reqCtx, c, primaryAccount, ErrOpenAIUpstreamStreamTruncated, requestID); retrySig != nil {
 					return resultWithUsage(), retrySig
 				}
-			} else {
-				s.recordOpenAIProxyStreamFailure(reqCtx, primaryAccount, proxyRoute, ErrOpenAIUpstreamStreamTruncated, requestID)
+				return resultWithUsage(), s.newOpenAIStreamReadFailoverError(c, account, resp.Header, requestID, ErrOpenAIUpstreamStreamTruncated, upstreamModel)
 			}
+			s.recordOpenAIProxyStreamFailure(reqCtx, primaryAccount, proxyRoute, ErrOpenAIUpstreamStreamTruncated, requestID)
+			s.recordOpenAIStreamReadErrorAfterOutput(c, account, false, requestID, ErrOpenAIUpstreamStreamTruncated)
+		}
+		if clientCancelErr != nil {
+			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event: %w", clientCancelErr)
 		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}

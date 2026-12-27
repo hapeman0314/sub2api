@@ -39,6 +39,7 @@ func TestResponsesHeaderPromptCacheKey(t *testing.T) {
 	key, session := forward(7, "acct", "X-Session-Id", "session-a", "", false)
 	require.NotEmpty(t, key)
 	require.NotEmpty(t, session)
+	require.Equal(t, key, session)
 	require.NotContains(t, key, "session-a")
 	require.NotContains(t, session, "session-a")
 	next, nextSession := forward(7, "acct", "X-Session-Id", "session-a", `,"metadata":{"turn":"2"}`, false)
@@ -51,8 +52,9 @@ func TestResponsesHeaderPromptCacheKey(t *testing.T) {
 	require.NotEqual(t, key, otherAccount)
 	require.NotEqual(t, key, otherSession)
 	for _, header := range []string{"X-Session-Affinity", "X-OpenCode-Session", "X-Conversation-ID", "Session-Id", "session_id", "conversation_id"} {
-		alias, _ := forward(7, "acct", header, "session-a", "", false)
+		alias, aliasSession := forward(7, "acct", header, "session-a", "", false)
 		require.Equal(t, key, alias, header)
+		require.Equal(t, key, aliasSession, header)
 	}
 	const explicit = `,"prompt_cache_key":"chosen"`
 	chosen, _ := forward(7, "acct", "X-Session-Id", "session-a", explicit, false)

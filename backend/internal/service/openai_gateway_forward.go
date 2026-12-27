@@ -33,13 +33,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, err
 		}
 	}
+	filteredRetry, _ := ctx.Value(requestFilteredKey{}).(bool)
 	triedProxyIDs := make(map[int64]struct{})
 	route := s.resolveOpenAIProxyRoute(ctx, account, triedProxyIDs)
 	for attempt := 0; attempt <= maxOpenAIProxyFailoverHops; attempt++ {
-		allowProxyRetry := attempt < maxOpenAIProxyFailoverHops
+		allowProxyRetry := !filteredRetry && attempt < maxOpenAIProxyFailoverHops
 		res, err := s.forwardWithProxyRoute(ctx, c, account, body, route, triedProxyIDs, allowProxyRetry)
 		var retrySig *openAIProxyFailoverRetrySignal
-		if !groupSmartWSDispatched(ctx) && errors.As(err, &retrySig) && retrySig != nil && !retrySig.nextRoute.Exhausted {
+		if !filteredRetry && !groupSmartWSDispatched(ctx) && errors.As(err, &retrySig) && retrySig != nil && !retrySig.nextRoute.Exhausted {
 			if retrySig.failedProxyID > 0 {
 				triedProxyIDs[retrySig.failedProxyID] = struct{}{}
 			}
@@ -89,6 +90,11 @@ func (s *OpenAIGatewayService) forwardWithProxyRoute(
 	}
 	if account.UsesOpenAIRawRelay() {
 		releaseProbeIfUnsettled()
+		if filteredRetry, _ := ctx.Value(requestFilteredKey{}).(bool); filteredRetry {
+			failure := requestFilteredFailure()
+			failure.NextAccountAction = NextAccountStop
+			return nil, failure
+		}
 		return s.forwardOpenAIRawRelay(ctx, c, effectiveAccount, body)
 	}
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {

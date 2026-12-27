@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -77,6 +78,10 @@ func (s *OpenAIGatewayService) forwardOpenAIRawRelay(ctx context.Context, c *gin
 		if errors.As(err, &blocked) {
 			writeOpenAIFastPolicyBlockedResponse(c, blocked)
 			MarkResponseCommitted(c)
+			return nil, openAIRawRelayNotAccountFault(err)
+		}
+		if IsReasoningEffortPolicyDenied(err) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, err)
 			return nil, openAIRawRelayNotAccountFault(err)
 		}
 		if errors.Is(err, errOpenAIRawRelayDuplicateKeys) {
@@ -181,7 +186,8 @@ func (s *OpenAIGatewayService) openAIRawRelayOutboundBody(ctx context.Context, c
 		return nil, nil, "", errOpenAIRawRelayDuplicateKeys
 	}
 	patched := base
-	if group := apiKeyGroup(getAPIKeyFromContext(c)); group != nil {
+	group := apiKeyGroup(getAPIKeyFromContext(c))
+	if group != nil {
 		if patched, _, err = ApplyOpenAIReasoningEffortPolicy(patched, group.MaxReasoningEffort, group.ReasoningEffortMappings, group.MaxReasoningEffortOverLimit); err != nil {
 			return nil, nil, "", err
 		}
@@ -191,7 +197,15 @@ func (s *OpenAIGatewayService) openAIRawRelayOutboundBody(ctx context.Context, c
 			return nil, nil, "", fmt.Errorf("set raw relay model: %w", err)
 		}
 	}
-	if patched, err = s.applyOpenAIFastPolicyToBody(ctx, account, strings.TrimSpace(gjson.GetBytes(patched, "model").String()), patched); err != nil {
+	effectiveModel := strings.TrimSpace(gjson.GetBytes(patched, "model").String())
+	if group != nil && strings.TrimSpace(group.MaxReasoningEffort) != "" && openai.GPT63ModelID(effectiveModel) != "" {
+		if capped, changed, policyErr := applyReasoningEffortPolicy(patched, effectiveModel, group.MaxReasoningEffort, nil, group.MaxReasoningEffortOverLimit, nil, true); policyErr != nil {
+			return nil, nil, "", policyErr
+		} else if changed {
+			patched = capped
+		}
+	}
+	if patched, err = s.applyOpenAIFastPolicyToBody(ctx, account, effectiveModel, patched); err != nil {
 		return nil, nil, "", err
 	}
 	if bytes.Equal(patched, base) {
