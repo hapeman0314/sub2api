@@ -556,6 +556,7 @@ function mountView() {
       stubs: {
         AppLayout: AppLayoutStub,
         AdminAccessKeysSettings: true,
+        CodexClientProfileSettings: true,
         Select: SelectStub,
         Toggle: ToggleStub,
         Icon: true,
@@ -1505,6 +1506,7 @@ describe("admin SettingsView payment visible method controls", () => {
           ProxySelector: true,
           ImageUpload: ImageUploadStub,
           BackupSettings: true,
+          CodexClientProfileSettings: true,
         },
       },
     });
@@ -1851,6 +1853,7 @@ describe("admin SettingsView payment visible method controls", () => {
           ProxySelector: true,
           ImageUpload: ImageUploadStub,
           BackupSettings: true,
+          CodexClientProfileSettings: true,
         },
       },
     });

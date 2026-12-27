@@ -1382,11 +1382,12 @@ func TestCPR429FastPathSemanticsMatchOAuth(t *testing.T) {
 	require.Equal(t, 0, repo.setRateLimitedCalls)
 
 	switches := openAIOAuth429MaxAccountAttempts + openAIOAuth429StormMaxAccountSwitches
-	require.True(t, svc.ShouldStopOpenAIOAuth429Failover(cpr, http.StatusTooManyRequests, switches, nil))
+	err429 := &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}
+	require.True(t, svc.ShouldStopOpenAIOAuth429Failover(cpr, err429, switches, nil))
 	require.Equal(t,
-		svc.ShouldStopOpenAIOAuth429Failover(oauth, http.StatusTooManyRequests, switches, nil),
-		svc.ShouldStopOpenAIOAuth429Failover(cpr, http.StatusTooManyRequests, switches, nil))
-	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(apikey, http.StatusTooManyRequests, switches, nil))
+		svc.ShouldStopOpenAIOAuth429Failover(oauth, err429, switches, nil),
+		svc.ShouldStopOpenAIOAuth429Failover(cpr, err429, switches, nil))
+	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(apikey, err429, switches, nil))
 }
 
 // TestCPRAlphaSearch429CarriesSameAccountRetryWindow：/alpha/search 两条分支的 429
