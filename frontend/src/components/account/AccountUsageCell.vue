@@ -1929,8 +1929,7 @@ watch([usageRefreshKey, () => props.rollingRefreshToken], ([nextKey], [prevKey])
   }
 
   if (isBatchManaged.value) {
-    const forceCodex = props.account.platform === 'openai' && !isSIWCAccount(props.account)
-    requestParentBatchUsage(forceCodex ? { force: true } : undefined)
+    requestParentBatchUsage()
     return
   }
 
