@@ -70,7 +70,7 @@ func TestSIWCTransportForward(t *testing.T) {
 			require.Len(t, upstream.requests, 1)
 			require.Equal(t, openaiPlatformAPIURL, upstream.lastReq.URL.String())
 			require.True(t, HTTPUpstreamRedirectsDisabled(upstream.lastReq.Context()))
-			require.Equal(t, http.Header{"Authorization": {"Bearer test-siwc"}, "Accept": {"text/event-stream"}, "Content-Type": {"application/json"}}, upstream.lastReq.Header)
+			require.Equal(t, http.Header{"Authorization": {"Bearer test-siwc"}, "Accept": {"text/event-stream"}, "Content-Type": {"application/json"}, "User-Agent": {siwcDefaultUserAgent}}, upstream.lastReq.Header)
 			req := gjson.ParseBytes(upstream.lastBody)
 			require.Equal(t, "test", req.Get("input.0.content").String())
 			require.True(t, req.Get("stream").Bool())
