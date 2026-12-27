@@ -718,10 +718,12 @@ func (c *openAIRotationClientStub) RefreshTokenWithClientID(context.Context, str
 func TestRefreshIfNeeded_OpenAIEnrichmentTimeoutKeepsRotatedCredentials(t *testing.T) {
 	account := openAIRefreshTestAccount()
 	account.Credentials["expires_at"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	account.Credentials["subscription_expires_at"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	repo := &refreshAPIAccountRepo{account: account, respectReadContext: true}
 	client := &openAIRotationClientStub{}
 	oauthService := NewOpenAIOAuthService(nil, client)
 	defer oauthService.Stop()
+	oauthService.subscriptionLookupDelay = func(context.Context) error { return nil }
 	privacyCalls := 0
 	oauthService.SetPrivacyClientFactory(func(string) (*req.Client, error) {
 		return req.C().WrapRoundTripFunc(func(req.RoundTripper) req.RoundTripFunc {

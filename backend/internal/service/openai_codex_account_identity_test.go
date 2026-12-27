@@ -366,10 +366,10 @@ func TestO5SessionIDMatchesPromptCacheKeyAndClientMetadataWithoutDoubleHashing(t
 	//    Header[session_id], Header[session-id], Body.prompt_cache_key, and Body.client_metadata.session_id,
 	//    including when the client omits session headers and/or client_metadata.session_id.
 	for _, tc := range []struct {
-		name               string
-		passthrough        bool
-		sendSessionHeader  bool
-		includeClientMeta  bool
+		name              string
+		passthrough       bool
+		sendSessionHeader bool
+		includeClientMeta bool
 	}{
 		{name: "transformed_with_header", passthrough: false, sendSessionHeader: true, includeClientMeta: true},
 		{name: "transformed_body_only", passthrough: false, sendSessionHeader: false, includeClientMeta: true},

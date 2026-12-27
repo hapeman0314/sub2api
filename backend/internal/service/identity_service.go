@@ -341,11 +341,7 @@ func (s *IdentityService) GetOrCreateFingerprint(ctx context.Context, accountID 
 	return fp, nil
 }
 
-// createFingerprintFromHeaders 从请求头创建指纹
-func (s *IdentityService) createFingerprintFromHeaders(headers http.Header) *Fingerprint {
-	return s.createFingerprintFromHeadersForAccount(0, headers)
-}
-
+// createFingerprintFromHeadersForAccount 从请求头创建账号指纹
 func (s *IdentityService) createFingerprintFromHeadersForAccount(accountID int64, headers http.Header) *Fingerprint {
 	fp := &Fingerprint{}
 	df := defaultFingerprintForAccount(accountID)

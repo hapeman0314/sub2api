@@ -406,10 +406,6 @@ func (d *coderOpenAIWSClientDialer) buildDirectTLSHTTPClient(ephemeral bool) (*h
 	return &http.Client{Transport: transport}, nil
 }
 
-func (d *coderOpenAIWSClientDialer) directTLSHTTPClient() (*http.Client, error) {
-	return d.directTLSHTTPClientForScope("")
-}
-
 func (d *coderOpenAIWSClientDialer) directTLSHTTPClientForScope(accountScope string) (*http.Client, error) {
 	if d == nil {
 		return nil, errors.New("openai ws dialer is nil")

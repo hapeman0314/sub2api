@@ -204,10 +204,6 @@ func (s *OpenAIQuotaService) SetPrivacyAccountClientFactory(factory PrivacyAccou
 	s.privacyAccountClientFactory = factory
 }
 
-func (s *OpenAIQuotaService) newCodexClient(proxyURL string) (*req.Client, error) {
-	return s.newCodexClientForAccount(0, proxyURL)
-}
-
 func (s *OpenAIQuotaService) newCodexClientForAccount(accountID int64, proxyURL string) (*req.Client, error) {
 	if s.codexAccountClientFactory != nil {
 		return s.codexAccountClientFactory(accountID, proxyURL)

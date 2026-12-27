@@ -903,6 +903,24 @@ const rebuildRows = () => {
   })
 }
 
+const stopTimer = () => {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
+
+const stopAllActive = () => {
+  stopRequested = true
+  runToken += 1
+  for (const ctrl of activeControllers) {
+    ctrl.abort()
+  }
+  activeControllers.clear()
+  stopTimer()
+  isRunning.value = false
+}
+
 watch(
   () => props.show,
   (visible, wasVisible) => {
@@ -1058,24 +1076,6 @@ const startTimer = () => {
   elapsedTimer = setInterval(() => {
     elapsedSeconds.value += 1
   }, 1000)
-}
-
-const stopTimer = () => {
-  if (elapsedTimer) {
-    clearInterval(elapsedTimer)
-    elapsedTimer = null
-  }
-}
-
-const stopAllActive = () => {
-  stopRequested = true
-  runToken += 1
-  for (const ctrl of activeControllers) {
-    ctrl.abort()
-  }
-  activeControllers.clear()
-  stopTimer()
-  isRunning.value = false
 }
 
 const runOneAccount = async (row: BatchProbeRow, payload: DubiasProbeRequest, token: number) => {

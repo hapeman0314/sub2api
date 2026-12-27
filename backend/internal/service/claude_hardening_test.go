@@ -70,7 +70,7 @@ func TestClaudeOAuthMimicHeaders_PreservesPerAccountPersonaAndMatchesBilling(t *
 
 			// C-1: per-account cached X-Stainless-* persona headers must be preserved, NOT overwritten to Linux/arm64/0.94.0/v24.3.0.
 			require.Equal(t, "MacOS", getHeaderRaw(req.Header, "X-Stainless-OS"))
-			require.Equal(t, []string{"MacOS"}, req.Header["X-Stainless-OS"])
+			require.Equal(t, []string{"MacOS"}, map[string][]string(req.Header)["X-Stainless-OS"])
 			require.Equal(t, "arm64", getHeaderRaw(req.Header, "X-Stainless-Arch"))
 			require.Equal(t, "0.95.1", getHeaderRaw(req.Header, "X-Stainless-Package-Version"))
 			require.Equal(t, "v24.4.0", getHeaderRaw(req.Header, "X-Stainless-Runtime-Version"))
@@ -361,7 +361,7 @@ func TestAccountTestService_ClaudeOAuth_ReusesCachedFingerprintAndBilling(t *tes
 		resp: &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"anthropic ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")),
+			Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"anthropic ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")),
 		},
 	}
 	svc := &AccountTestService{cfg: &config.Config{}, httpUpstream: upstream}
@@ -377,16 +377,17 @@ func TestAccountTestService_ClaudeOAuth_ReusesCachedFingerprintAndBilling(t *tes
 	require.NotNil(t, upstream.lastReq)
 
 	// Cached fingerprint & wire casing preserved.
-	require.Equal(t, []string{cachedFP.UserAgent}, upstream.lastReq.Header["User-Agent"])
-	require.Equal(t, []string{"MacOS"}, upstream.lastReq.Header["X-Stainless-OS"])
-	require.Equal(t, []string{"arm64"}, upstream.lastReq.Header["X-Stainless-Arch"])
-	require.Equal(t, []string{"0.96.0"}, upstream.lastReq.Header["X-Stainless-Package-Version"])
-	require.Equal(t, []string{"v24.5.0"}, upstream.lastReq.Header["X-Stainless-Runtime-Version"])
-	require.Equal(t, []string{"application/json"}, upstream.lastReq.Header["Accept"])
-	require.Equal(t, []string{"stream"}, upstream.lastReq.Header["x-stainless-helper-method"])
-	require.Equal(t, []string{"cli"}, upstream.lastReq.Header["x-app"])
-	require.Equal(t, []string{"Bearer oauth-test-token"}, upstream.lastReq.Header["authorization"])
-	require.Equal(t, []string{strings.Join(claude.FullClaudeCodeMimicryBetas(), ",")}, upstream.lastReq.Header["anthropic-beta"])
+	rawHeaders := map[string][]string(upstream.lastReq.Header)
+	require.Equal(t, []string{cachedFP.UserAgent}, rawHeaders["User-Agent"])
+	require.Equal(t, []string{"MacOS"}, rawHeaders["X-Stainless-OS"])
+	require.Equal(t, []string{"arm64"}, rawHeaders["X-Stainless-Arch"])
+	require.Equal(t, []string{"0.96.0"}, rawHeaders["X-Stainless-Package-Version"])
+	require.Equal(t, []string{"v24.5.0"}, rawHeaders["X-Stainless-Runtime-Version"])
+	require.Equal(t, []string{"application/json"}, rawHeaders["Accept"])
+	require.Equal(t, []string{"stream"}, rawHeaders["x-stainless-helper-method"])
+	require.Equal(t, []string{"cli"}, rawHeaders["x-app"])
+	require.Equal(t, []string{"Bearer oauth-test-token"}, rawHeaders["authorization"])
+	require.Equal(t, []string{strings.Join(claude.FullClaudeCodeMimicryBetas(), ",")}, rawHeaders["anthropic-beta"])
 	require.NotEmpty(t, getHeaderRaw(upstream.lastReq.Header, "x-client-request-id"))
 
 	// metadata.user_id reuses cached ClientID + account_uuid and matches X-Claude-Code-Session-Id.
@@ -467,17 +468,18 @@ func TestDubiasProbeService_ClaudeOAuth_ReusesCachedFingerprintAndBilling(t *tes
 	require.NotNil(t, capturedReq)
 
 	// Wire casing & cached fingerprint headers.
-	require.Equal(t, []string{cachedFP.UserAgent}, capturedReq.Header["User-Agent"])
-	require.Equal(t, []string{"Windows"}, capturedReq.Header["X-Stainless-OS"])
-	require.Equal(t, []string{"x64"}, capturedReq.Header["X-Stainless-Arch"])
-	require.Equal(t, []string{"0.97.0"}, capturedReq.Header["X-Stainless-Package-Version"])
-	require.Equal(t, []string{"v24.6.0"}, capturedReq.Header["X-Stainless-Runtime-Version"])
-	require.Equal(t, []string{"application/json"}, capturedReq.Header["Accept"])
-	require.Equal(t, []string{"application/json"}, capturedReq.Header["content-type"])
-	require.Equal(t, []string{"Bearer oauth-dubias-token"}, capturedReq.Header["authorization"])
-	require.Equal(t, []string{"stream"}, capturedReq.Header["x-stainless-helper-method"])
-	require.Equal(t, []string{"cli"}, capturedReq.Header["x-app"])
-	require.Equal(t, []string{strings.Join(claude.FullClaudeCodeMimicryBetas(), ",")}, capturedReq.Header["anthropic-beta"])
+	rawHeaders := map[string][]string(capturedReq.Header)
+	require.Equal(t, []string{cachedFP.UserAgent}, rawHeaders["User-Agent"])
+	require.Equal(t, []string{"Windows"}, rawHeaders["X-Stainless-OS"])
+	require.Equal(t, []string{"x64"}, rawHeaders["X-Stainless-Arch"])
+	require.Equal(t, []string{"0.97.0"}, rawHeaders["X-Stainless-Package-Version"])
+	require.Equal(t, []string{"v24.6.0"}, rawHeaders["X-Stainless-Runtime-Version"])
+	require.Equal(t, []string{"application/json"}, rawHeaders["Accept"])
+	require.Equal(t, []string{"application/json"}, rawHeaders["content-type"])
+	require.Equal(t, []string{"Bearer oauth-dubias-token"}, rawHeaders["authorization"])
+	require.Equal(t, []string{"stream"}, rawHeaders["x-stainless-helper-method"])
+	require.Equal(t, []string{"cli"}, rawHeaders["x-app"])
+	require.Equal(t, []string{strings.Join(claude.FullClaudeCodeMimicryBetas(), ",")}, rawHeaders["anthropic-beta"])
 	require.NotEmpty(t, getHeaderRaw(capturedReq.Header, "x-client-request-id"))
 
 	// metadata.user_id and billing header match wire body.
@@ -616,7 +618,7 @@ func TestClaudeOAuthMimic_PreservesSecondBlockAfterCCBannerAndMultipleBreakpoint
 func TestCountTokensBetaHeader_EmptyClientBetaRespectsDropSet(t *testing.T) {
 	svc := &GatewayService{cfg: &config.Config{}}
 	dropSet := map[string]struct{}{
-		claude.BetaFastMode:     {},
+		claude.BetaFastMode:      {},
 		claude.BetaTokenCounting: {},
 	}
 	beta, shouldSet := svc.computeFinalCountTokensAnthropicBeta(

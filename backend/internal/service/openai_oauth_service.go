@@ -41,25 +41,25 @@ func OpenAIOAuthAccountIDFromContext(ctx context.Context) int64 {
 
 // OpenAIOAuthService handles OpenAI OAuth authentication flows
 type OpenAIOAuthService struct {
-	siwcTokenRequest            siwcTokenRequest
-	siwcRefreshAPI              *OAuthRefreshAPI
-	sessionStore                *openai.SessionStore
-	proxyRepo                   ProxyRepository
-	oauthClient                 OpenAIOAuthClient
-	privacyClientFactory           PrivacyClientFactory         // 用于调用 chatgpt.com/backend-api（Firefox 伪装）
-	privacyAccountClientFactory    PrivacyAccountClientFactory  // 按账号隔离的 Firefox 伪装客户端工厂
-	subscriptionRefreshMu          sync.Mutex                   // 保护 subscriptionRefreshNextAllowed 的原子占位与释放
-	subscriptionRefreshNextAllowed map[int64]time.Time          // 下次允许自动补查订阅的时间（含随机冷却抖动）
-	subscriptionLookupDelay        func(context.Context) error  // 可注入的调用间隔随机延迟（默认 1~3s）
+	siwcTokenRequest               siwcTokenRequest
+	siwcRefreshAPI                 *OAuthRefreshAPI
+	sessionStore                   *openai.SessionStore
+	proxyRepo                      ProxyRepository
+	oauthClient                    OpenAIOAuthClient
+	privacyClientFactory           PrivacyClientFactory        // 用于调用 chatgpt.com/backend-api（Firefox 伪装）
+	privacyAccountClientFactory    PrivacyAccountClientFactory // 按账号隔离的 Firefox 伪装客户端工厂
+	subscriptionRefreshMu          sync.Mutex                  // 保护 subscriptionRefreshNextAllowed 的原子占位与释放
+	subscriptionRefreshNextAllowed map[int64]time.Time         // 下次允许自动补查订阅的时间（含随机冷却抖动）
+	subscriptionLookupDelay        func(context.Context) error // 可注入的调用间隔随机延迟（默认 1~3s）
 }
 
 const (
-	openAISubscriptionExpiryRefreshWindow        = 24 * time.Hour
-	openAISubscriptionExpiryRefreshWindowJitter  = 0.25 // 18h ~ 30h
-	openAISubscriptionExpiryRefreshCooldown      = 24 * time.Hour
+	openAISubscriptionExpiryRefreshWindow         = 24 * time.Hour
+	openAISubscriptionExpiryRefreshWindowJitter   = 0.25 // 18h ~ 30h
+	openAISubscriptionExpiryRefreshCooldown       = 24 * time.Hour
 	openAISubscriptionExpiryRefreshCooldownJitter = 0.17 // ~20h ~ 28h
-	openAISubscriptionLookupDelayMin             = 1 * time.Second
-	openAISubscriptionLookupDelayMax             = 3 * time.Second
+	openAISubscriptionLookupDelayMin              = 1 * time.Second
+	openAISubscriptionLookupDelayMax              = 3 * time.Second
 )
 
 func defaultOpenAISubscriptionLookupDelay(ctx context.Context) error {

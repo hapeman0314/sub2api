@@ -85,13 +85,14 @@ func newRedeemService(t *testing.T, f *redeemFake) (*ClaudeResetCreditService, *
 	}
 	s.do = func(r *http.Request, _ string) (*http.Response, error) {
 		require.Equal(t, "Bearer synthetic-token", getHeaderRaw(r.Header, "authorization"))
-		if r.Method == http.MethodGet {
+		switch r.Method {
+		case http.MethodGet:
 			for k := range r.Header {
 				require.False(t, strings.EqualFold(k, "content-type"), "GET request must omit Content-Type (found %q)", k)
 			}
-		} else if r.Method == http.MethodPost {
+		case http.MethodPost:
 			require.Equal(t, "application/json", getHeaderRaw(r.Header, "content-type"))
-			require.Equal(t, []string{"application/json"}, r.Header["content-type"])
+			require.Equal(t, []string{"application/json"}, map[string][]string(r.Header)["content-type"])
 		}
 		code := http.StatusOK
 		var body string

@@ -139,9 +139,9 @@ func TestOpenAICodexSubscriptionSKUsSurviveCredentialBuild(t *testing.T) {
 
 func TestCodexHTTP1UTLSTransportsAdvertiseHTTP1OnlyALPN(t *testing.T) {
 	var (
-		mu              sync.Mutex
-		observedALPNs   [][]string
-		observedProtos  []int
+		mu             sync.Mutex
+		observedALPNs  [][]string
+		observedProtos []int
 	)
 
 	certSrv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))

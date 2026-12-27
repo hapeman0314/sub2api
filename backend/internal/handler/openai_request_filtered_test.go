@@ -194,7 +194,7 @@ func TestResponsesRequestFiltered(t *testing.T) {
 				key, _ := other.Get(string(middleware.ContextKeyAPIKey))
 				key.(*service.APIKey).User.ID = 101
 				key.(*service.APIKey).ID = 102
-				upstream.answers = []*http.Response{astra200()}
+				upstream.answers = []*http.Response{filtered200()}
 				h.Responses(other)
 				_, ids, _ = upstream.snapshot()
 				require.Equal(t, append(tc.want, 1), ids)
@@ -210,6 +210,14 @@ func TestResponsesRequestFiltered(t *testing.T) {
 }
 
 const filteredEnvelope = `{"error":{"code":"request_rejected","type":"new_api_error","param":"","message":"请求被策略拒绝 (code: request_filtered) (request id: example123)"}}`
+
+func filtered200() *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"resp_example","model":"gpt-5.1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+	}
+}
 
 // Response ownership and sticky selection share a cache, but not a key.
 type filteredStickyCache struct {
@@ -453,7 +461,7 @@ func TestResponsesRequestFilteredTerminalCheck(t *testing.T) {
 				state.accounts = append(state.accounts, &cached)
 			}
 			f := &filteredFixture{snapshot: service.NewSchedulerSnapshotService(state, nil, nil, nil, nil), slots: service.NewConcurrencyService(&filteredSlots{state: state})}
-			upstream := newAstraProCapturedUpstream(&http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(filteredEnvelope))}, astra200())
+			upstream := newAstraProCapturedUpstream(&http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(filteredEnvelope))}, filtered200())
 			h, _ := newRequestFilteredHandler(t, accounts, upstream, f)
 			c, rec := newAstraProFailoverContext(t, `{"model":"gpt-5.1","input":"hello"}`)
 			if tc.name == "privacy revoked" {

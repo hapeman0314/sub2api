@@ -141,10 +141,11 @@ func TestScopedAdminRefreshFailureDoesNotTriggerPrivacyBeforeRollback(t *testing
 	require.NoError(t, tx.Rollback())
 	require.Zero(t, svc.privacy)
 	require.NoError(t, mock.ExpectationsWereMet())
-	// 完整管理员没有外层事务，沿用原刷新失败后的隐私检查行为。
+	// OpenAI OAuth 刷新路径已按加固策略移除 Firefox 隐私探测（仅保留在首次入库阶段），
+	// 因此无论是否在事务内，OpenAI 刷新失败都不会触发 EnsureOpenAIPrivacy。
 	_, _, err = h.refreshSingleAccount(context.Background(), &service.Account{ID: 7, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth})
 	require.Error(t, err)
-	require.Equal(t, 1, svc.privacy)
+	require.Zero(t, svc.privacy)
 }
 
 func TestScopedAdminCodexUpdatesInvalidateOnlyAfterCommit(t *testing.T) {

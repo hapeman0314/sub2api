@@ -27,9 +27,10 @@ func TestClaudeResetStatusNativeContract(t *testing.T) {
 		require.Equal(t, claudeResetUsageURL, r.URL.String())
 		require.Equal(t, "GET", r.Method)
 		require.Equal(t, "Bearer synthetic-token", getHeaderRaw(r.Header, "authorization"))
-		require.Equal(t, []string{"Bearer synthetic-token"}, r.Header["authorization"])
-		require.Equal(t, []string{"cli"}, r.Header["x-app"])
-		require.Equal(t, []string{"oauth-2025-04-20"}, r.Header["anthropic-beta"])
+		rawHeaders := map[string][]string(r.Header)
+		require.Equal(t, []string{"Bearer synthetic-token"}, rawHeaders["authorization"])
+		require.Equal(t, []string{"cli"}, rawHeaders["x-app"])
+		require.Equal(t, []string{"oauth-2025-04-20"}, rawHeaders["anthropic-beta"])
 		for k := range r.Header {
 			require.False(t, strings.EqualFold(k, "content-type"), "GET request must omit Content-Type (found %q)", k)
 		}

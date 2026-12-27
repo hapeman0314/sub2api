@@ -153,7 +153,8 @@ func TestOpenAIReferralClientStripsCodexUAFromBrowserClient(t *testing.T) {
 	adapter := NewOpenAIReferralClient(func(string) (*req.Client, error) {
 		return req.C().ImpersonateFirefox().SetCookieJar(nil), nil
 	})
-	client := adapter.(*openAIReferralClient)
+	client, ok := adapter.(*openAIReferralClient)
+	require.True(t, ok)
 	client.baseURL = srv.URL + "/backend-api/referrals/invite"
 
 	call := referralTestCall()
@@ -182,7 +183,8 @@ func TestOpenAIReferralClientUsesAccountIsolatedFactory(t *testing.T) {
 		gotProxy = proxyURL
 		return req.C(), nil
 	}, nil)
-	client := adapter.(*openAIReferralClient)
+	client, ok := adapter.(*openAIReferralClient)
+	require.True(t, ok)
 	client.baseURL = srv.URL + "/backend-api/referrals/invite"
 
 	call := referralTestCall()

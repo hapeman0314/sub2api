@@ -705,33 +705,33 @@ var ErrRPMStatusUnavailable = infraerrors.New(http.StatusNotImplemented, "RPM_ST
 
 // adminServiceImpl implements AdminService
 type adminServiceImpl struct {
-	cfg                  *config.Config
-	userRepo             UserRepository
-	groupRepo            GroupRepository
-	groupDuplicateRepo   GroupDuplicateRepository
-	emptyGroupDeleteRepo EmptyGroupDeleteRepository
-	accountRepo          AccountRepository
-	accountDuplicateRepo AccountDuplicateRepository
-	accountBillingRepo   AccountBillingSettingsRepository
-	proxyRepo            ProxyRepository
-	apiKeyRepo           APIKeyRepository
-	redeemCodeRepo       RedeemCodeRepository
-	userGroupRateRepo    UserGroupRateRepository
-	userRPMCache         UserRPMCache
-	billingCacheService  *BillingCacheService
-	proxyProber          ProxyExitInfoProber
-	proxyLatencyCache    ProxyLatencyCache
-	authCacheInvalidator APIKeyAuthCacheInvalidator
-	entClient            *dbent.Client // 用于开启数据库事务
-	settingService       *SettingService
-	defaultSubAssigner   DefaultSubscriptionAssigner
+	cfg                         *config.Config
+	userRepo                    UserRepository
+	groupRepo                   GroupRepository
+	groupDuplicateRepo          GroupDuplicateRepository
+	emptyGroupDeleteRepo        EmptyGroupDeleteRepository
+	accountRepo                 AccountRepository
+	accountDuplicateRepo        AccountDuplicateRepository
+	accountBillingRepo          AccountBillingSettingsRepository
+	proxyRepo                   ProxyRepository
+	apiKeyRepo                  APIKeyRepository
+	redeemCodeRepo              RedeemCodeRepository
+	userGroupRateRepo           UserGroupRateRepository
+	userRPMCache                UserRPMCache
+	billingCacheService         *BillingCacheService
+	proxyProber                 ProxyExitInfoProber
+	proxyLatencyCache           ProxyLatencyCache
+	authCacheInvalidator        APIKeyAuthCacheInvalidator
+	entClient                   *dbent.Client // 用于开启数据库事务
+	settingService              *SettingService
+	defaultSubAssigner          DefaultSubscriptionAssigner
 	userSubRepo                 UserSubscriptionRepository
 	privacyClientFactory        PrivacyClientFactory
 	privacyAccountClientFactory PrivacyAccountClientFactory
 	runtimeBlocker              AccountRuntimeBlocker
-	affiliateService     adminRechargeAffiliateAccruer
-	compositeRouteRepo   CompositeModelRouteRepository
-	compositeResolver    *CompositeRouteResolver
+	affiliateService            adminRechargeAffiliateAccruer
+	compositeRouteRepo          CompositeModelRouteRepository
+	compositeResolver           *CompositeRouteResolver
 	// B2-③ 保存期无价门禁用：ollama_cloud 账号保存时断言可出站模型名全部可定价。
 	// 生产 wire 注入；直接构造 struct 的单测可为 nil（门禁对 nil 跳过）。
 	billingService        *BillingService

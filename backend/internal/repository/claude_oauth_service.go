@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	claudeAIWebUserAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-	claudeAIWebSecChUA      = `"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"`
-	axiosAcceptEncoding     = "gzip, deflate, br"
+	claudeAIWebUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+	claudeAIWebSecChUA   = `"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"`
+	axiosAcceptEncoding  = "gzip, deflate, br"
 )
 
 func NewClaudeOAuthClient() service.ClaudeOAuthClient {

@@ -453,15 +453,6 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 //   - session hash 从 body 本体按同样规则重算，而不是读取 ParsedRequest 缓存值。
 //   - 如果 body 里已经存在 metadata.user_id，则返回空（由 ensureClaudeOAuthMetadataUserID
 //     自行决定是否覆盖）。
-func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
-	ctx context.Context,
-	account *Account,
-	fp *Fingerprint,
-	body []byte,
-) string {
-	return s.buildOAuthMetadataUserIDFromBodyWithFirstUserText(ctx, account, fp, body, extractFirstUserText(body))
-}
-
 func (s *GatewayService) buildOAuthMetadataUserIDFromBodyWithFirstUserText(
 	ctx context.Context,
 	account *Account,

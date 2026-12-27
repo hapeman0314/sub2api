@@ -306,7 +306,7 @@ func TestInjectClaudeCodePrompt(t *testing.T) {
 
 func TestRewriteSystemForNonClaudeCode(t *testing.T) {
 	tests := []struct {
-		name             string
+		name               string
 		body               string
 		system             any
 		wantSystemText     string // system array 第二个 block 的 text
