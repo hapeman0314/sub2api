@@ -1195,7 +1195,7 @@ export default {
         triggerMode: 'Trigger Mode',
         triggerModeAny: 'Any bound account resets',
         triggerModeAll: 'All bound accounts reset',
-        triggerModeHint: '"Any" triggers on the first confirmed account rollover (24h group dedupe); "All" waits until every active OpenAI OAuth account in the group confirms rollover.',
+        triggerModeHint: '"Any" triggers on the first confirmed account rollover (6h group dedupe); "All" waits until every active OpenAI OAuth account in the group confirms rollover.',
         resetWindows: 'Usage Windows to Reset',
         resetDaily: 'Daily quota',
         resetWeekly: 'Weekly quota',

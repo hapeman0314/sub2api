@@ -1192,7 +1192,7 @@ export default {
         triggerMode: '触发模式',
         triggerModeAny: '任一绑定账号重置即触发',
         triggerModeAll: '全部绑定账号重置后触发',
-        triggerModeHint: '“任一”在首个确认账号刷新后立即触发（24 小时组级去重）；“全部”需等待分组内所有活跃 OpenAI OAuth 账号均确认刷新后才触发。',
+        triggerModeHint: '“任一”在首个确认账号刷新后立即触发（6 小时组级去重）；“全部”需等待分组内所有活跃 OpenAI OAuth 账号均确认刷新后才触发。',
         resetWindows: '同步重置的用量窗口',
         resetDaily: '日额度',
         resetWeekly: '周额度',

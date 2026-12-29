@@ -22,10 +22,11 @@ const (
 	OfficialResetTriggerModeAny = "any"
 	OfficialResetTriggerModeAll = "all"
 
-	subscriptionOfficialResetRolloverMinDelta = 24 * time.Hour
-	subscriptionOfficialResetCooldown         = 24 * time.Hour
+	subscriptionOfficialResetRolloverMinDelta = 6 * time.Hour
+	subscriptionOfficialResetCooldown         = 6 * time.Hour
 	subscriptionOfficialResetTickInterval     = 3 * time.Minute
 	subscriptionOfficialResetProbeCooldown    = 10 * time.Minute
+	subscriptionOfficialResetProbeTimeout     = 10 * time.Second
 	subscriptionOfficialResetLeaderLockKey    = "jobs:subscription-official-reset-sync"
 	subscriptionOfficialResetLeaderLockTTL    = 2 * time.Minute
 	subscriptionOfficialResetGroupLockPrefix  = "jobs:subscription-official-reset:group:"
@@ -478,17 +479,24 @@ func isEligibleOfficialResetAccount(acc *Account) bool {
 // reset timestamp for eligible OpenAI accounts.
 //   - OAuth accounts store codex_7d_reset_at directly in extra.
 //   - CPR accounts store their read-only quota window in extra.cpr_account_snapshot
-//     (and may also receive codex_7d_reset_at from relay response headers).
+//     and may also receive codex_7d_reset_at from relay response headers; take
+//     whichever valid timestamp is later so a stale cached snapshot never masks
+//     a newer rollover observed via live relay headers.
 func extractAccountOfficial7dResetAt(acc *Account) (time.Time, bool) {
 	if acc == nil {
 		return time.Time{}, false
 	}
+	headerResetAt, hasHeader := extractCodex7dResetAt(acc.Extra)
 	if acc.IsCPR() {
 		if snap := readCPRAccountSnapshot(acc); snap != nil && snap.SevenDay != nil && snap.SevenDay.ResetsAt != nil && !snap.SevenDay.ResetsAt.IsZero() {
-			return snap.SevenDay.ResetsAt.UTC(), true
+			snapResetAt := snap.SevenDay.ResetsAt.UTC()
+			if !hasHeader || !headerResetAt.After(snapResetAt) {
+				return snapResetAt, true
+			}
+			return headerResetAt, true
 		}
 	}
-	return extractCodex7dResetAt(acc.Extra)
+	return headerResetAt, hasHeader
 }
 
 func extractCodex7dResetAt(extra map[string]any) (time.Time, bool) {
@@ -870,6 +878,24 @@ func (s *SubscriptionOfficialResetSyncer) runActiveTick(ctx context.Context) {
 	}
 
 	now := s.now().UTC()
+
+	type accountTickState struct {
+		acc        *Account
+		binding    string
+		resetAt    time.Time
+		hasResetAt bool
+	}
+	type groupTickWork struct {
+		groupID       int64
+		eligibleIDs   []int64
+		accountStates []accountTickState
+	}
+
+	// Global Pass 1: reconcile every enabled group and evaluate all already-persisted
+	// future timestamps before any network probes run, so slow probes in one group can
+	// never starve persisted observations in later groups, and expired timestamps never
+	// seed an initial baseline ahead of a pending probe.
+	groupsWork := make([]groupTickWork, 0, len(enabledGroupIDs))
 	for _, groupID := range enabledGroupIDs {
 		if ctx.Err() != nil {
 			return
@@ -899,43 +925,116 @@ func (s *SubscriptionOfficialResetSyncer) runActiveTick(ctx context.Context) {
 			slog.Warn("subscription_official_reset_reconcile_failed", "group_id", groupID, "error", recErr)
 		}
 
+		accountStates := make([]accountTickState, 0, len(eligibleAccounts))
 		for _, acc := range eligibleAccounts {
 			if ctx.Err() != nil {
 				return
 			}
 			resetAt, hasResetAt := extractAccountOfficial7dResetAt(acc)
-			if (!hasResetAt || !resetAt.After(now)) && s.canProbeAccount(acc.ID, now) {
-				if acc.IsCPR() && s.cprQuotaProber != nil {
-					s.markAccountProbed(acc.ID, now)
-					if freshResetAt, ok := s.probeCPRAccountForOfficialReset(ctx, groupID, acc, now); ok {
-						resetAt = freshResetAt
-						hasResetAt = true
-					}
-				} else if !acc.IsCPR() && s.quotaProber != nil {
-					s.markAccountProbed(acc.ID, now)
-					usage, probeErr := s.quotaProber.QueryUsage(withOpenAIAutoResetContext(ctx), acc.ID)
-					if probeErr != nil {
-						slog.Warn("subscription_official_reset_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", probeErr)
-					} else if usage != nil {
-						updates := buildOpenAIAutoResetUsageUpdates(usage, now)
-						if len(updates) > 0 {
-							if updErr := s.accountRepo.UpdateExtra(ctx, acc.ID, updates); updErr != nil {
-								slog.Warn("subscription_official_reset_persist_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", updErr)
-							} else if freshResetAt, ok := extractCodex7dResetAt(updates); ok {
-								resetAt = freshResetAt
-								hasResetAt = true
-							}
-						}
-					}
-				}
-			}
-			if hasResetAt {
+			accountStates = append(accountStates, accountTickState{
+				acc:        acc,
+				binding:    cprQuotaBinding(acc),
+				resetAt:    resetAt,
+				hasResetAt: hasResetAt,
+			})
+			if hasResetAt && resetAt.After(now) {
 				if evalErr := s.evaluateObservation(ctx, groupID, acc.ID, resetAt, eligibleIDs); evalErr != nil {
 					slog.Warn("subscription_official_reset_tick_eval_failed", "group_id", groupID, "account_id", acc.ID, "error", evalErr)
 				}
 			}
 		}
+
+		groupsWork = append(groupsWork, groupTickWork{
+			groupID:       groupID,
+			eligibleIDs:   eligibleIDs,
+			accountStates: accountStates,
+		})
 	}
+
+	// Global Pass 2: execute bounded network probes and evaluate newly observed resets.
+	type tickCPRObservation struct {
+		binding string
+		resetAt time.Time
+	}
+	tickObservedCPR := make(map[int64]tickCPRObservation)
+	for _, gw := range groupsWork {
+		for _, item := range gw.accountStates {
+			if ctx.Err() != nil {
+				return
+			}
+			acc := item.acc
+			resetAt := item.resetAt
+			hasResetAt := item.hasResetAt
+			expiredOrMissing := !hasResetAt || !resetAt.After(now)
+
+			var (
+				freshResetAt time.Time
+				hasFresh     bool
+			)
+			if acc.IsCPR() && s.cprQuotaProber != nil {
+				if cached, ok := tickObservedCPR[acc.ID]; ok && cached.binding == item.binding {
+					if _, valid := s.reloadMatchingCPRAccount(ctx, gw.groupID, acc.ID, cached.binding); valid && cached.resetAt.After(now) {
+						if !hasResetAt || !resetAt.After(now) || cached.resetAt.After(resetAt) {
+							freshResetAt = cached.resetAt
+							hasFresh = true
+						}
+					}
+				} else if s.canProbeAccount(acc.ID, now) {
+					// CPR polling is strictly observation-only (never writes cpr_account_snapshot
+					// to accounts.extra), eliminating stale-snapshot regression and concurrent
+					// ResetCredits clobbering. Pre-expiry polls never call RefreshQuota; active
+					// refresh is only permitted when the 7d window is expired or missing.
+					s.markAccountProbed(acc.ID, now)
+					if observedAt, ok := s.probeCPRAccountForOfficialReset(ctx, gw.groupID, acc, now, expiredOrMissing); ok && observedAt.After(now) {
+						tickObservedCPR[acc.ID] = tickCPRObservation{binding: item.binding, resetAt: observedAt}
+						if !hasResetAt || !resetAt.After(now) || observedAt.After(resetAt) {
+							freshResetAt = observedAt
+							hasFresh = true
+						}
+					}
+				}
+			} else if !acc.IsCPR() && expiredOrMissing && s.quotaProber != nil && s.canProbeAccount(acc.ID, now) {
+				s.markAccountProbed(acc.ID, now)
+				probeCtx, cancelProbe := context.WithTimeout(withOpenAIAutoResetContext(ctx), subscriptionOfficialResetProbeTimeout)
+				usage, probeErr := s.quotaProber.QueryUsage(probeCtx, acc.ID)
+				cancelProbe()
+				if probeErr != nil {
+					slog.Warn("subscription_official_reset_probe_failed", "group_id", gw.groupID, "account_id", acc.ID, "error", probeErr)
+				} else if usage != nil {
+					updates := buildOpenAIAutoResetUsageUpdates(usage, now)
+					if len(updates) > 0 {
+						if updErr := s.accountRepo.UpdateExtra(ctx, acc.ID, updates); updErr != nil {
+							slog.Warn("subscription_official_reset_persist_probe_failed", "group_id", gw.groupID, "account_id", acc.ID, "error", updErr)
+						} else if observedAt, ok := extractCodex7dResetAt(updates); ok && observedAt.After(now) && (!hasResetAt || !resetAt.After(now) || observedAt.After(resetAt)) {
+							freshResetAt = observedAt
+							hasFresh = true
+						}
+					}
+				}
+			}
+
+			if hasFresh && freshResetAt.After(now) {
+				if evalErr := s.evaluateObservation(ctx, gw.groupID, acc.ID, freshResetAt, gw.eligibleIDs); evalErr != nil {
+					slog.Warn("subscription_official_reset_tick_eval_failed", "group_id", gw.groupID, "account_id", acc.ID, "error", evalErr)
+				}
+			}
+		}
+	}
+}
+
+func (s *SubscriptionOfficialResetSyncer) reloadMatchingCPRAccount(ctx context.Context, groupID, accountID int64, expectedBinding string) (*Account, bool) {
+	if s.accountRepo == nil {
+		return nil, true
+	}
+	loaded, getErr := s.accountRepo.GetByID(ctx, accountID)
+	if getErr != nil {
+		slog.Warn("subscription_official_reset_reload_cpr_account_failed", "group_id", groupID, "account_id", accountID, "error", getErr)
+		return nil, false
+	}
+	if loaded == nil || !isEligibleOfficialResetAccount(loaded) || !loaded.IsCPR() || cprQuotaBinding(loaded) != expectedBinding {
+		return nil, false
+	}
+	return loaded, true
 }
 
 func (s *SubscriptionOfficialResetSyncer) probeCPRAccountForOfficialReset(
@@ -943,11 +1042,17 @@ func (s *SubscriptionOfficialResetSyncer) probeCPRAccountForOfficialReset(
 	groupID int64,
 	acc *Account,
 	now time.Time,
+	allowActiveRefresh bool,
 ) (time.Time, bool) {
 	if s == nil || s.cprQuotaProber == nil || acc == nil {
 		return time.Time{}, false
 	}
-	state, err := s.cprQuotaProber.FetchAccountState(ctx, acc)
+	expectedBinding := cprQuotaBinding(acc)
+	expectedCPRAccountID := acc.GetCPRAccountID()
+	probeCtx, cancelProbe := context.WithTimeout(ctx, subscriptionOfficialResetProbeTimeout)
+	defer cancelProbe()
+
+	state, err := s.cprQuotaProber.FetchAccountState(probeCtx, acc)
 	if err != nil || state == nil {
 		if err != nil {
 			slog.Warn("subscription_official_reset_cpr_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", err)
@@ -955,31 +1060,40 @@ func (s *SubscriptionOfficialResetSyncer) probeCPRAccountForOfficialReset(
 		return time.Time{}, false
 	}
 	snap := cprSnapshotFromState(state)
-	// If CPR's cached 7d window has already passed (or is absent) and CPR supports
-	// active quota refresh, ask CPR to refresh from upstream and re-fetch once.
-	if state.Capabilities.QuotaRefresh && (snap.SevenDay == nil || snap.SevenDay.ResetsAt == nil || !snap.SevenDay.ResetsAt.After(now)) {
-		if refreshErr := s.cprQuotaProber.RefreshQuota(ctx, acc); refreshErr != nil {
+
+	// If the 7d window has already passed (or is absent) and active refresh is allowed,
+	// revalidate the full CPR binding and effective expiry before asking CPR to refresh
+	// from upstream. Routine pre-expiry polls pass allowActiveRefresh=false so they stay
+	// strictly read-only.
+	if allowActiveRefresh && state.Capabilities.QuotaRefresh && (snap.SevenDay == nil || snap.SevenDay.ResetsAt == nil || !snap.SevenDay.ResetsAt.After(now)) {
+		freshAcc, ok := s.reloadMatchingCPRAccount(ctx, groupID, acc.ID, expectedBinding)
+		if !ok {
+			return time.Time{}, false
+		}
+		if freshAcc != nil {
+			if currentResetAt, hasCurrent := extractAccountOfficial7dResetAt(freshAcc); hasCurrent && currentResetAt.After(now) {
+				return currentResetAt, true
+			}
+		}
+		if refreshErr := s.cprQuotaProber.RefreshQuota(probeCtx, acc); refreshErr != nil {
 			slog.Warn("subscription_official_reset_cpr_refresh_failed", "group_id", groupID, "account_id", acc.ID, "error", refreshErr)
-		} else if refreshed, refetchErr := s.cprQuotaProber.FetchAccountState(ctx, acc); refetchErr == nil && refreshed != nil {
+		} else if refreshed, refetchErr := s.cprQuotaProber.FetchAccountState(probeCtx, acc); refetchErr == nil && refreshed != nil {
 			state = refreshed
 			snap = cprSnapshotFromState(state)
 		}
 	}
-	if prev := readCPRAccountSnapshot(acc); prev != nil && state.Capabilities.ResetCredits {
-		snap.ResetCredits = prev.ResetCredits
-	}
-	updates := map[string]any{
-		CPRAccountSnapshotExtraKey: snap,
-	}
-	metadata := *state
-	metadata.RateLimit = nil
-	for k, v := range buildCPRCodexExtraUpdates(acc, &metadata) {
-		updates[k] = v
-	}
-	if updErr := s.accountRepo.UpdateExtra(ctx, acc.ID, updates); updErr != nil {
-		slog.Warn("subscription_official_reset_persist_cpr_probe_failed", "group_id", groupID, "account_id", acc.ID, "error", updErr)
+
+	// Revalidate the full CPR binding (admin base URL + CPR account ID) after network
+	// calls so a concurrent rebinding cannot feed a stale observation into the group.
+	if _, ok := s.reloadMatchingCPRAccount(ctx, groupID, acc.ID, expectedBinding); !ok {
 		return time.Time{}, false
 	}
+	if state.AccountID != "" && expectedCPRAccountID != "" && state.AccountID != expectedCPRAccountID {
+		return time.Time{}, false
+	}
+
+	// Strictly observation-only: do not write cpr_account_snapshot back to accounts.extra
+	// so concurrent UI refreshes, ResetCredits invalidations, and bindings are never clobbered.
 	if snap.SevenDay != nil && snap.SevenDay.ResetsAt != nil && !snap.SevenDay.ResetsAt.IsZero() {
 		return snap.SevenDay.ResetsAt.UTC(), true
 	}
@@ -1189,7 +1303,8 @@ func (s *SubscriptionOfficialResetSyncer) evaluateObservation(
 		return saveSubscriptionOfficialResetState(ctx, s.settingRepo, groupID, state)
 	}
 
-	// Strict rollover rule: delta must be >= 24h. Ignore jitter without advancing baseline.
+	// Rollover rule: delta must be >= 6h (filters clock/header jitter while
+	// supporting daily/early official resets whose 7d window shifts by < 24h).
 	if newResetUTC.Sub(prevResetAt) < subscriptionOfficialResetRolloverMinDelta {
 		return nil
 	}

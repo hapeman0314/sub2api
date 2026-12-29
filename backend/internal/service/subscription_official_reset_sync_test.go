@@ -105,6 +105,9 @@ func (r *officialResetAccountRepoStub) putAccount(acc *Account, groupIDs ...int6
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cp := *acc
+	if acc.Credentials != nil {
+		cp.Credentials = maps.Clone(acc.Credentials)
+	}
 	if acc.Extra != nil {
 		cp.Extra = maps.Clone(acc.Extra)
 	}
@@ -129,6 +132,9 @@ func (r *officialResetAccountRepoStub) GetByID(_ context.Context, id int64) (*Ac
 		return nil, ErrAccountNotFound
 	}
 	cp := *acc
+	if acc.Credentials != nil {
+		cp.Credentials = maps.Clone(acc.Credentials)
+	}
 	if acc.Extra != nil {
 		cp.Extra = maps.Clone(acc.Extra)
 	}
@@ -427,7 +433,7 @@ func (r *officialResetGroupRepoStub) CreateFromSource(_ context.Context, g *Grou
 	return nil
 }
 
-// --- Test Group 1: First observation, jitter <24h, rollover >=24h ---
+// --- Test Group 1: First observation, jitter <6h, rollover >=6h ---
 
 func TestOfficialResetSync_FirstObservationJitterAndRollover(t *testing.T) {
 	ctx := context.Background()
@@ -459,19 +465,19 @@ func TestOfficialResetSync_FirstObservationJitterAndRollover(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, baseline.Format(time.RFC3339), state.ObservedResetAt["11"])
 
-	// 2. Small positive jitter (+45m, <24h): ignored AND baseline must NOT drift.
+	// 2. Small positive jitter (+45m, <6h): ignored AND baseline must NOT drift.
 	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, baseline.Add(45*time.Minute), []int64{accountID}))
 	require.Empty(t, target.calls)
 	state, err = loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
 	require.NoError(t, err)
 	require.Equal(t, baseline.Format(time.RFC3339), state.ObservedResetAt["11"], "jitter must not advance baseline")
 
-	// 3. Another jitter (+23h59m, still <24h): still ignored, no drift.
-	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, baseline.Add(23*time.Hour+59*time.Minute), []int64{accountID}))
+	// 3. Larger jitter (+5h59m, still <6h): still ignored, no drift.
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, baseline.Add(5*time.Hour+59*time.Minute), []int64{accountID}))
 	require.Empty(t, target.calls)
 
-	// 4. Genuine 7d rollover (+7d >= 24h): triggers group reset and records state.
-	rolledOver := baseline.Add(7 * 24 * time.Hour)
+	// 4. Genuine daily/early rollover (+23h20m >= 6h): triggers group reset and records state.
+	rolledOver := baseline.Add(23*time.Hour + 20*time.Minute)
 	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, rolledOver, []int64{accountID}))
 	require.Len(t, target.calls, 1)
 	require.Equal(t, officialResetCall{GroupID: groupID, ResetWeekly: true}, target.calls[0])
@@ -482,9 +488,15 @@ func TestOfficialResetSync_FirstObservationJitterAndRollover(t *testing.T) {
 	require.Equal(t, now.Format(time.RFC3339), state.LastSyncedAt)
 	require.Equal(t, 3, state.LastSyncedCount)
 	require.Equal(t, accountID, state.LastTriggerAccountID)
+
+	// 5. Next-day reset arriving 21h after last sync (>= 6h cooldown, < 24h) must NOT be swallowed.
+	now = now.Add(21 * time.Hour)
+	nextDayReset := rolledOver.Add(23*time.Hour + 37*time.Minute)
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, accountID, nextDayReset, []int64{accountID}))
+	require.Len(t, target.calls, 2)
 }
 
-// --- Test Group 2: trigger_mode="any" with 24h dedupe cooldown ---
+// --- Test Group 2: trigger_mode="any" with 6h dedupe cooldown ---
 
 func TestOfficialResetSync_AnyModeDedupesSecondAccountWithinCooldown(t *testing.T) {
 	ctx := context.Background()
@@ -519,15 +531,21 @@ func TestOfficialResetSync_AnyModeDedupesSecondAccountWithinCooldown(t *testing.
 	require.Len(t, target.calls, 1)
 	require.Equal(t, officialResetCall{GroupID: groupID, ResetDaily: true, ResetWeekly: true}, target.calls[0])
 
-	// 17 minutes later, Account 22 rolls over -> advances its baseline, but skipped due to 24h cooldown!
-	now = now.Add(17 * time.Minute)
+	// 5h59m later (still < 6h cooldown), Account 22 rolls over -> advances its baseline, but deduped.
+	now = now.Add(5*time.Hour + 59*time.Minute)
 	t1Acc22 := t0.Add(15*time.Minute + 7*24*time.Hour)
 	require.NoError(t, syncer.evaluateObservation(ctx, groupID, 22, t1Acc22, []int64{21, 22}))
-	require.Len(t, target.calls, 1, "2nd account within 24h cooldown must be deduped")
+	require.Len(t, target.calls, 1, "2nd account within 6h cooldown must be deduped")
 
 	state, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
 	require.NoError(t, err)
 	require.Equal(t, t1Acc22.Format(time.RFC3339), state.ObservedResetAt["22"], "2nd account baseline should still advance")
+
+	// Exactly 6h after initial sync (+1m more) with exact +6h rollover delta -> allowed!
+	now = now.Add(1 * time.Minute)
+	t2Acc21 := t1Acc21.Add(6 * time.Hour)
+	require.NoError(t, syncer.evaluateObservation(ctx, groupID, 21, t2Acc21, []int64{21, 22}))
+	require.Len(t, target.calls, 2, "exact 6h cooldown and exact 6h rollover delta must trigger")
 }
 
 // --- Test Group 3: trigger_mode="all" persistence across restart & pruning ---
@@ -587,7 +605,7 @@ func TestOfficialResetSync_AllModePersistsPendingAndPrunesIneligible(t *testing.
 	require.NoError(t, err)
 	require.Empty(t, state.PendingResetAccountIDs)
 
-	// Second cycle (after 24h cooldown): Acc 31 confirms, then Acc 32 is unbound from the group -> tick prunes & fires!
+	// Second cycle (after 6h cooldown): Acc 31 confirms, then Acc 32 is unbound from the group -> tick prunes & fires!
 	now = now.Add(8 * 24 * time.Hour)
 	syncer2.now = func() time.Time { return now }
 	t2 := t1.Add(7 * 24 * time.Hour)
@@ -996,22 +1014,34 @@ func TestAdminGroupOfficialResetSync_CRUDValidationAndLifecycle(t *testing.T) {
 type officialResetCPRProberStub struct {
 	mu           sync.Mutex
 	states       []*CPRAccountState
+	fetchErr     error
+	onFetch      func(callIdx int)
 	fetchCalls   int
 	refreshCalls int
 }
 
 func (p *officialResetCPRProberStub) FetchAccountState(_ context.Context, _ *Account) (*CPRAccountState, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	idx := p.fetchCalls
 	p.fetchCalls++
-	if len(p.states) == 0 {
+	onFetch := p.onFetch
+	fetchErr := p.fetchErr
+	states := p.states
+	p.mu.Unlock()
+
+	if onFetch != nil {
+		onFetch(idx)
+	}
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
+	if len(states) == 0 {
 		return nil, nil
 	}
-	if idx >= len(p.states) {
-		idx = len(p.states) - 1
+	if idx >= len(states) {
+		idx = len(states) - 1
 	}
-	return p.states[idx], nil
+	return states[idx], nil
 }
 
 func (p *officialResetCPRProberStub) RefreshQuota(_ context.Context, _ *Account) error {
@@ -1067,7 +1097,7 @@ func TestOfficialResetSync_CPRAccountNotificationAndActiveTickProbe(t *testing.T
 	require.Equal(t, t0.Format(time.RFC3339), seededState.ObservedResetAt["91"])
 
 	// 2. Active tick after t0 probes CPR, calls RefreshQuota because the first cached
-	// snapshot is still stale (<= now), persists the rolled-over snapshot, and resets subscriptions.
+	// snapshot is still stale (<= now), observes the rolled-over window, and resets subscriptions.
 	now = t0.Add(5 * time.Minute)
 	prober := &officialResetCPRProberStub{
 		states: []*CPRAccountState{
@@ -1121,4 +1151,657 @@ func TestOfficialResetSync_CPRAccountNotificationAndActiveTickProbe(t *testing.T
 
 	require.NoError(t, syncer.handleAccountNotification(ctx, cprAccount.ID))
 	require.Len(t, target.calls, 2)
+}
+
+func TestOfficialResetSync_CPRPrefersNewerTimestampAndPollsReadOnlyBeforeExpiry(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 5}
+
+	now := time.Date(2026, 12, 29, 0, 10, 0, 0, time.UTC)
+	groupID := int64(5100)
+	baseline := time.Date(2027, 1, 4, 0, 2, 43, 0, time.UTC)        // 6 days in the future
+	dailyRollover := time.Date(2027, 1, 4, 23, 40, 13, 0, time.UTC) // +23h37m30s
+
+	// 1. extractAccountOfficial7dResetAt picks whichever is later between CPR snapshot and header extra.
+	accHeaderNewer := &Account{
+		ID:       95,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_95",
+		},
+		Extra: map[string]any{
+			"codex_7d_reset_at": dailyRollover.Format(time.RFC3339),
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_95",
+				SevenDay:  &UsageProgress{Utilization: 10, ResetsAt: &baseline},
+			},
+		},
+	}
+	got, ok := extractAccountOfficial7dResetAt(accHeaderNewer)
+	require.True(t, ok)
+	require.Equal(t, dailyRollover, got, "newer relay header reset_at must not be masked by stale CPR snapshot")
+
+	accSnapNewer := &Account{
+		ID:       96,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_96",
+		},
+		Extra: map[string]any{
+			"codex_7d_reset_at": baseline.Format(time.RFC3339),
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_96",
+				SevenDay:  &UsageProgress{Utilization: 1, ResetsAt: &dailyRollover},
+			},
+		},
+	}
+	got, ok = extractAccountOfficial7dResetAt(accSnapNewer)
+	require.True(t, ok)
+	require.Equal(t, dailyRollover, got, "newer CPR snapshot must be preferred over older header extra")
+
+	// 2. Pre-expiry read-only CPR poll detects early daily rollover without calling RefreshQuota.
+	cprAccount := &Account{
+		ID:       97,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_97",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_97",
+				SevenDay:  &UsageProgress{Utilization: 55, ResetsAt: &baseline},
+			},
+		},
+	}
+	accountRepo.putAccount(cprAccount, groupID)
+
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, accountRepo, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetDaily:  true,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+
+	prober := &officialResetCPRProberStub{
+		states: []*CPRAccountState{
+			{
+				AccountID:    "acct_cpr_97",
+				FetchedAt:    now,
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        1,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            dailyRollover.Unix(),
+					},
+				},
+			},
+		},
+	}
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer.SetCPRQuotaProber(prober)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 1, prober.fetchCalls, "pre-expiry tick should read CPR local state")
+	require.Equal(t, 0, prober.refreshCalls, "pre-expiry tick must stay read-only and never call RefreshQuota")
+	require.Empty(t, accountRepo.extraUpdates[97], "pre-expiry observation-only poll must not overwrite cpr_account_snapshot")
+	require.Len(t, target.calls, 1, "23h37m daily rollover must trigger subscription reset")
+
+	// 3. Respects 10m probe cooldown on subsequent ticks before expiry.
+	now = now.Add(3 * time.Minute)
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 1, prober.fetchCalls, "10m probe cooldown must suppress re-fetching CPR state at +3m")
+
+	now = now.Add(8 * time.Minute)
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 2, prober.fetchCalls, "read-only CPR poll should resume after 10m cooldown")
+	require.Equal(t, 0, prober.refreshCalls)
+	require.Empty(t, accountRepo.extraUpdates[97])
+}
+
+func TestOfficialResetSync_CPRPreExpiryDoesNotOverwriteOrTriggerRefreshOnStaleOrMissingState(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 2}
+
+	now := time.Date(2026, 12, 29, 2, 0, 0, 0, time.UTC)
+	groupID := int64(5101)
+	futureReset := now.Add(5 * 24 * time.Hour)
+	expiredReset := now.Add(-2 * time.Hour)
+
+	// Case A: future persisted snapshot + expired CPR response (with QuotaRefresh enabled)
+	// must NEVER call RefreshQuota on this tick OR on subsequent ticks after 10m cooldown.
+	accA := &Account{
+		ID:       101,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_101",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_101",
+				SevenDay:  &UsageProgress{Utilization: 10, ResetsAt: &futureReset},
+			},
+		},
+	}
+	// Case B: future header + expired snapshot + expired CPR response -> still pre-expiry, never calls RefreshQuota.
+	accB := &Account{
+		ID:       102,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_102",
+		},
+		Extra: map[string]any{
+			"codex_7d_reset_at": futureReset.Format(time.RFC3339),
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_102",
+				SevenDay:  &UsageProgress{Utilization: 99, ResetsAt: &expiredReset},
+			},
+		},
+	}
+	accountRepo.putAccount(accA, groupID)
+	accountRepo.putAccount(accB, groupID)
+
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, accountRepo, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+
+	prober := &officialResetCPRProberStub{
+		states: []*CPRAccountState{
+			// Tick 1: stale expired window on accA, missing window on accB
+			{
+				AccountID:    "acct_cpr_101",
+				FetchedAt:    now,
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        100,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            expiredReset.Unix(),
+					},
+				},
+			},
+			{
+				AccountID:    "acct_cpr_102",
+				FetchedAt:    now,
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit:    nil,
+			},
+			// Tick 2 (+11m): stale expired window again on both
+			{
+				AccountID:    "acct_cpr_101",
+				FetchedAt:    now.Add(11 * time.Minute),
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        100,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            expiredReset.Unix(),
+					},
+				},
+			},
+			{
+				AccountID:    "acct_cpr_102",
+				FetchedAt:    now.Add(11 * time.Minute),
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        100,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            expiredReset.Unix(),
+					},
+				},
+			},
+		},
+	}
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer.SetCPRQuotaProber(prober)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 2, prober.fetchCalls)
+	require.Equal(t, 0, prober.refreshCalls, "allowActiveRefresh=false must block RefreshQuota even when CPR returns expired/missing window")
+	require.Empty(t, accountRepo.extraUpdates[101], "stale CPR response must not overwrite persisted future snapshot")
+	require.Empty(t, accountRepo.extraUpdates[102], "missing CPR window must not overwrite persisted snapshot")
+
+	// Next tick after 10m cooldown: persisted future timestamp is intact, so RefreshQuota is STILL never called.
+	now = now.Add(11 * time.Minute)
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 4, prober.fetchCalls)
+	require.Equal(t, 0, prober.refreshCalls, "subsequent tick must not trigger premature RefreshQuota")
+	require.Empty(t, target.calls)
+}
+
+func TestOfficialResetSync_CPRExpiredProbePreservesConcurrentResetCreditsAndRejectsRebinding(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 2}
+
+	now := time.Date(2026, 12, 29, 3, 0, 0, 0, time.UTC)
+	groupID := int64(5102)
+	pastReset := now.Add(-10 * time.Minute)
+	nextReset := now.Add(7 * 24 * time.Hour)
+
+	// 1. Concurrent ResetCredits invalidation during expired probe must NOT restore stale credits.
+	acc := &Account{
+		ID:       103,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_103",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID:    "acct_cpr_103",
+				SevenDay:     &UsageProgress{Utilization: 100, ResetsAt: &pastReset},
+				ResetCredits: &OpenAIRateLimitResetCredits{AvailableCount: 2},
+			},
+		},
+	}
+	accountRepo.putAccount(acc, groupID)
+
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, nil, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+	require.NoError(t, saveSubscriptionOfficialResetState(ctx, settingRepo, groupID, &SubscriptionOfficialResetState{
+		ObservedResetAt: map[string]string{"103": pastReset.Format(time.RFC3339)},
+	}))
+
+	prober := &officialResetCPRProberStub{
+		onFetch: func(callIdx int) {
+			if callIdx == 0 {
+				// Simulate concurrent admin reset-credit consumption invalidating cached credits in DB.
+				_ = accountRepo.UpdateExtra(ctx, 103, map[string]any{
+					CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+						AccountID:    "acct_cpr_103",
+						SevenDay:     &UsageProgress{Utilization: 100, ResetsAt: &pastReset},
+						ResetCredits: nil,
+					},
+				})
+			}
+		},
+		states: []*CPRAccountState{
+			{
+				AccountID:    "acct_cpr_103",
+				FetchedAt:    now,
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true, ResetCredits: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        0,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            nextReset.Unix(),
+					},
+				},
+			},
+		},
+	}
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer.SetCPRQuotaProber(prober)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	syncer.runActiveTick(ctx)
+	require.Len(t, target.calls, 1)
+	require.Len(t, accountRepo.extraUpdates[103], 1, "only concurrent invalidation should touch accounts.extra; syncer probe is observation-only")
+
+	reloaded, err := accountRepo.GetByID(ctx, 103)
+	require.NoError(t, err)
+	savedSnap := readCPRAccountSnapshot(reloaded)
+	require.NotNil(t, savedSnap)
+	require.Nil(t, savedSnap.ResetCredits, "syncer must never overwrite accounts.extra or restore stale ResetCredits")
+
+	// 2. Concurrent CPR admin URL change while account ID stays identical must reject both RefreshQuota and observation.
+	settingRepo2 := newOfficialResetSettingRepoStub()
+	accountRepo2 := newOfficialResetAccountRepoStub()
+	groupID2 := int64(5103)
+	accRebind := &Account{
+		ID:       104,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID:    "acct_same_104",
+			cprCredentialAdminBaseURL: "https://cpr-a.example.com",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_same_104",
+				SevenDay:  &UsageProgress{Utilization: 100, ResetsAt: &pastReset},
+			},
+		},
+	}
+	accountRepo2.putAccount(accRebind, groupID2)
+	_, err = upsertGroupOfficialResetPolicy(ctx, settingRepo2, nil, groupID2, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+	require.NoError(t, saveSubscriptionOfficialResetState(ctx, settingRepo2, groupID2, &SubscriptionOfficialResetState{
+		ObservedResetAt: map[string]string{"104": pastReset.Format(time.RFC3339)},
+	}))
+
+	proberRebind := &officialResetCPRProberStub{
+		onFetch: func(callIdx int) {
+			if callIdx == 0 {
+				// Switch CPR admin_base_url while retaining the exact same CPR account_id.
+				accountRepo2.mu.Lock()
+				accountRepo2.accounts[104].Credentials[cprCredentialAdminBaseURL] = "https://cpr-b.example.com"
+				accountRepo2.mu.Unlock()
+			}
+		},
+		states: []*CPRAccountState{
+			{
+				AccountID:    "acct_same_104",
+				FetchedAt:    now,
+				Capabilities: CPRAccountCapabilities{QuotaRefresh: true},
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        100,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            pastReset.Unix(),
+					},
+				},
+			},
+		},
+	}
+	syncerRebind := NewSubscriptionOfficialResetSyncer(accountRepo2, settingRepo2, nil, nil, nil, nil)
+	syncerRebind.SetCPRQuotaProber(proberRebind)
+	target2 := &officialResetTargetStub{returnCnt: 1}
+	syncerRebind.resetter = target2
+	syncerRebind.now = func() time.Time { return now }
+
+	syncerRebind.runActiveTick(ctx)
+	require.Equal(t, 0, proberRebind.refreshCalls, "rebound CPR admin URL must block RefreshQuota before upstream refresh")
+	require.Empty(t, target2.calls, "stale observation from old CPR binding must not trigger reset")
+	require.Empty(t, accountRepo2.extraUpdates[104], "stale snapshot from old CPR binding must not be persisted")
+}
+
+func TestOfficialResetSync_ExpiredAccountWithoutBaselineSeedsFreshWindowWithoutFiring(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 3}
+
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	groupID := int64(5104)
+	expiredReset := now.Add(-1 * time.Hour)
+	freshReset := now.Add(7 * 24 * time.Hour)
+
+	cprAcc := &Account{
+		ID:       105,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_105",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_105",
+				SevenDay:  &UsageProgress{Utilization: 100, ResetsAt: &expiredReset},
+			},
+		},
+	}
+	oauthAcc := &Account{
+		ID:       106,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+		Extra: map[string]any{
+			"codex_7d_reset_at": expiredReset.Format(time.RFC3339),
+		},
+	}
+	accountRepo.putAccount(cprAcc, groupID)
+	accountRepo.putAccount(oauthAcc, groupID)
+
+	// Enable policy while both accounts have expired timestamps -> no baseline seeded.
+	_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, accountRepo, groupID, SubscriptionOfficialResetPolicy{
+		Enabled:     true,
+		TriggerMode: OfficialResetTriggerModeAny,
+		ResetWeekly: true,
+	}, now)
+	require.NoError(t, err)
+	initialState, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Empty(t, initialState.ObservedResetAt)
+
+	cprProber := &officialResetCPRProberStub{
+		states: []*CPRAccountState{
+			{
+				AccountID: "acct_cpr_105",
+				FetchedAt: now,
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        0,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            freshReset.Unix(),
+					},
+				},
+			},
+		},
+	}
+	oauthProber := newOfficialResetQuotaProberStub()
+	oauthProber.usages[106] = &OpenAIQuotaUsage{
+		FetchedAt: now.Unix(),
+		RateLimit: &OpenAIRateLimit{
+			SecondaryWindow: &OpenAIRateLimitWindow{
+				UsedPercent:        0,
+				LimitWindowSeconds: 7 * 24 * 3600,
+				ResetAfterSeconds:  7 * 24 * 3600,
+			},
+		},
+	}
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, oauthProber, nil, nil)
+	syncer.SetCPRQuotaProber(cprProber)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	syncer.runActiveTick(ctx)
+	require.Empty(t, target.calls, "first observation after enabling on expired accounts must only seed baselines, never fire")
+
+	stateAfter, err := loadSubscriptionOfficialResetState(ctx, settingRepo, groupID)
+	require.NoError(t, err)
+	require.Equal(t, freshReset.Format(time.RFC3339), stateAfter.ObservedResetAt["105"])
+	require.Equal(t, freshReset.Format(time.RFC3339), stateAfter.ObservedResetAt["106"])
+
+	// 2. Expired probe response must neither seed a missing baseline nor trigger a false reset.
+	settingRepoExpired := newOfficialResetSettingRepoStub()
+	accountRepoExpired := newOfficialResetAccountRepoStub()
+	targetExpired := &officialResetTargetStub{returnCnt: 2}
+
+	groupNoBase := int64(5107)
+	groupOldBase := int64(5108)
+	olderExpired := now.Add(-36 * time.Hour)
+	newerExpired := now.Add(-12 * time.Hour) // +24h after olderExpired, but still expired!
+
+	accNoBase := &Account{
+		ID:       108,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_108",
+		},
+	}
+	accOldBase := &Account{
+		ID:       109,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID: "acct_cpr_109",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_cpr_109",
+				SevenDay:  &UsageProgress{Utilization: 100, ResetsAt: &olderExpired},
+			},
+		},
+	}
+	accountRepoExpired.putAccount(accNoBase, groupNoBase)
+	accountRepoExpired.putAccount(accOldBase, groupOldBase)
+
+	for _, gid := range []int64{groupNoBase, groupOldBase} {
+		_, err = upsertGroupOfficialResetPolicy(ctx, settingRepoExpired, nil, gid, SubscriptionOfficialResetPolicy{
+			Enabled:     true,
+			TriggerMode: OfficialResetTriggerModeAny,
+			ResetWeekly: true,
+		}, now)
+		require.NoError(t, err)
+	}
+	require.NoError(t, saveSubscriptionOfficialResetState(ctx, settingRepoExpired, groupOldBase, &SubscriptionOfficialResetState{
+		ObservedResetAt: map[string]string{"109": olderExpired.Format(time.RFC3339)},
+	}))
+
+	expiredProber := &officialResetCPRProberStub{
+		states: []*CPRAccountState{
+			// Tick 1: both return expired windows (QuotaRefresh unsupported)
+			{
+				AccountID: "acct_cpr_108",
+				FetchedAt: now,
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 7 * 24 * 3600, ResetAt: newerExpired.Unix()},
+				},
+			},
+			{
+				AccountID: "acct_cpr_109",
+				FetchedAt: now,
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 7 * 24 * 3600, ResetAt: newerExpired.Unix()},
+				},
+			},
+			// Tick 2 (+11m): acc 108 finally returns a fresh future window -> must only seed baseline, 0 resets!
+			{
+				AccountID: "acct_cpr_108",
+				FetchedAt: now.Add(11 * time.Minute),
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 0, LimitWindowSeconds: 7 * 24 * 3600, ResetAt: freshReset.Unix()},
+				},
+			},
+			{
+				AccountID: "acct_cpr_109",
+				FetchedAt: now.Add(11 * time.Minute),
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{UsedPercent: 100, LimitWindowSeconds: 7 * 24 * 3600, ResetAt: newerExpired.Unix()},
+				},
+			},
+		},
+	}
+
+	syncerExpired := NewSubscriptionOfficialResetSyncer(accountRepoExpired, settingRepoExpired, nil, nil, nil, nil)
+	syncerExpired.SetCPRQuotaProber(expiredProber)
+	syncerExpired.resetter = targetExpired
+	syncerExpired.now = func() time.Time { return now }
+
+	syncerExpired.runActiveTick(ctx)
+	require.Empty(t, targetExpired.calls, "expired probe response (+24h but still <= now) must never trigger reset")
+	noBaseState, err := loadSubscriptionOfficialResetState(ctx, settingRepoExpired, groupNoBase)
+	require.NoError(t, err)
+	require.Empty(t, noBaseState.ObservedResetAt, "expired probe response must not seed a missing baseline")
+
+	now = now.Add(11 * time.Minute)
+	syncerExpired.runActiveTick(ctx)
+	require.Empty(t, targetExpired.calls, "subsequent fresh window after ignored expired probe must only seed baseline")
+	noBaseState, err = loadSubscriptionOfficialResetState(ctx, settingRepoExpired, groupNoBase)
+	require.NoError(t, err)
+	require.Equal(t, freshReset.Format(time.RFC3339), noBaseState.ObservedResetAt["108"])
+}
+
+func TestOfficialResetSync_SharedCPRAccountProbedOnceAcrossMultipleGroups(t *testing.T) {
+	ctx := context.Background()
+	settingRepo := newOfficialResetSettingRepoStub()
+	accountRepo := newOfficialResetAccountRepoStub()
+	target := &officialResetTargetStub{returnCnt: 2}
+
+	now := time.Date(2026, 12, 29, 5, 0, 0, 0, time.UTC)
+	groupA := int64(5105)
+	groupB := int64(5106)
+	baseline := now.Add(5 * 24 * time.Hour)
+	rolledOver := baseline.Add(23*time.Hour + 30*time.Minute)
+
+	sharedAcc := &Account{
+		ID:       107,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeCPR,
+		Status:   StatusActive,
+		Credentials: map[string]any{
+			cprCredentialAccountID:    "acct_shared_107",
+			cprCredentialAdminBaseURL: "https://cpr.example.com",
+		},
+		Extra: map[string]any{
+			CPRAccountSnapshotExtraKey: &CPRAccountSnapshot{
+				AccountID: "acct_shared_107",
+				SevenDay:  &UsageProgress{Utilization: 40, ResetsAt: &baseline},
+			},
+		},
+	}
+	accountRepo.putAccount(sharedAcc, groupA, groupB)
+
+	for _, gid := range []int64{groupA, groupB} {
+		_, err := upsertGroupOfficialResetPolicy(ctx, settingRepo, accountRepo, gid, SubscriptionOfficialResetPolicy{
+			Enabled:     true,
+			TriggerMode: OfficialResetTriggerModeAny,
+			ResetDaily:  true,
+			ResetWeekly: true,
+		}, now)
+		require.NoError(t, err)
+	}
+
+	prober := &officialResetCPRProberStub{
+		states: []*CPRAccountState{
+			{
+				AccountID: "acct_shared_107",
+				FetchedAt: now,
+				RateLimit: &OpenAIRateLimit{
+					SecondaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent:        0,
+						LimitWindowSeconds: 7 * 24 * 3600,
+						ResetAt:            rolledOver.Unix(),
+					},
+				},
+			},
+		},
+	}
+
+	syncer := NewSubscriptionOfficialResetSyncer(accountRepo, settingRepo, nil, nil, nil, nil)
+	syncer.SetCPRQuotaProber(prober)
+	syncer.resetter = target
+	syncer.now = func() time.Time { return now }
+
+	syncer.runActiveTick(ctx)
+	require.Equal(t, 1, prober.fetchCalls, "shared CPR account must be probed only once per tick across multiple groups")
+	require.Equal(t, 0, prober.refreshCalls)
+	require.Len(t, target.calls, 2, "both enabled groups sharing the CPR account must reset once")
+	require.Equal(t, groupA, target.calls[0].GroupID)
+	require.Equal(t, groupB, target.calls[1].GroupID)
 }
