@@ -1,0 +1,16 @@
+backend/internal/service/subscription_official_reset_sync.go
+  h_fd85d35ad73d3a 25-26,481-483,488,491-495,498,914-922,926-939,958,971-974,1206-1207
+backend/internal/service/subscription_official_reset_sync_test.go
+  h_fd85d35ad73d3a 430,462,469-470,473-474,485-490,1131-1246
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a29aac01397529a932e70c295fa4f3e1afccab31",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
