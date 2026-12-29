@@ -1,0 +1,20 @@
+backend/internal/service/subscription_official_reset_sync.go
+  h_fd85d35ad73d3a 25-26,29,482-484,489,492-496,499,881-898,928,934-980,982-986,988-1010,1015-1018,1025-1039,1045,1050-1055,1063-1078,1080,1085-1089,1091,1094-1096,1306-1307
+backend/internal/service/subscription_official_reset_sync_test.go
+  h_fd85d35ad73d3a 108-110,135-137,436,468,475-476,479-480,491-496,499,534-535,538,543-548,608,1017-1018,1027-1038,1041-1042,1044,1100,1155-1807
+frontend/src/i18n/locales/en/admin/overview.ts
+  h_fd85d35ad73d3a 1193
+frontend/src/i18n/locales/zh/admin/overview.ts
+  h_fd85d35ad73d3a 1190
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1bbc16d33824e7cad84b2b61b4668fca79738ca3",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
