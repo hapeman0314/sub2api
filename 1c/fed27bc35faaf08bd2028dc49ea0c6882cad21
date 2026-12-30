@@ -1,0 +1,38 @@
+backend/internal/service/account.go
+  h_fd85d35ad73d3a 1617-1621,1626
+backend/internal/service/account_service_tier_billing_test.go
+  h_fd85d35ad73d3a 40-81
+backend/internal/service/openai_cpr_delegation_test.go
+  h_fd85d35ad73d3a 14,16-17,42-44,156-171,173-183,210-1082
+backend/internal/service/openai_cpr_test.go
+  h_fd85d35ad73d3a 1097-1098,1100
+backend/internal/service/openai_cpr_video.go
+  h_fd85d35ad73d3a 421
+backend/internal/service/openai_fast_service_tier_test.go
+  h_fd85d35ad73d3a 774-782
+backend/internal/service/openai_gateway_messages.go
+  h_fd85d35ad73d3a 38
+backend/internal/service/openai_gateway_record_usage_test.go
+  h_fd85d35ad73d3a 3477-3678
+backend/internal/service/openai_raw_relay.go
+  h_fd85d35ad73d3a 17,57-63,65-68,141,144,146,148,151-153,584,588,591-595,598-600,619-626,632-643,654-763,808,815-833,845-882,901
+backend/internal/service/service_tier_billing.go
+  h_fd85d35ad73d3a 66-72,100
+backend/internal/service/service_tier_billing_test.go
+  h_fd85d35ad73d3a 71,86-99
+backend/internal/service/upstream_response_model.go
+  h_fd85d35ad73d3a 81-85,144
+backend/internal/service/upstream_response_model_test.go
+  h_fd85d35ad73d3a 310-329
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1cfed27bc35faaf08bd2028dc49ea0c6882cad21",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
