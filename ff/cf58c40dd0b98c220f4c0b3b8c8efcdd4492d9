@@ -1,0 +1,14 @@
+backend/cmd/server/VERSION
+  h_fd85d35ad73d3a 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ffcf58c40dd0b98c220f4c0b3b8c8efcdd4492d9",
+  "prompts": {},
+  "humans": {
+    "h_fd85d35ad73d3a": {
+      "author": "ckyang <ckyang@leqee.com>"
+    }
+  }
+}
