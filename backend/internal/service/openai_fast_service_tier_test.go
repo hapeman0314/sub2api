@@ -771,10 +771,15 @@ func TestUpstreamResponseModelObserver_ObservesServiceTier(t *testing.T) {
 	ccObserver.ObserveOpenAI([]byte(`{"id":"chatcmpl-1","model":"gpt-5.5","service_tier":"priority","choices":[]}`), "")
 	require.Equal(t, "priority", ccObserver.ServiceTier())
 
-	// 无 model 的帧不触发 tier 观察（上游约束：tier 声明必带 model）。
-	modelFree := &upstreamResponseModelObserver{}
-	modelFree.ObserveOpenAI([]byte(`{"type":"response.completed","response":{"service_tier":"default"}}`), "response.completed")
-	require.Empty(t, modelFree.ServiceTier())
+	// 非终止无 model 帧不触发 tier 观察（跳过 delta 帧的额外 JSON 解析）；
+	// 但终态事件（如 response.completed）即使省略 model 也必须保留显式降档声明。
+	modelFreeDelta := &upstreamResponseModelObserver{}
+	modelFreeDelta.ObserveOpenAI([]byte(`{"type":"response.output_text.delta","delta":"hi","service_tier":"default"}`), "response.output_text.delta")
+	require.Empty(t, modelFreeDelta.ServiceTier())
+
+	modelFreeTerminal := &upstreamResponseModelObserver{}
+	modelFreeTerminal.ObserveOpenAI([]byte(`{"type":"response.completed","response":{"service_tier":"default"}}`), "response.completed")
+	require.Equal(t, "default", modelFreeTerminal.ServiceTier())
 }
 
 func TestResolvedOpenAIUpstreamServiceTier(t *testing.T) {

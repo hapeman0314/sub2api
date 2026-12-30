@@ -3474,3 +3474,205 @@ func TestOpenAIGatewayServiceRecordUsage_APIKeyCodexRelayOptInPreservesFreeOpenA
 		require.InDelta(t, flexCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
 	})
 }
+
+func TestOpenAIGatewayServiceRecordUsage_CPRRetainsOutboundTierOnDefaultEcho(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		model string
+		tier  string
+	}{
+		{name: "priority", model: "gpt-6.3-astra", tier: "priority"},
+		{name: "ultrafast", model: "gpt-6.2-sol", tier: "ultrafast"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			svc := newOpenAIRecordUsageServiceForTest(
+				usageRepo,
+				&openAIRecordUsageUserRepoStub{},
+				&openAIRecordUsageSubRepoStub{},
+				nil,
+			)
+			requestedTier := tt.tier
+			tokens := UsageTokens{InputTokens: 1000, OutputTokens: 500}
+
+			err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: &OpenAIForwardResult{
+					RequestID:                   "resp_cpr_" + tt.name,
+					ServiceTier:                 &requestedTier,
+					UpstreamResponseServiceTier: "default",
+					Usage:                       OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens},
+					Model:                       tt.model,
+					Duration:                    time.Second,
+				},
+				APIKey: &APIKey{ID: 1030},
+				User:   &User{ID: 2030},
+				Account: &Account{
+					ID:       3030,
+					Platform: PlatformOpenAI,
+					Type:     AccountTypeCPR,
+					Credentials: map[string]any{
+						"base_url": "https://cpr.example.com",
+						"api_key":  "sk_cpr_test",
+					},
+				},
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, usageRepo.lastLog)
+			require.NotNil(t, usageRepo.lastLog.ServiceTier)
+			require.Equal(t, tt.tier, *usageRepo.lastLog.ServiceTier)
+
+			expectedCost, calcErr := svc.billingService.CalculateCostWithServiceTier(tt.model, tokens, svc.cfg.Default.RateMultiplier, tt.tier)
+			require.NoError(t, calcErr)
+			require.InDelta(t, expectedCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
+			require.InDelta(t, expectedCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-10)
+
+			baseCost, baseErr := svc.billingService.CalculateCost(tt.model, tokens, 1.0)
+			require.NoError(t, baseErr)
+			require.Greater(t, usageRepo.lastLog.TotalCost, baseCost.TotalCost)
+		})
+	}
+
+	t.Run("untiered request with default echo stays nil and bills standard", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newOpenAIRecordUsageServiceForTest(
+			usageRepo,
+			&openAIRecordUsageUserRepoStub{},
+			&openAIRecordUsageSubRepoStub{},
+			nil,
+		)
+		tokens := UsageTokens{InputTokens: 1000, OutputTokens: 500}
+
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:                   "resp_cpr_untiered",
+				UpstreamResponseServiceTier: "default",
+				Usage:                       OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens},
+				Model:                       "gpt-6.3-astra",
+				Duration:                    time.Second,
+			},
+			APIKey: &APIKey{ID: 1031},
+			User:   &User{ID: 2031},
+			Account: &Account{
+				ID:       3031,
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeCPR,
+				Credentials: map[string]any{
+					"base_url": "https://cpr.example.com",
+					"api_key":  "sk_cpr_test",
+				},
+			},
+		})
+
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.Nil(t, usageRepo.lastLog.ServiceTier)
+
+		baseCost, baseErr := svc.billingService.CalculateCost("gpt-6.3-astra", tokens, 1.0)
+		require.NoError(t, baseErr)
+		require.InDelta(t, baseCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
+	})
+
+	t.Run("explicit flex downgrade lowers CPR billing", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newOpenAIRecordUsageServiceForTest(
+			usageRepo,
+			&openAIRecordUsageUserRepoStub{},
+			&openAIRecordUsageSubRepoStub{},
+			nil,
+		)
+		requestedTier := "priority"
+		tokens := UsageTokens{InputTokens: 1000, OutputTokens: 500}
+
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:                   "resp_cpr_flex_downgrade",
+				ServiceTier:                 &requestedTier,
+				UpstreamResponseServiceTier: "flex",
+				Usage:                       OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens},
+				Model:                       "gpt-5.4",
+				Duration:                    time.Second,
+			},
+			APIKey: &APIKey{ID: 1032},
+			User:   &User{ID: 2032},
+			Account: &Account{
+				ID:       3032,
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeCPR,
+				Credentials: map[string]any{
+					"base_url": "https://cpr.example.com",
+					"api_key":  "sk_cpr_test",
+				},
+			},
+		})
+
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.NotNil(t, usageRepo.lastLog.ServiceTier)
+		require.Equal(t, "flex", *usageRepo.lastLog.ServiceTier)
+
+		flexCost, calcErr := svc.billingService.CalculateCostWithServiceTier("gpt-5.4", tokens, 1.0, "flex")
+		require.NoError(t, calcErr)
+		require.InDelta(t, flexCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
+	})
+
+	t.Run("free_openai_fast on CPR keeps priority total cost and bills customer standard", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newOpenAIRecordUsageServiceForTest(
+			usageRepo,
+			&openAIRecordUsageUserRepoStub{},
+			&openAIRecordUsageSubRepoStub{},
+			nil,
+		)
+		svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+		groupID := int64(89)
+		requestedTier := "priority"
+		tokens := UsageTokens{InputTokens: 100, OutputTokens: 50}
+		inputPrice := 0.001
+		outputPrice := 0.002
+		fastMultiplier := 2.0
+
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:                   "resp_cpr_free_fast",
+				ServiceTier:                 &requestedTier,
+				UpstreamResponseServiceTier: "default",
+				Usage:                       OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens},
+				Model:                       "gpt-6.3-astra",
+				Duration:                    time.Second,
+			},
+			APIKey: &APIKey{
+				ID:      1033,
+				GroupID: &groupID,
+				Group: &Group{
+					ID: groupID, Platform: PlatformOpenAI, Status: StatusActive,
+					Hydrated: true, RateMultiplier: 1.0, FreeOpenAIFast: true,
+					ModelPricing: []ChannelModelPricing{{
+						Models:         []string{"gpt-6.3-astra"},
+						BillingMode:    BillingModeToken,
+						InputPrice:     &inputPrice,
+						OutputPrice:    &outputPrice,
+						FastMultiplier: &fastMultiplier,
+					}},
+				},
+			},
+			User: &User{ID: 2033},
+			Account: &Account{
+				ID:       3033,
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeCPR,
+				Credentials: map[string]any{
+					"base_url": "https://cpr.example.com",
+					"api_key":  "sk_cpr_test",
+				},
+			},
+		})
+
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.NotNil(t, usageRepo.lastLog.ServiceTier)
+		require.Equal(t, "priority", *usageRepo.lastLog.ServiceTier)
+		require.InDelta(t, 0.4, usageRepo.lastLog.TotalCost, 1e-10)
+		require.InDelta(t, 0.2, usageRepo.lastLog.ActualCost, 1e-10)
+	})
+}

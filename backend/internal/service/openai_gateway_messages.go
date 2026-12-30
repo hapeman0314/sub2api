@@ -35,7 +35,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 ) (*OpenAIForwardResult, error) {
 	if account.IsCPR() {
 		beginUpstreamResponseModelObservation(c)
-		return s.forwardOpenAIRawRelay(ctx, c, account, body)
+		return s.forwardOpenAIRawRelayWithProtocol(ctx, c, account, body, openAIRawRelayProtocolAnthropicMessages)
 	}
 	if diagnosticRequestedReasoningEffortFromContext(ctx) == nil {
 		ctx = WithRawRequestedReasoningEffort(ctx, body)

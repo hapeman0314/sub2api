@@ -72,15 +72,15 @@ func (o *upstreamResponseModelObserver) ObserveOpenAI(payload []byte, eventType 
 	model := firstValidTrimmedGJSONString(payload, "response.model", "model")
 	terminal := isUpstreamResponseModelTerminalEvent(eventType)
 	o.Observe(model, terminal)
-	// Every payload that declares a service tier also declares a model, so
-	// model-free delta frames skip the extra lookups entirely.
-	if model == "" {
-		return
-	}
 	// Non-terminal Responses API events echo the requested tier rather than the
 	// tier actually used. Only terminal events and untyped payloads (chat
 	// completions chunks, non-streaming bodies) report the processing tier.
 	if !terminal && strings.TrimSpace(eventType) != "" {
+		return
+	}
+	// Non-terminal model-free frames (e.g. delta chunks) skip the extra lookups,
+	// while terminal events always inspect service_tier even if model is omitted.
+	if !terminal && model == "" {
 		return
 	}
 	tier := normalizeObservedOpenAIServiceTier(firstValidTrimmedGJSONString(payload, "response.service_tier", "service_tier"))
@@ -141,7 +141,7 @@ func normalizeObservedOpenAIServiceTier(raw string) string {
 	switch value := strings.ToLower(strings.TrimSpace(raw)); value {
 	case "priority", "fast":
 		return OpenAIFastTierPriority
-	case "default", "flex", "scale":
+	case "default", "standard", "flex", "scale", OpenAIFastTierUltrafast:
 		return value
 	default:
 		return ""

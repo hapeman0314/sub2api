@@ -1094,9 +1094,10 @@ func TestCPRSharesOAuthUpstreamSemantics(t *testing.T) {
 	require.Equal(t, string(oauthLite), string(cprLite))
 	require.NotEqual(t, string(apikeyLite), string(cprLite), "夹具必须能区分两条分支，否则相等断言是空转")
 
-	// CPR owns Fast policy; unlike direct OAuth, only its observed tier is billed.
+	// CPR forwards ChatGPT/Codex OAuth raw response.service_tier verbatim (commonly
+	// echoing "default" for Fast turns), so default echo is non-authoritative like direct OAuth.
 	require.Equal(t, "priority", ResolveOpenAIServiceTierBilling(oauth, "priority", "default").Billing)
-	require.Equal(t, "default", ResolveOpenAIServiceTierBilling(cpr, "priority", "default").Billing)
+	require.Equal(t, "priority", ResolveOpenAIServiceTierBilling(cpr, "priority", "default").Billing)
 	require.Equal(t, "default", ResolveOpenAIServiceTierBilling(apikey, "priority", "default").Billing, "apikey 上游自报 tier 权威，照常降档")
 
 	// 流终态语义：error / response.failed 按 Codex 后端处理。

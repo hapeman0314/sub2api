@@ -63,25 +63,14 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
 // ResolveOpenAIServiceTierBilling applies the response-tier contract for the
 // selected credential. Public OpenAI API responses declare the actual tier and
 // may lower billing. The private ChatGPT Codex endpoint does not: it commonly
-// reports default for effective Fast/Ultrafast turns, so OAuth-like credentials
-// — and OpenAI API-key credentials explicitly configured for Codex relays via
-// accounts.extra.openai_ignore_default_service_tier_downgrade — retain the
-// final outbound tier while still exposing the observed value.
-// CPR is an opaque policy boundary: its group may downgrade Fast, so only the
-// observed tier is authoritative there, with a base-rate fallback when unknown.
+// reports default for effective Fast/Ultrafast turns, and CPR relays forward
+// OpenAI's raw response.service_tier verbatim. Accordingly, OAuth-like
+// credentials, CPR accounts, and OpenAI API-key credentials explicitly
+// configured for Codex relays via
+// accounts.extra.openai_ignore_default_service_tier_downgrade retain the final
+// outbound tier on a "default" echo while still exposing the observed value and
+// honoring explicit cheaper downgrades (e.g. "flex" or "standard").
 func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
-	if account != nil && account.IsCPR() {
-		requested = normalizeBillingServiceTier(requested)
-		observed = normalizeBillingServiceTier(observed)
-		billing := observed
-		if _, known := serviceTierCostRank(billing); !known {
-			billing = ""
-		}
-		return ServiceTierBillingResolution{
-			Requested: requested, Observed: observed, Billing: billing,
-			Downgraded: serviceTierBillingCheaper(billing, requested),
-		}
-	}
 	if account != nil && account.IgnoresOpenAIDefaultServiceTierDowngrade() && codexOAuthResponseTierIsNonAuthoritative(observed) {
 		return ServiceTierBillingResolution{
 			Requested: normalizeBillingServiceTier(requested),
@@ -90,12 +79,6 @@ func ResolveOpenAIServiceTierBilling(account *Account, requested, observed strin
 		}
 	}
 	return ResolveBillingServiceTier(requested, observed)
-}
-
-func serviceTierBillingCheaper(actual, requested string) bool {
-	actualRank, _ := serviceTierCostRank(actual)
-	requestedRank, _ := serviceTierCostRank(requested)
-	return actualRank < requestedRank
 }
 
 func codexOAuthResponseTierIsNonAuthoritative(observed string) bool {
@@ -114,7 +97,7 @@ func ApplyOpenAIServiceTierBillingResolution(account *Account, result *OpenAIFor
 		return ServiceTierBillingResolution{}
 	}
 	resolution := ResolveOpenAIServiceTierBilling(account, optionalStringValue(result.ServiceTier), result.UpstreamResponseServiceTier)
-	if resolution.Downgraded || (account != nil && account.IsCPR()) {
+	if resolution.Downgraded {
 		billing := resolution.Billing
 		result.ServiceTier = &billing
 	}

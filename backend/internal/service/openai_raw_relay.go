@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
@@ -53,7 +54,18 @@ var openAIRawRelayHopByHopResponseHeaders = map[string]bool{
 	"te": true, "trailer": true, "transfer-encoding": true, "upgrade": true,
 }
 
+type openAIRawRelayProtocol uint8
+
+const (
+	openAIRawRelayProtocolOpenAI openAIRawRelayProtocol = iota
+	openAIRawRelayProtocolAnthropicMessages
+)
+
 func (s *OpenAIGatewayService) forwardOpenAIRawRelay(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	return s.forwardOpenAIRawRelayWithProtocol(ctx, c, account, body, openAIRawRelayProtocolOpenAI)
+}
+
+func (s *OpenAIGatewayService) forwardOpenAIRawRelayWithProtocol(ctx context.Context, c *gin.Context, account *Account, body []byte, protocol openAIRawRelayProtocol) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
 	// handler 换号复用同一个 gin 上下文：先把暂存的凭证身份换成本账号，turn-state 的铸造记录与接力
 	// 才不会算到上一次尝试的 OAuth 号名下。
@@ -126,15 +138,19 @@ func (s *OpenAIGatewayService) forwardOpenAIRawRelay(ctx context.Context, c *gin
 		s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 	}
 
+	isAnthropicMessages := protocol == openAIRawRelayProtocolAnthropicMessages
 	var relay openAIRawRelayOutcome
 	if isEventStreamResponse(resp.Header) {
-		relay, err = s.relayOpenAIRawStream(ctx, c, resp, startTime)
+		relay, err = s.relayOpenAIRawStream(ctx, c, resp, startTime, isAnthropicMessages)
 	} else {
-		relay, err = s.relayOpenAIRawBody(c, resp)
+		relay, err = s.relayOpenAIRawBody(c, resp, isAnthropicMessages)
 	}
-	result := s.openAIRawRelayResult(c, resp, relay, reqModel, sentModel, plainBody, startTime)
+	result := s.openAIRawRelayResult(c, req.Header, resp, relay, reqModel, sentModel, plainBody, startTime, isAnthropicMessages)
 	if err != nil {
 		result.ClientDisconnect = relay.clientGone
+		if account.IsCPR() && !relay.clientGone && relay.streamErr != nil {
+			return result, openAIRawRelayNotAccountFault(err)
+		}
 		return result, err
 	}
 
@@ -565,14 +581,23 @@ type openAIRawRelayOutcome struct {
 	imageCount int
 	imageSizes []string
 	clientGone bool
+	streamErr  error
 }
 
 // relayOpenAIRawStream 逐行原样转发 SSE，旁路解析记账字段。转发字节不经过解析结果。
-func (s *OpenAIGatewayService) relayOpenAIRawStream(ctx context.Context, c *gin.Context, resp *http.Response, startTime time.Time) (out openAIRawRelayOutcome, err error) {
+func (s *OpenAIGatewayService) relayOpenAIRawStream(ctx context.Context, c *gin.Context, resp *http.Response, startTime time.Time, isAnthropicMessages bool) (out openAIRawRelayOutcome, err error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	images := newOpenAIImageOutputCounter()
+	var claudeUsage *ClaudeUsage
+	var anthropicFrameParser openAIRawAnthropicSSEFrameParser
+	if isAnthropicMessages {
+		claudeUsage = &ClaudeUsage{}
+	}
 	eventType := ""
 	defer func() {
+		if claudeUsage != nil {
+			out.usage = claudeUsageToOpenAIUsage(claudeUsage)
+		}
 		out.imageCount, out.imageSizes = images.Count(), images.Sizes()
 	}()
 
@@ -591,12 +616,31 @@ func (s *OpenAIGatewayService) relayOpenAIRawStream(ctx context.Context, c *gin.
 			if reader.Buffered() == 0 {
 				c.Writer.Flush()
 			}
-			eventType = s.observeOpenAIRawSSELine(c, &out, observer, images, line, eventType, startTime)
+			if isAnthropicMessages {
+				text := strings.TrimRight(string(line), "\r\n")
+				if frame, ok := anthropicFrameParser.AddLine(text); ok {
+					s.observeOpenAIRawAnthropicSSEFrame(c, &out, observer, claudeUsage, frame, startTime)
+				}
+			} else {
+				eventType = s.observeOpenAIRawSSELine(c, &out, observer, images, line, eventType, startTime)
+			}
 		}
 		if readErr == nil {
 			continue
 		}
 		c.Writer.Flush()
+		if isAnthropicMessages {
+			if frame, ok := anthropicFrameParser.Finish(); ok {
+				s.observeOpenAIRawAnthropicSSEFrame(c, &out, observer, claudeUsage, frame, startTime)
+			}
+			if out.streamErr != nil {
+				MarkResponseCommitted(c)
+				if ctx.Err() != nil {
+					out.clientGone = true
+				}
+				return out, out.streamErr
+			}
+		}
 		if readErr == io.EOF {
 			return out, nil
 		}
@@ -605,6 +649,116 @@ func (s *OpenAIGatewayService) relayOpenAIRawStream(ctx context.Context, c *gin.
 		}
 		return out, fmt.Errorf("openai raw relay stream: %w", readErr)
 	}
+}
+
+// openAIRawAnthropicSSEFrameParser 在 openAICompatSSEFrameParser 基础上保留无 data
+// 的显式 event: error 帧，避免空 data 错误事件在结算前被静默丢弃。
+type openAIRawAnthropicSSEFrameParser struct {
+	eventType string
+	dataLines []string
+}
+
+func (p *openAIRawAnthropicSSEFrameParser) AddLine(line string) (openAICompatSSEFrame, bool) {
+	if line == "" {
+		return p.dispatch()
+	}
+	if strings.HasPrefix(line, ":") {
+		return openAICompatSSEFrame{}, false
+	}
+	if eventType, ok := extractOpenAISSEEventLine(line); ok {
+		p.eventType = eventType
+		return openAICompatSSEFrame{}, false
+	}
+	if data, ok := extractOpenAISSEDataLine(line); ok {
+		p.dataLines = append(p.dataLines, data)
+	}
+	return openAICompatSSEFrame{}, false
+}
+
+func (p *openAIRawAnthropicSSEFrameParser) Finish() (openAICompatSSEFrame, bool) {
+	return p.dispatch()
+}
+
+func (p *openAIRawAnthropicSSEFrameParser) dispatch() (openAICompatSSEFrame, bool) {
+	frame := openAICompatSSEFrame{
+		EventType: p.eventType,
+		Data:      strings.Join(p.dataLines, "\n"),
+	}
+	p.eventType = ""
+	p.dataLines = nil
+	ok := frame.Data != "" || strings.EqualFold(strings.TrimSpace(frame.EventType), "error")
+	return frame, ok
+}
+
+func (s *OpenAIGatewayService) observeOpenAIRawAnthropicSSEFrame(
+	c *gin.Context,
+	out *openAIRawRelayOutcome,
+	observer *upstreamResponseModelObserver,
+	usage *ClaudeUsage,
+	frame openAICompatSSEFrame,
+	startTime time.Time,
+) {
+	trimmed := strings.TrimSpace(frame.Data)
+	isExplicitError := strings.EqualFold(strings.TrimSpace(frame.EventType), "error")
+	if trimmed == "" && !isExplicitError {
+		return
+	}
+	if trimmed == "[DONE]" && !isExplicitError {
+		out.endedAt = time.Now()
+		return
+	}
+	validJSON := trimmed != "" && gjson.Valid(trimmed)
+	normalized := trimmed
+	if validJSON {
+		normalized = openAICompatPayloadWithEventType(trimmed, frame.EventType)
+	}
+	payload := []byte(normalized)
+	effectiveType := strings.TrimSpace(frame.EventType)
+	if validJSON {
+		effectiveType = effectiveOpenAISSEEventType(payload, frame.EventType)
+	}
+	if isExplicitError || strings.EqualFold(effectiveType, "error") {
+		out.endedAt = time.Now()
+		errMsg := ""
+		if validJSON {
+			errMsg = sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(payload)))
+		}
+		if errMsg == "" {
+			errMsg = "anthropic stream error"
+		}
+		out.streamErr = fmt.Errorf("anthropic upstream stream error: %s", errMsg)
+		if validJSON {
+			if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
+				inTok := 0
+				outTok := 0
+				if usage != nil {
+					inTok = usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens
+					outTok = usage.OutputTokens
+				}
+				MarkOpsCyberPolicy(c, CyberPolicyMark{
+					Code: code, Message: msg, Body: truncateString(normalized, 4096), UpstreamStatus: http.StatusOK,
+					UpstreamInTok: inTok, UpstreamOutTok: outTok,
+				})
+			}
+		}
+		return
+	}
+	if !validJSON {
+		return
+	}
+	observer.ObserveAnthropic(payload)
+	if out.responseID == "" {
+		out.responseID = firstValidTrimmedGJSONString(payload, "message.id", "id")
+	}
+	if !strings.EqualFold(strings.TrimSpace(frame.EventType), "ping") &&
+		!strings.EqualFold(effectiveType, "ping") &&
+		!anthropicStreamDataIsPing(normalized) {
+		out.firstFrame.observe(normalized, strings.ToLower(effectiveType), startTime)
+	}
+	if anthropicStreamEventIsTerminal(effectiveType, normalized) {
+		out.endedAt = time.Now()
+	}
+	parseSSEUsagePassthrough(normalized, usage)
 }
 
 func (s *OpenAIGatewayService) observeOpenAIRawSSELine(
@@ -651,23 +805,33 @@ func (s *OpenAIGatewayService) observeOpenAIRawSSELine(
 }
 
 // relayOpenAIRawBody 非流式：整体读完再原样写回（与透传路径一样按上限读取）。
-func (s *OpenAIGatewayService) relayOpenAIRawBody(c *gin.Context, resp *http.Response) (openAIRawRelayOutcome, error) {
+func (s *OpenAIGatewayService) relayOpenAIRawBody(c *gin.Context, resp *http.Response, isAnthropicMessages bool) (openAIRawRelayOutcome, error) {
 	var out openAIRawRelayOutcome
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		out.clientGone = c.Request.Context().Err() != nil
 		return out, err
 	}
-	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
-		observer.ObserveOpenAI(body, strings.TrimSpace(gjson.GetBytes(body, "type").String()))
+	if isAnthropicMessages {
+		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+			observer.ObserveAnthropic(body)
+		}
+		if cu := parseClaudeUsageFromResponseBody(body); cu != nil {
+			out.usage = claudeUsageToOpenAIUsage(cu)
+		}
+		out.responseID = strings.TrimSpace(gjson.GetBytes(body, "id").String())
+	} else {
+		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+			observer.ObserveOpenAI(body, strings.TrimSpace(gjson.GetBytes(body, "type").String()))
+		}
+		if usage, ok := extractOpenAIUsageFromJSONBytes(body); ok {
+			out.usage = usage
+			markOpenAIUsageAntiDistillationMeta(body, &out.usage)
+		}
+		out.responseID = extractOpenAIResponseIDFromJSONBytes(body)
+		out.imageCount = countOpenAIResponseImageOutputsFromJSONBytes(body)
+		out.imageSizes = collectOpenAIResponseImageOutputSizesFromJSONBytes(body)
 	}
-	if usage, ok := extractOpenAIUsageFromJSONBytes(body); ok {
-		out.usage = usage
-		markOpenAIUsageAntiDistillationMeta(body, &out.usage)
-	}
-	out.responseID = extractOpenAIResponseIDFromJSONBytes(body)
-	out.imageCount = countOpenAIResponseImageOutputsFromJSONBytes(body)
-	out.imageSizes = collectOpenAIResponseImageOutputSizesFromJSONBytes(body)
 	if !c.Writer.Written() {
 		c.Writer.WriteHeader(resp.StatusCode)
 	}
@@ -678,7 +842,44 @@ func (s *OpenAIGatewayService) relayOpenAIRawBody(c *gin.Context, resp *http.Res
 	return out, nil
 }
 
-func (s *OpenAIGatewayService) openAIRawRelayResult(c *gin.Context, resp *http.Response, relay openAIRawRelayOutcome, reqModel, sentModel string, plainBody []byte, startTime time.Time) *OpenAIForwardResult {
+func headerContainsBetaToken(h http.Header, token string) bool {
+	if h == nil || token == "" {
+		return false
+	}
+	for _, value := range h.Values("anthropic-beta") {
+		if containsBetaToken(value, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractOpenAIRawRelayRequestServiceTier(outboundHeaders http.Header, plainBody []byte, isAnthropicMessages bool) *string {
+	bodyTier := extractOpenAIServiceTierFromBody(plainBody)
+	if !isAnthropicMessages {
+		return bodyTier
+	}
+	// Anthropic Messages requests can legitimately combine `service_tier: "auto"`
+	// with Anthropic fast-mode signals (`speed: "fast"` or the fast-mode beta
+	// header). Explicit accelerated OpenAI tiers ("ultrafast", "priority") keep
+	// their precedence, while non-accelerated `service_tier` values ("auto",
+	// "default", "scale", "flex") must not shadow Anthropic fast mode.
+	if bodyTier != nil && (*bodyTier == OpenAIFastTierUltrafast || *bodyTier == OpenAIFastTierPriority) {
+		return bodyTier
+	}
+	speed := strings.ToLower(strings.TrimSpace(gjson.GetBytes(plainBody, "speed").String()))
+	if speed == "fast" {
+		tier := OpenAIFastTierPriority
+		return &tier
+	}
+	if speed != "standard" && headerContainsBetaToken(outboundHeaders, claude.BetaFastMode) {
+		tier := OpenAIFastTierPriority
+		return &tier
+	}
+	return bodyTier
+}
+
+func (s *OpenAIGatewayService) openAIRawRelayResult(c *gin.Context, outboundHeaders http.Header, resp *http.Response, relay openAIRawRelayOutcome, reqModel, sentModel string, plainBody []byte, startTime time.Time, isAnthropicMessages bool) *OpenAIForwardResult {
 	upstreamModel := ""
 	if sentModel != reqModel {
 		upstreamModel = sentModel
@@ -697,7 +898,7 @@ func (s *OpenAIGatewayService) openAIRawRelayResult(c *gin.Context, resp *http.R
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 		UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c),
-		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(plainBody)),
+		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, extractOpenAIRawRelayRequestServiceTier(outboundHeaders, plainBody, isAnthropicMessages)),
 		ReasoningEffort:               extractOpenAIReasoningEffortFromBody(plainBody, sentModel),
 		Stream:                        gjson.GetBytes(plainBody, "stream").Bool(),
 		Duration:                      duration,

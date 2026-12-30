@@ -418,7 +418,7 @@ func (s *OpenAIGatewayService) ForwardCPRNativeVideo(
 		if !c.Writer.Written() {
 			copyOpenAIRawRelayResponseHeaders(c.Writer.Header(), resp.Header)
 		}
-		_, streamErr := s.relayOpenAIRawStream(ctx, c, resp, upstreamStart)
+		_, streamErr := s.relayOpenAIRawStream(ctx, c, resp, upstreamStart, false)
 		MarkResponseCommitted(c)
 		return &CPRNativeVideoForwardResult{StatusCode: resp.StatusCode}, streamErr
 	}

@@ -1614,14 +1614,16 @@ func isCustomOpenAITierEndpoint(baseURL string) bool {
 
 // IgnoresOpenAIDefaultServiceTierDowngrade reports whether terminal "default"
 // response service_tier values from this account's upstream are non-authoritative
-// for billing. ChatGPT/Codex OAuth-like credentials always use the private Codex
-// contract; OpenAI API-key credentials opt in explicitly when backed by a Codex
-// relay or third-party Codex upstream.
+// for billing. ChatGPT/Codex OAuth-like credentials and CPR relays backed by them
+// use the private Codex contract (where upstream commonly echoes "default" on
+// Fast/Ultrafast turns and CPR forwards response.service_tier verbatim); OpenAI
+// API-key credentials opt in explicitly when backed by a Codex relay or
+// third-party Codex upstream.
 func (a *Account) IgnoresOpenAIDefaultServiceTierDowngrade() bool {
 	if a == nil {
 		return false
 	}
-	return a.IsOpenAIOAuthLike() || a.IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled()
+	return a.IsOpenAIOAuthLike() || a.IsCPR() || a.IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled()
 }
 
 func (a *Account) IsAnthropic() bool {

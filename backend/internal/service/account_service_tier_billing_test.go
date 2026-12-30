@@ -38,6 +38,48 @@ func TestAccountOpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
 			wantIgnores: true,
 		},
 		{
+			name:        "openai cpr ignores default without extra flag",
+			account:     &Account{Platform: PlatformOpenAI, Type: AccountTypeCPR},
+			wantFlag:    false,
+			wantIgnores: true,
+		},
+		{
+			name: "openai cpr ignores explicit false flag",
+			account: &Account{
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeCPR,
+				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: false},
+			},
+			wantFlag:    false,
+			wantIgnores: true,
+		},
+		{
+			name: "openai cpr ignores explicit true and malformed extra flag",
+			account: &Account{
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeCPR,
+				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: true},
+			},
+			wantFlag:    false,
+			wantIgnores: true,
+		},
+		{
+			name: "openai cpr with malformed string extra flag still ignores default",
+			account: &Account{
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeCPR,
+				Extra:    map[string]any{OpenAIIgnoreDefaultServiceTierDowngradeExtraKey: "true"},
+			},
+			wantFlag:    false,
+			wantIgnores: true,
+		},
+		{
+			name:        "non-openai cpr stays disabled",
+			account:     &Account{Platform: PlatformAnthropic, Type: AccountTypeCPR},
+			wantFlag:    false,
+			wantIgnores: false,
+		},
+		{
 			name: "openai oauth ignores explicit false flag",
 			account: &Account{
 				Platform: PlatformOpenAI,

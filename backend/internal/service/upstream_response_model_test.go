@@ -307,6 +307,26 @@ func TestUpstreamResponseModelObserverServiceTierUntypedPayloads(t *testing.T) {
 		observer.ObserveOpenAI([]byte(`{"type":"response.output_text.delta","delta":"hi","service_tier":"default"}`), "response.output_text.delta")
 		require.Equal(t, "", observer.ServiceTier())
 	})
+
+	t.Run("normalises standard and ultrafast tiers", func(t *testing.T) {
+		standardObs := &upstreamResponseModelObserver{}
+		standardObs.ObserveOpenAI([]byte(`{"id":"resp_3","object":"response","model":"gpt-6.3-astra","service_tier":"standard"}`), "")
+		require.Equal(t, "standard", standardObs.ServiceTier())
+
+		ultrafastObs := &upstreamResponseModelObserver{}
+		ultrafastObs.ObserveOpenAI([]byte(`{"id":"resp_4","object":"response","model":"gpt-6.2-sol","service_tier":"ultrafast"}`), "")
+		require.Equal(t, "ultrafast", ultrafastObs.ServiceTier())
+	})
+
+	t.Run("terminal event without model still observes service_tier", func(t *testing.T) {
+		observer := &upstreamResponseModelObserver{}
+		observer.ObserveOpenAI([]byte(`{"type":"response.completed","response":{"id":"resp_123","service_tier":"flex","usage":{"input_tokens":100,"output_tokens":20}}}`), "response.completed")
+		require.Equal(t, "flex", observer.ServiceTier())
+
+		stdObserver := &upstreamResponseModelObserver{}
+		stdObserver.ObserveOpenAI([]byte(`{"type":"response.completed","response":{"id":"resp_124","service_tier":"standard","usage":{"input_tokens":100,"output_tokens":20}}}`), "response.completed")
+		require.Equal(t, "standard", stdObserver.ServiceTier())
+	})
 }
 
 func TestUpstreamResponseModelObserverServiceTierAnthropicSpeed(t *testing.T) {
