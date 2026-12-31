@@ -108,7 +108,7 @@ const (
 
 // isOpenAIImageModel checks if the model is an OpenAI image generation model (e.g. gpt-image-2).
 func isOpenAIImageModel(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "gpt-image-")
+	return IsGPTImageGenerationModel(model)
 }
 
 func isGrokVideoGenerationModel(model string) bool {
@@ -231,6 +231,18 @@ func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, accou
 			seen[model.ID] = struct{}{}
 		}
 		payload.Data = append(payload.Data, openAIOAuthSupplementImageModels(account, seen)...)
+	}
+	// OpenAI-compatible API-key upstreams sometimes list only text models while
+	// still serving the GPT image models the account explicitly maps. Add back
+	// just those configured image entries; unlike OAuth manifests, an API-key
+	// upstream catalog stays authoritative for everything the account did not
+	// configure.
+	if account != nil && account.IsOpenAIApiKey() {
+		seen := make(map[string]struct{}, len(payload.Data))
+		for _, model := range payload.Data {
+			seen[model.ID] = struct{}{}
+		}
+		payload.Data = append(payload.Data, openAIAPIKeySupplementImageModels(account, seen)...)
 	}
 	return payload.Data, nil
 }
@@ -1088,17 +1100,30 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	mode = normalizeAccountTestMode(mode)
 
 	// Default to openai.DefaultTestModel for OpenAI testing
-	testModelID := modelID
-	if testModelID == "" {
-		testModelID = openai.DefaultTestModel
+	requestedTestModelID := strings.TrimSpace(modelID)
+	if requestedTestModelID == "" {
+		requestedTestModelID = openai.DefaultTestModel
 	}
 
-	// Align test routing with gateway behavior: OpenAI accounts apply normal
-	// account model mapping. Native remote compaction v2 rides the ordinary
-	// /responses wire and does NOT apply the legacy compact-only mapping
-	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
-	testModelID = account.GetMappedModel(testModelID)
-	if account.IsOpenAISIWC() && (mode == AccountTestModeCompact || isOpenAIImageModel(testModelID)) {
+	// Align test routing with gateway behavior: compute one mapped model for
+	// Excel/BPS routing (which always checks mapped models, including scoped
+	// BPS with passthrough) and for non-passthrough OpenAI accounts; preserve
+	// the raw requested model when passthrough applies and BPS is not selected.
+	// Native remote compaction v2 rides the ordinary /responses wire and does
+	// NOT apply the legacy compact-only mapping (post-#5641 semantics:
+	// compact_model_mapping is /responses/compact-only).
+	mappedTestModelID := requestedTestModelID
+	if account != nil {
+		if mapped := strings.TrimSpace(account.GetMappedModel(requestedTestModelID)); mapped != "" {
+			mappedTestModelID = mapped
+		}
+	}
+	excelBPSMatch := account != nil && !account.IsOpenAISIWC() && !isOpenAIImageModel(mappedTestModelID) && account.isExcelBPSUpstreamModelEnabled(mappedTestModelID)
+	testModelID := requestedTestModelID
+	if excelBPSMatch || (account != nil && !account.IsOpenAIPassthroughEnabled()) {
+		testModelID = mappedTestModelID
+	}
+	if account != nil && account.IsOpenAISIWC() && (mode == AccountTestModeCompact || isOpenAIImageModel(testModelID)) {
 		return s.sendErrorAndEnd(c, "SIWC requires a Responses text-model test")
 	}
 	if mode == AccountTestModeCompact {
@@ -1125,7 +1150,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if account.Type == AccountTypeAPIKey || account.Type == AccountTypeCPR {
 			return s.testOpenAIImageAPIKey(c, ctx, account, testModelID, imagePrompt)
 		}
-		return s.testOpenAIImageOAuth(c, ctx, account, testModelID, imagePrompt)
+		// Formal OAuth image forwarding (openai_images_responses.go) always applies
+		// account.GetMappedModel once regardless of openai_passthrough; pass the
+		// single-mapped model so OAuth image testing matches forwarding with no double map.
+		return s.testOpenAIImageOAuth(c, ctx, account, mappedTestModelID, imagePrompt)
 	}
 
 	credentialAccount := account
@@ -1201,7 +1229,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	useExcelBPS := isOAuth && !account.IsOpenAISIWC() && (account.IsExcelBPSEnabledForModel(testModelID) || account.IsExcelOAuth())
+	useExcelBPS := isOAuth && excelBPSMatch
 
 	// Create OpenAI Responses API payload. OAuth accounts use ChatGPT Codex
 	// upstream and must apply the same model normalization as real forwarding.
@@ -3640,7 +3668,9 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	parsed.ExplicitSize = parsed.Size != ""
 	applyOpenAIImagesDefaults(parsed)
 
-	upstreamModel := account.GetMappedModel(parsed.Model)
+	// Caller (testOpenAIAccountConnection) has already resolved account-level
+	// model mapping once according to passthrough rules; do not map a second time.
+	upstreamModel := parsed.Model
 	responsesBody, targetURL, err := buildOpenAIImagesOAuthPayload(parsed, upstreamModel)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to build image request: %s", err.Error()))

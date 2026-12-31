@@ -364,6 +364,30 @@ func (s *OpenAIGatewayService) forwardAsChatCompletionsWithRoute(
 		preservedCodexIdentity  bool
 	)
 	upstreamPromptCacheKey := promptCacheKey
+	responsesLite := account.IsOpenAI() && c != nil && c.Request != nil && isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
+	if responsesLite {
+		liteBody, changed, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(responsesBody, account)
+		if liteErr != nil {
+			param := "tools"
+			var validationErr *openAIResponsesLiteValidationError
+			if errors.As(liteErr, &validationErr) {
+				param = validationErr.param
+			}
+			setOpsUpstreamError(c, http.StatusBadRequest, liteErr.Error(), "")
+			if gatewaySSEStarted(c) {
+				writeGatewayCCError(c, http.StatusBadRequest, "invalid_request_error", liteErr.Error())
+			} else {
+				MarkResponseCommitted(c)
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+					"type": "invalid_request_error", "message": liteErr.Error(), "param": param,
+				}})
+			}
+			return nil, liteErr
+		}
+		if changed {
+			responsesBody = liteBody
+		}
+	}
 	if account.UsesOpenAICodexProtocol() {
 		// Project <environment_context> timezone/date (for Responses-shape
 		// payloads) and align web_search user_location before
@@ -381,6 +405,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletionsWithRoute(
 		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
 			SkipDefaultInstructions:             !isResponsesShape,
 			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
+			ResponsesLite:                       responsesLite,
 		})
 		if codexResult.Error != nil {
 			MarkResponseCommitted(c)
